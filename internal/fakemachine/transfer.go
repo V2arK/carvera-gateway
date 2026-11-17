@@ -4,6 +4,8 @@ import (
 	"crypto/md5"
 	"encoding/binary"
 	"encoding/hex"
+	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -18,6 +20,12 @@ const (
 	// before it prints the cancel notice (Player.cpp:1636-1639,1675-1678).
 	cancelNoticeDelay = time.Second
 	lzSuffix          = ".lz"
+	// lsFlushBytes is where the firmware flushes an 83 listing chunk
+	// (SimpleShell.cpp:455-465).
+	lsFlushBytes = 4000
+	// fileTimestamp is the modification time listed for every file; the
+	// fake has no clock-backed file system.
+	fileTimestamp = "20260101000000"
 )
 
 // fwOK is the firmware's `buf` payload for B1/B2/B4/B6 (Player.cpp:1143,1499).
@@ -76,6 +84,9 @@ func (m *Machine) startDownload(path string) {
 		m.reply(0, frame.Frame{Type: frame.TypeFileCancel, Payload: fwCancel})
 		return
 	}
+	// The B6-on-silence timer is never armed for downloads: protocol.md §3
+	// lists only the client sending B6 there, the firmware giving up with B5
+	// after 29 s instead (not modelled).
 	m.xfer = &transfer{path: path, phase: waitView, data: append([]byte(nil), data...)}
 	sum := md5.Sum(data)
 	// The firmware sends B1 unprompted (Player.cpp:1555).
@@ -89,8 +100,10 @@ func (m *Machine) transferFrame(in input) {
 	if !in.crcOK {
 		return
 	}
-	m.retry.Reset(m.opts.RetryIdle)
 	x := m.xfer
+	if x.upload {
+		m.retry.Reset(m.opts.RetryIdle)
+	}
 	f := in.f
 	switch f.Type {
 	case frame.TypeFileCancel:
@@ -187,8 +200,8 @@ func (m *Machine) sendTransfer(f frame.Frame) {
 	m.send(f)
 }
 
-// retryIdle models the firmware sending B6 after 500 empty polls
-// (Player.cpp:1381-1406).
+// retryIdle models the firmware sending B6 after 500 empty polls while it
+// waits for B1, B2 or B3 in an upload (Player.cpp:1381-1406).
 func (m *Machine) retryIdle() {
 	if m.xfer == nil {
 		return
@@ -229,4 +242,55 @@ func (m *Machine) runDeferred() {
 	lines := m.deferred
 	m.deferred = nil
 	m.processLines(lines, time.Now())
+}
+
+// listing answers `ls -e -s <dir>` with 83 chunks and 84, or 85 when the
+// directory has no entries (SimpleShell.cpp:400-470).
+func (m *Machine) listing(arg string) []frame.Frame {
+	fields := strings.Fields(arg)
+	if len(fields) == 0 {
+		return []frame.Frame{{Type: frame.TypeLoadError, Payload: []byte("Could not open directory!\r\n")}}
+	}
+	dir := strings.TrimSuffix(unescapePath(fields[len(fields)-1]), "/") + "/"
+	sizes := map[string]int{}
+	m.mu.Lock()
+	for p, b := range m.files {
+		rest, ok := strings.CutPrefix(p, dir)
+		if !ok || rest == "" {
+			continue
+		}
+		if child, _, isDir := strings.Cut(rest, "/"); isDir {
+			sizes[child+"/"] = 0
+		} else {
+			sizes[child] = len(b)
+		}
+	}
+	m.mu.Unlock()
+	if len(sizes) == 0 {
+		return []frame.Frame{{Type: frame.TypeLoadError, Payload: []byte("Could not open directory!\r\n")}}
+	}
+	names := make([]string, 0, len(sizes))
+	for n := range sizes {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+
+	var out []frame.Frame
+	var chunk []byte
+	for _, n := range names {
+		chunk = fmt.Appendf(chunk, "%s %d %s\r\n", strings.ReplaceAll(n, " ", "\x01"), sizes[n], fileTimestamp)
+		if len(chunk) >= lsFlushBytes {
+			out = append(out, frame.Frame{Type: frame.TypeLoadInfo, Payload: chunk})
+			chunk = nil
+		}
+	}
+	if len(chunk) != 0 {
+		out = append(out, frame.Frame{Type: frame.TypeLoadInfo, Payload: chunk})
+	}
+	return append(out, frame.Frame{Type: frame.TypeLoadFinish, Payload: []byte("Load directory finished.\r\n")})
+}
+
+// unescapePath reverses the clients' path escaping (utils.cpp:122-157).
+func unescapePath(p string) string {
+	return strings.NewReplacer("\x01", " ", "\x02", "?", "\x03", "*", "\x04", "!", "\x05", "~").Replace(p)
 }

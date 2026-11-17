@@ -31,14 +31,21 @@ type host struct {
 func newHost(t *testing.T, m *Machine) *host {
 	t.Helper()
 	h := &host{t: t, port: m.Port(), frames: make(chan frame.Frame, 256)}
+	done := make(chan struct{})
+	t.Cleanup(func() { close(done) })
 	go func() {
 		sc := frame.NewScanner(frame.MaxClientLen, true)
 		buf := make([]byte, 4096)
 		for {
 			n, err := h.port.Read(buf)
 			for _, it := range sc.Feed(buf[:n]) {
-				if it.Frame != nil {
-					h.frames <- *it.Frame
+				if it.Frame == nil {
+					continue
+				}
+				select {
+				case h.frames <- *it.Frame:
+				case <-done:
+					return
 				}
 			}
 			if err != nil {
@@ -322,4 +329,93 @@ func TestFakeUnplugReplug(t *testing.T) {
 	h2 := newHost(t, m)
 	h2.rt('?')
 	h2.expect(frame.TypeStatus, idleStatus)
+}
+
+func TestFakeConsoleRingBufferLimit(t *testing.T) {
+	_, h := newMachine(t, Options{})
+	fits := "echo " + strings.Repeat("x", 249)
+	h.cmd(fits)
+	h.expect(frame.TypeText, "echo: "+fits[len("echo "):]+"\r\n")
+	h.cmd(fits + "x")
+	h.expectSilence()
+}
+
+func TestFakeDropsOverlongCommandFrame(t *testing.T) {
+	m, h := newMachine(t, Options{})
+	h.cmd("echo " + strings.Repeat("x", frame.MaxCommandLen-3-len("echo ")+1))
+	h.expectSilence()
+	if n := len(m.Received()); n != 0 {
+		t.Fatalf("Received() holds %d frames, want the overlong frame dropped", n)
+	}
+}
+
+func TestFakeRefusesUploadWhenBusy(t *testing.T) {
+	m, h := newMachine(t, Options{})
+	m.SetState("Run")
+	h.send(frame.Frame{Type: frame.TypeFileStart, Payload: []byte("upload /sd/gcodes/a.nc\n")})
+	h.expect(frame.TypeFileCancel, "ok\r\n\x00")
+	h.expect(frame.TypeText, "error: Machine is busy.\r\n")
+	h.rt('?')
+	f := h.next()
+	if f.Type != frame.TypeStatus || !strings.HasPrefix(string(f.Payload), "<Run|") {
+		t.Fatalf("got %02X %q, want a Run status outside any transfer", f.Type, f.Payload)
+	}
+}
+
+func TestFakeSplitsMultiLineCommand(t *testing.T) {
+	m, h := newMachine(t, Options{})
+	h.cmd("$J X1 F100\necho gw7")
+	h.expect(frame.TypeText, "echo: gw7\r\n")
+	h.expectSilence()
+	if got := m.Received(); len(got) != 1 {
+		t.Fatalf("Received() holds %d frames, want 1", len(got))
+	}
+}
+
+func TestFakeAnswersStatusDuringCancelWindow(t *testing.T) {
+	_, h := newMachine(t, Options{RetryIdle: time.Minute})
+	h.send(frame.Frame{Type: frame.TypeFileStart, Payload: []byte("upload /sd/gcodes/a.nc\n")})
+	h.send(frame.Frame{Type: frame.TypeFileMD5, Payload: []byte(md5Hex([]byte("G0")))})
+	h.expect(frame.TypeFileView, "ok\r\n")
+	h.send(frame.Frame{Type: frame.TypeFileCancel})
+	h.rt('?')
+	h.expect(frame.TypeStatus, idleStatus)
+	h.expect(frame.TypeText, "error: upload canceled\r\n")
+}
+
+func TestFakeResendsLastFrameOnHostRetry(t *testing.T) {
+	data := testData(10)
+	_, h := newMachine(t, Options{RetryIdle: time.Minute, Files: map[string][]byte{"/sd/a.nc": data}})
+	h.send(frame.Frame{Type: frame.TypeFileStart, Payload: []byte("download /sd/a.nc\n")})
+	h.expect(frame.TypeFileMD5, md5Hex(data))
+	h.send(frame.Frame{Type: frame.TypeFileRetry})
+	h.expect(frame.TypeFileMD5, md5Hex(data))
+	h.send(frame.Frame{Type: frame.TypeFileView})
+	h.expect(frame.TypeFileView, string(viewPayload(1, 128)))
+	h.send(frame.Frame{Type: frame.TypeFileRetry})
+	h.expect(frame.TypeFileView, string(viewPayload(1, 128)))
+}
+
+func TestFakeDownloadNeverSendsRetryOnSilence(t *testing.T) {
+	data := testData(10)
+	_, h := newMachine(t, Options{RetryIdle: 50 * time.Millisecond, Files: map[string][]byte{"/sd/a.nc": data}})
+	h.send(frame.Frame{Type: frame.TypeFileStart, Payload: []byte("download /sd/a.nc\n")})
+	h.expect(frame.TypeFileMD5, md5Hex(data))
+	h.send(frame.Frame{Type: frame.TypeFileView})
+	h.expect(frame.TypeFileView, string(viewPayload(1, 128)))
+	h.expectSilence()
+}
+
+func TestFakeDropNextIgnoresSDOpenDiscards(t *testing.T) {
+	m, h := newMachine(t, Options{SDOpenDelay: 100 * time.Millisecond, RetryIdle: testRetryIdle})
+	isMD5 := func(f frame.Frame) bool { return f.Type == frame.TypeFileMD5 }
+	m.DropNext(isMD5, 1)
+	md5Frame := frame.Frame{Type: frame.TypeFileMD5, Payload: []byte(md5Hex([]byte("G0")))}
+	h.send(frame.Frame{Type: frame.TypeFileStart, Payload: []byte("upload /sd/gcodes/a.nc\n")})
+	h.send(md5Frame) // lost to the SD-open window, so DropNext stays armed
+	h.expect(frame.TypeFileRetry, "ok\r\n")
+	h.send(md5Frame) // consumed by DropNext
+	h.expect(frame.TypeFileRetry, "ok\r\n")
+	h.send(md5Frame)
+	h.expect(frame.TypeFileView, "ok\r\n")
 }

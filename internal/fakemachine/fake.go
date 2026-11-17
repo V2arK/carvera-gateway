@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -20,13 +19,10 @@ const (
 	// maxTransferLen is XBUFF_LENGTH: the transfer-time parser accepts
 	// frames this long (protocol.md §1 size limits).
 	maxTransferLen = 8208
-	// lsFlushBytes is where the firmware flushes an 83 listing chunk
-	// (SimpleShell.cpp:455-465).
-	lsFlushBytes = 4000
-	// fileTimestamp is the modification time listed for every file; the
-	// fake has no clock-backed file system.
-	fileTimestamp = "20260101000000"
-	inputQueueLen = 1024
+	inputQueueLen  = 1024
+	// consoleRingCapacity is the console ring buffer's capacity()
+	// (SerialConsole.h:60, RingBuffer.h:40-42).
+	consoleRingCapacity = 255
 )
 
 const statusFormat = "<%s|MPos:0.0000,0.0000,0.0000,0.0000,0.0000|WPos:0.0000,0.0000,0.0000,0.0000,0.0000|F:0.0,3000.0,100.0|S:0.0,0.0,100.0,0,24.5,31.0,0,0,0|T:1,0.000,-1|W:0.00|C:2,0,0,1>\n"
@@ -130,7 +126,9 @@ func (m *Machine) Port() io.ReadWriteCloser {
 }
 
 // Unplug closes the link; host reads and writes then fail. Machine state
-// survives, like a USB cable pulled from a running machine.
+// survives, like a USB cable pulled from a running machine. A transfer in
+// progress is not abandoned: the fake does not model the firmware's 29 s
+// give-up (protocol.md §3), so it stays in the transfer until a host B5.
 func (m *Machine) Unplug() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -141,6 +139,12 @@ func (m *Machine) Unplug() {
 func (m *Machine) Replug() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	select {
+	case <-m.done:
+		// Closed: starting link goroutines now would outlive Close.
+		return
+	default:
+	}
 	if m.link != nil {
 		m.link.close()
 	}
@@ -258,13 +262,17 @@ func (m *Machine) run() {
 }
 
 func (m *Machine) accept(in input) {
-	if m.consumeDrop(in.f) || in.at.Before(m.discardUntil) {
+	// The SD-open window comes first: a frame the firmware never read
+	// cannot also be the one a FIFO overrun loses.
+	if in.at.Before(m.discardUntil) || m.consumeDrop(in.f) {
 		return
 	}
 	// Outside transfers the command receiver drops LEN > 513 (§1).
 	if m.xfer == nil && len(in.f.Payload)+3 > frame.MaxCommandLen {
 		return
 	}
+	// Received records what the receiver accepted, including console
+	// lines the ring buffer then rejects below.
 	m.mu.Lock()
 	m.received = append(m.received, in.f)
 	m.mu.Unlock()
@@ -279,6 +287,12 @@ func (m *Machine) accept(in input) {
 			m.realtime(in.f.Payload[0])
 		}
 	case frame.TypeCtrlMulti, frame.TypeFileStart:
+		// The payload plus the appended `\n` must fit the 255-byte console
+		// ring buffer or it is silently dropped (protocol.md §1 size
+		// limits; SerialConsole.cpp:196-210, RingBuffer.h:40-42).
+		if len(in.f.Payload)+1 > consoleRingCapacity {
+			return
+		}
 		// B0 is queued exactly like an A2 console line (§2).
 		m.processLines(strings.Split(string(in.f.Payload), "\n"), in.at)
 	default:
@@ -434,57 +448,6 @@ func (m *Machine) configSet(arg string) {
 		return
 	}
 	m.reply(0, frame.Text(fmt.Sprintf("%s: %s has been set to %s\r\n", f[0], f[1], f[2])))
-}
-
-// listing answers `ls -e -s <dir>` with 83 chunks and 84, or 85 when the
-// directory has no entries (SimpleShell.cpp:400-470).
-func (m *Machine) listing(arg string) []frame.Frame {
-	fields := strings.Fields(arg)
-	if len(fields) == 0 {
-		return []frame.Frame{{Type: frame.TypeLoadError, Payload: []byte("Could not open directory!\r\n")}}
-	}
-	dir := strings.TrimSuffix(unescapePath(fields[len(fields)-1]), "/") + "/"
-	sizes := map[string]int{}
-	m.mu.Lock()
-	for p, b := range m.files {
-		rest, ok := strings.CutPrefix(p, dir)
-		if !ok || rest == "" {
-			continue
-		}
-		if child, _, isDir := strings.Cut(rest, "/"); isDir {
-			sizes[child+"/"] = 0
-		} else {
-			sizes[child] = len(b)
-		}
-	}
-	m.mu.Unlock()
-	if len(sizes) == 0 {
-		return []frame.Frame{{Type: frame.TypeLoadError, Payload: []byte("Could not open directory!\r\n")}}
-	}
-	names := make([]string, 0, len(sizes))
-	for n := range sizes {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-
-	var out []frame.Frame
-	var chunk []byte
-	for _, n := range names {
-		chunk = fmt.Appendf(chunk, "%s %d %s\r\n", strings.ReplaceAll(n, " ", "\x01"), sizes[n], fileTimestamp)
-		if len(chunk) >= lsFlushBytes {
-			out = append(out, frame.Frame{Type: frame.TypeLoadInfo, Payload: chunk})
-			chunk = nil
-		}
-	}
-	if len(chunk) != 0 {
-		out = append(out, frame.Frame{Type: frame.TypeLoadInfo, Payload: chunk})
-	}
-	return append(out, frame.Frame{Type: frame.TypeLoadFinish, Payload: []byte("Load directory finished.\r\n")})
-}
-
-// unescapePath reverses the clients' path escaping (utils.cpp:122-157).
-func unescapePath(p string) string {
-	return strings.NewReplacer("\x01", " ", "\x02", "?", "\x03", "*", "\x04", "!", "\x05", "~").Replace(p)
 }
 
 // reply queues console output. A delayed entry holds back the replies to
