@@ -1,0 +1,149 @@
+package proto
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestNormalizeA2(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+		ok   bool
+	}{
+		{"trims CRLF", "G0 X1\r\n", "G0 X1", true},
+		{"newline only is empty", "\n", "", false},
+		{"255-byte G1", "G1" + strings.Repeat(" ", 253), "", false},
+		{"254-byte G1", "G1" + strings.Repeat(" ", 252), "G1" + strings.Repeat(" ", 252), true},
+		{"244-byte config-set", "config-set" + strings.Repeat("a", 234), "", false},
+		{"243-byte config-set", "config-set" + strings.Repeat("a", 233), "config-set" + strings.Repeat("a", 233), true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, ok := NormalizeA2([]byte(c.in))
+			if ok != c.ok || got != c.want {
+				t.Fatalf("NormalizeA2 = (%d bytes, %v), want (%d bytes, %v)", len(got), ok, len(c.want), c.ok)
+			}
+		})
+	}
+}
+
+func TestIsRealtime(t *testing.T) {
+	for _, b := range []byte{'!', '~', 0x18} {
+		if !IsRealtime(b) {
+			t.Errorf("IsRealtime(%#x) = false", b)
+		}
+	}
+	for _, b := range []byte{'?', 0x1A, 'a'} {
+		if IsRealtime(b) {
+			t.Errorf("IsRealtime(%#x) = true", b)
+		}
+	}
+}
+
+func TestIsPriority(t *testing.T) {
+	for _, s := range []string{"abort", "suspend", "resume", "ABORT"} {
+		if !IsPriority(s) {
+			t.Errorf("IsPriority(%q) = false", s)
+		}
+	}
+	for _, s := range []string{"resumeX", "play x", "", "G0"} {
+		if IsPriority(s) {
+			t.Errorf("IsPriority(%q) = true", s)
+		}
+	}
+}
+
+func TestParseB0(t *testing.T) {
+	op, path, ok := ParseB0([]byte("upload /sd/gcodes/a.nc.lz\n"))
+	if op != "upload" || path != "/sd/gcodes/a.nc.lz" || !ok {
+		t.Fatalf("got (%q, %q, %v)", op, path, ok)
+	}
+	op, path, ok = ParseB0([]byte("download /sd/a.nc\r\n"))
+	if op != "download" || path != "/sd/a.nc" || !ok {
+		t.Fatalf("got (%q, %q, %v)", op, path, ok)
+	}
+	for _, bad := range []string{"", "upload\n", "delete /sd/a\n"} {
+		if _, _, ok := ParseB0([]byte(bad)); ok {
+			t.Errorf("ParseB0(%q) ok", bad)
+		}
+	}
+}
+
+func TestMarker(t *testing.T) {
+	if got := MarkerLine(7); got != "echo gw7" {
+		t.Fatalf("MarkerLine = %q", got)
+	}
+	if n, ok := IsMarkerReply([]byte("echo: gw7\r\n")); n != 7 || !ok {
+		t.Fatalf("got (%d, %v)", n, ok)
+	}
+	for _, bad := range []string{"echo: hi\r\n", "echo: gw\r\n", "echo: gwx\r\n"} {
+		if _, ok := IsMarkerReply([]byte(bad)); ok {
+			t.Errorf("IsMarkerReply(%q) ok", bad)
+		}
+	}
+}
+
+func TestPriorityConfirmed(t *testing.T) {
+	cases := []struct {
+		line, reply string
+		want        bool
+	}{
+		{"abort", "Not currently playing\r\n", true},
+		{"abort", "Aborted\n", true},
+		{"suspend", "Already suspended!\n", true},
+		{"suspend", "Suspending , waiting for queue to empty...\n", true},
+		{"suspend", "Suspended, waiting\n", true},
+		{"suspend", "Suspend cleared\n", false},
+		{"resume", "Resuming playing...\n", true},
+		{"resume", "Playing file resumed\n", true},
+		{"resume", "Not suspended\n", true},
+		{"resume", "Aborted ...", false},
+		{"play x", "Aborted\n", false},
+	}
+	for _, c := range cases {
+		if got := PriorityConfirmed(c.line, []byte(c.reply)); got != c.want {
+			t.Errorf("PriorityConfirmed(%q, %q) = %v", c.line, c.reply, got)
+		}
+	}
+}
+
+func TestIsHaltConfirmation(t *testing.T) {
+	for _, s := range []string{"ALARM: Abort during cycle\r\n", "HALTED, M999 or $X to exit HALT state\r\n"} {
+		if !IsHaltConfirmation([]byte(s)) {
+			t.Errorf("IsHaltConfirmation(%q) = false", s)
+		}
+	}
+	if IsHaltConfirmation([]byte("ALARM: Hard limit X\n")) {
+		t.Error("hard limit treated as halt confirmation")
+	}
+}
+
+func TestIsBroadcastText(t *testing.T) {
+	for _, s := range []string{
+		"ALARM: Hard limit X\n", "HALTED, M999 or $X to exit HALT state\r\n", "echo: hi\r\n",
+		"Done ATC\n", "[PRB:1.0,2.0,3.0:1]\n", "Suspending , waiting for queue to empty...\n",
+		"Playing file resumed\n",
+	} {
+		if !IsBroadcastText([]byte(s)) {
+			t.Errorf("IsBroadcastText(%q) = false", s)
+		}
+	}
+	for _, s := range []string{"version = 1.0.8\n", "ok\r\n"} {
+		if IsBroadcastText([]byte(s)) {
+			t.Errorf("IsBroadcastText(%q) = true", s)
+		}
+	}
+}
+
+func TestIsStrayOK(t *testing.T) {
+	for _, s := range []string{"ok\r\n", "ok\n"} {
+		if !IsStrayOK([]byte(s)) {
+			t.Errorf("IsStrayOK(%q) = false", s)
+		}
+	}
+	if IsStrayOK([]byte("ok T1\n")) {
+		t.Error("ok T1 treated as stray")
+	}
+}

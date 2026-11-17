@@ -1,0 +1,105 @@
+// Package proto classifies client and machine traffic for the gateway.
+package proto
+
+import (
+	"bytes"
+	"strings"
+)
+
+const (
+	// MaxA2Payload is the firmware's limit for one A2 command payload.
+	MaxA2Payload = 254
+	// markerSuffixLen is len("\necho gw999"), the room the end marker needs.
+	markerSuffixLen = 11
+
+	maxMarkedA2Payload = MaxA2Payload - markerSuffixLen
+)
+
+// NormalizeA2 trims trailing CR/LF from an A2 payload and checks that the
+// line, plus the end marker when its command needs one, fits the firmware limit.
+func NormalizeA2(payload []byte) (text string, ok bool) {
+	text = strings.TrimRight(string(payload), "\r\n")
+	if text == "" || len(text) > MaxA2Payload {
+		return "", false
+	}
+	if len(text) > maxMarkedA2Payload && EndRuleFor(text).NeedsMarker() {
+		return "", false
+	}
+	return text, true
+}
+
+// IsRealtime reports whether b is a realtime control byte (feed hold, cycle
+// start, soft reset).
+func IsRealtime(b byte) bool { return b == '!' || b == '~' || b == 0x18 }
+
+// IsPriority reports whether the line is abort, suspend or resume.
+func IsPriority(text string) bool {
+	fields := strings.Fields(text)
+	if len(fields) == 0 {
+		return false
+	}
+	switch strings.ToLower(fields[0]) {
+	case "abort", "suspend", "resume":
+		return true
+	}
+	return false
+}
+
+// ParseB0 splits a B0 file-start payload "<upload|download> <path>".
+func ParseB0(payload []byte) (op string, path string, ok bool) {
+	line := strings.TrimRight(string(payload), "\r\n")
+	op, path, found := strings.Cut(line, " ")
+	if !found || path == "" || (op != "upload" && op != "download") {
+		return "", "", false
+	}
+	return op, path, true
+}
+
+var priorityConfirmations = map[string][]string{
+	"abort":   {"Aborted", "Not currently playing"},
+	"suspend": {"Suspending", "Suspended,", "Already suspended"},
+	"resume":  {"Resuming", "Playing file resumed", "Not suspended"},
+}
+
+// PriorityConfirmed reports whether payload is a reply that confirms the
+// priority line (abort, suspend or resume) took effect.
+func PriorityConfirmed(line string, payload []byte) bool {
+	fields := strings.Fields(line)
+	if len(fields) == 0 {
+		return false
+	}
+	for _, prefix := range priorityConfirmations[strings.ToLower(fields[0])] {
+		if bytes.HasPrefix(payload, []byte(prefix)) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsHaltConfirmation reports whether payload is the firmware's halt text.
+func IsHaltConfirmation(payload []byte) bool {
+	return bytes.HasPrefix(payload, []byte("ALARM: Abort during cycle")) ||
+		bytes.HasPrefix(payload, []byte("HALTED"))
+}
+
+var broadcastPrefixes = []string{
+	"ALARM", "ERROR", "HALTED", "echo:", "Done ATC", "Done printing", "[PRB:",
+	"Aborted", "Not currently playing", "Suspend", "Playing file resumed", "Job restarted",
+}
+
+// IsBroadcastText reports whether 90 text goes to every client even inside
+// another client's transaction.
+func IsBroadcastText(payload []byte) bool {
+	for _, prefix := range broadcastPrefixes {
+		if bytes.HasPrefix(payload, []byte(prefix)) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsStrayOK reports whether payload is a bare "ok" line, which outside a
+// transaction belongs to one that already timed out.
+func IsStrayOK(payload []byte) bool {
+	return bytes.Equal(payload, []byte("ok\r\n")) || bytes.Equal(payload, []byte("ok\n"))
+}
