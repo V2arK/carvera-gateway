@@ -17,7 +17,7 @@ machine, switching devices without disconnecting anything.
 - G3. Every client shows live status at all times, and shows "no communication" when the
   machine is not reachable.
 - G4. All clients are equal: any client can send any command at any time, and the gateway
-  never disconnects a client. There is no notion of an active or main client.
+  never disconnects a responsive client (see Clients). There is no notion of an active or main client.
 - G5. Hold, resume, halt, and the job Pause/Resume/Stop buttons from any client reach the
   machine without waiting behind other clients' commands.
 - G6. File upload and download of any size work from any client.
@@ -220,6 +220,10 @@ Download (machine → client):
 - Each client has a bounded send queue (256 frames). If it is full, further non-transfer
   frames for that client are dropped and logged; the connection stays open. Transfer frames
   are written synchronously.
+- Every socket write has a 40 s deadline. A client that does not read for that long (e.g. a
+  suspended app) is disconnected so it cannot hold a transfer session or the command queue;
+  its app reconnects when it resumes. This is the only case where the gateway closes a
+  client connection.
 
 ### Failure handling (G8)
 - Client disconnect: its queued lines are removed; output of its in-flight transaction is
