@@ -1,0 +1,343 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"log/slog"
+	"math/rand/v2"
+	"net"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/V2arK/carvera-gateway/internal/fakemachine"
+	"github.com/V2arK/carvera-gateway/internal/files"
+	"github.com/V2arK/carvera-gateway/internal/frame"
+	"github.com/V2arK/carvera-gateway/internal/itest"
+	"github.com/V2arK/carvera-gateway/internal/machine"
+	"github.com/V2arK/carvera-gateway/internal/status"
+)
+
+const (
+	// eventually bounds waits for events that must happen; generous so the
+	// suite stays deterministic under -race on a loaded machine.
+	eventually = 10 * time.Second
+	// silence is how long a test watches for something that must not happen.
+	silence = 300 * time.Millisecond
+	// statusWithin is how fast a client's `?` must be answered from cache.
+	statusWithin = 50 * time.Millisecond
+	// slowLine is a scripted G-code line the fake answers after slowDelay,
+	// holding the transaction queue meanwhile.
+	slowLine  = "G4 P1"
+	slowDelay = time.Second
+)
+
+type harness struct {
+	t     *testing.T
+	m     *fakemachine.Machine
+	link  *machine.Link
+	cache *status.Cache
+	addr  string
+}
+
+func newHarness(t *testing.T, opts fakemachine.Options) *harness {
+	t.Helper()
+	if opts.Script == nil {
+		opts.Script = map[string]fakemachine.Reply{}
+	}
+	opts.Script[slowLine] = fakemachine.Reply{Delay: slowDelay, Frames: []frame.Frame{frame.Text("ok\r\n")}}
+	h := &harness{t: t, m: fakemachine.New(opts), cache: &status.Cache{}}
+	cfg := machine.DefaultConfig()
+	cfg.Pace = time.Millisecond
+	cfg.Reopen = 100 * time.Millisecond
+	log := slog.New(slog.DiscardHandler)
+	open := func() (io.ReadWriteCloser, error) { return h.m.Port(), nil }
+	// The server is the link's sink but needs the link first.
+	h.link = machine.New(open, cfg, h.cache, nil, log)
+	srv := New(h.link, files.NewRelay(h.link, log), h.cache, cfg, log)
+	h.link.SetSink(srv)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	h.addr = ln.Addr().String()
+	ctx, cancel := context.WithCancel(context.Background())
+	linkDone := make(chan error, 1)
+	serveDone := make(chan error, 1)
+	go func() { linkDone <- h.link.Run(ctx) }()
+	go func() { serveDone <- srv.Serve(ctx, ln) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-serveDone; err != nil {
+			t.Errorf("Serve: %v", err)
+		}
+		<-linkDone
+		h.m.Close()
+	})
+	// Clients' `?` get no reply until the first status is cached.
+	h.waitFor("cached status", func() bool {
+		_, ok := h.cache.Get(time.Now(), cfg.StatusMaxAge)
+		return ok
+	})
+	return h
+}
+
+func (h *harness) waitFor(what string, cond func() bool) {
+	h.t.Helper()
+	deadline := time.Now().Add(eventually)
+	for !cond() {
+		if time.Now().After(deadline) {
+			h.t.Fatalf("timed out after %v waiting for %s", eventually, what)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+func (h *harness) received(match func(frame.Frame) bool) int {
+	n := 0
+	for _, f := range h.m.Received() {
+		if match(f) {
+			n++
+		}
+	}
+	return n
+}
+
+// index returns the position of the first frame the fake received that
+// matches, or -1.
+func (h *harness) index(match func(frame.Frame) bool) int {
+	for i, f := range h.m.Received() {
+		if match(f) {
+			return i
+		}
+	}
+	return -1
+}
+
+// dial connects a client and makes it active with a first valid frame.
+func (h *harness) dial() *itest.Client {
+	h.t.Helper()
+	c := itest.Dial(h.t, h.addr)
+	c.Send(a2("version"))
+	c.Expect(h.t, textPrefix("version = "), eventually)
+	return c
+}
+
+func a1(b byte) frame.Frame { return frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{b}} }
+
+func a2(text string) frame.Frame {
+	return frame.Frame{Type: frame.TypeCtrlMulti, Payload: []byte(text)}
+}
+
+func textPrefix(prefix string) func(frame.Frame) bool {
+	return func(f frame.Frame) bool {
+		return f.Type == frame.TypeText && strings.HasPrefix(string(f.Payload), prefix)
+	}
+}
+
+func isType(t byte) func(frame.Frame) bool {
+	return func(f frame.Frame) bool { return f.Type == t }
+}
+
+func isA1(b byte) func(frame.Frame) bool {
+	return func(f frame.Frame) bool {
+		return f.Type == frame.TypeCtrlSingle && len(f.Payload) == 1 && f.Payload[0] == b
+	}
+}
+
+func isA2(text string) func(frame.Frame) bool {
+	return func(f frame.Frame) bool { return f.Type == frame.TypeCtrlMulti && string(f.Payload) == text }
+}
+
+func isListing(f frame.Frame) bool {
+	return f.Type == frame.TypeLoadInfo || f.Type == frame.TypeLoadFinish || f.Type == frame.TypeLoadError
+}
+
+func TestProbeGetsSilence(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			h.m.Emit(frame.Text("ALARM: Hard limit +X\n"))
+			select {
+			case <-stop:
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}()
+	c := itest.Dial(t, h.addr)
+	got := c.Probe()
+	close(stop)
+	wg.Wait()
+	if len(got) != 0 {
+		t.Fatalf("probe read %d bytes %q, want silence", len(got), got)
+	}
+	c.NoFrame(t, func(frame.Frame) bool { return true }, silence)
+
+	// The same client hears broadcasts once it has sent a valid frame.
+	c.Send(a2("version"))
+	c.Expect(t, textPrefix("version = "), eventually)
+	h.m.Emit(frame.Text("ALARM: Hard limit +X\n"))
+	c.Expect(t, textPrefix("ALARM: Hard limit"), eventually)
+}
+
+func TestStatusAnsweredFromCache(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	clients := make([]*itest.Client, 10)
+	for i := range clients {
+		clients[i] = itest.Dial(t, h.addr)
+	}
+	isPoll := isA1('?')
+	before := h.received(isPoll)
+	start := time.Now()
+	for time.Since(start) < time.Second {
+		for _, c := range clients {
+			c.Send(a1('?'))
+			f := c.Expect(t, isType(frame.TypeStatus), statusWithin)
+			if !strings.HasPrefix(string(f.Payload), "<Idle|") {
+				t.Fatalf("status reply %q", f.Payload)
+			}
+		}
+	}
+	elapsed := time.Since(start)
+	polls := h.received(isPoll) - before
+	if limit := int(7 * elapsed.Seconds()); polls > limit {
+		t.Fatalf("fake got %d `?` in %v, want at most %d", polls, elapsed, limit)
+	}
+}
+
+func TestStatusStopsWhenLinkDown(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	c := h.dial()
+	c.Send(a1('?'))
+	c.Expect(t, isType(frame.TypeStatus), eventually)
+	h.m.Unplug()
+	time.Sleep(2 * time.Second)
+	c.Send(a1('?'))
+	c.NoFrame(t, isType(frame.TypeStatus), silence)
+}
+
+func TestRepliesNotCrossDelivered(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Files: map[string][]byte{"/sd/gcodes/a.nc": []byte("G0X0\n")}})
+	a := h.dial()
+	b := h.dial()
+	for range 50 {
+		a.Send(a2("ls -e -s /sd/gcodes"))
+		b.Send(a2("version"))
+		a.Expect(t, isType(frame.TypeLoadFinish), eventually)
+		b.Expect(t, textPrefix("version = "), eventually)
+	}
+	a.NoFrame(t, textPrefix("version = "), silence)
+	b.NoFrame(t, isListing, silence)
+}
+
+func TestSplitFrameReassembled(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	c := itest.Dial(t, h.addr)
+	c.SendSplit(a2("version"), 3)
+	c.Expect(t, textPrefix("version = "), eventually)
+}
+
+func TestHaltFromAnyClient(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	a := h.dial()
+	b := h.dial()
+	// A's long command holds the queue; B's halt must not wait behind it.
+	a.Send(a2(slowLine))
+	h.waitFor("slow line at the fake", func() bool { return h.received(isA2(slowLine)) == 1 })
+	b.Send(a1(0x18))
+	sent := time.Now()
+	h.waitFor("halt at the fake", func() bool { return h.received(isA1(0x18)) >= 1 })
+	if d := time.Since(sent); d >= slowDelay {
+		t.Fatalf("halt reached the fake after %v, behind the slow line", d)
+	}
+	a.Expect(t, textPrefix("ALARM: Abort during cycle"), eventually)
+	b.Expect(t, textPrefix("ALARM: Abort during cycle"), eventually)
+}
+
+func TestAbortJumpsQueue(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	a := h.dial()
+	b := h.dial()
+	a.Send(a2(slowLine))
+	h.waitFor("slow line at the fake", func() bool { return h.received(isA2(slowLine)) == 1 })
+	a.Send(a2("model"))
+	b.Send(a2("abort"))
+	h.waitFor("abort at the fake", func() bool { return h.received(isA2("abort")) >= 1 })
+	h.waitFor("model at the fake", func() bool { return h.received(isA2("model")) == 1 })
+	if ab, mo := h.index(isA2("abort")), h.index(isA2("model")); ab > mo {
+		t.Fatalf("fake got abort at %d after the queued model at %d", ab, mo)
+	}
+	a.Expect(t, textPrefix("Not currently playing"), eventually)
+	b.Expect(t, textPrefix("Not currently playing"), eventually)
+	a.Expect(t, textPrefix("model = "), eventually)
+}
+
+func TestLongLineRejected(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	a := h.dial()
+	b := h.dial()
+	long := "G1" + strings.Repeat("X", 253)
+	a.Send(a2(long))
+	a.Expect(t, textPrefix("error: line too long"), eventually)
+	// version after the long line proves the long line was routed already.
+	a.Send(a2("version"))
+	a.Expect(t, textPrefix("version = "), eventually)
+	if n := h.received(func(f frame.Frame) bool { return strings.Contains(string(f.Payload), long) }); n != 0 {
+		t.Fatalf("fake received the long line %d times", n)
+	}
+	b.NoFrame(t, textPrefix("error: line too long"), silence)
+}
+
+func TestUploadDownloadThroughServer(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	c := h.dial()
+	r := rand.New(rand.NewPCG(1, 2))
+	data := make([]byte, 50000)
+	for i := range data {
+		data[i] = byte(r.Uint32())
+	}
+	const path = "/sd/gcodes/t.nc"
+	if err := c.Upload(path, data); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	c.Expect(t, textPrefix("Info: upload success"), eventually)
+	if got, ok := h.m.File(path); !ok || !bytes.Equal(got, data) {
+		t.Fatalf("fake file: %d bytes, present %v; want %d bytes", len(got), ok, len(data))
+	}
+	got, err := c.Download(path)
+	if err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatalf("downloaded %d bytes differ from the %d uploaded", len(got), len(data))
+	}
+	// The link serves commands again once the transfer released it.
+	c.Send(a2("version"))
+	c.Expect(t, textPrefix("version = "), eventually)
+}
+
+func TestClientDisconnectForgetsQueue(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	a := h.dial()
+	b := h.dial()
+	a.Send(a2(slowLine))
+	h.waitFor("slow line at the fake", func() bool { return h.received(isA2(slowLine)) == 1 })
+	a.Send(a2("model"))
+	a.Close()
+	// The slow line ends after slowDelay; B's line runs next, and A's queued
+	// model must be gone by then.
+	b.Send(a2("ftype"))
+	b.Expect(t, textPrefix("ftype = "), eventually)
+	if n := h.received(isA2("model")); n != 0 {
+		t.Fatalf("fake received the departed client's queued line %d times", n)
+	}
+	b.NoFrame(t, textPrefix("ok"), silence)
+}

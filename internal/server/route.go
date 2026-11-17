@@ -1,0 +1,153 @@
+package server
+
+import (
+	"context"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/V2arK/carvera-gateway/internal/frame"
+	"github.com/V2arK/carvera-gateway/internal/proto"
+)
+
+const (
+	// uploadFollowQuiet keeps routing the firmware's post-upload text
+	// (decompression progress, upload success) to the uploader until it
+	// has been quiet this long.
+	uploadFollowQuiet = 5 * time.Second
+	statusQuery       = '?'
+	opDownload        = "download"
+)
+
+// lineTooLong is shared by every rejection; the write loop only reads it.
+var lineTooLong = frame.Encode(frame.Text("error: line too long\n"))
+
+// route handles one valid frame from c.
+func (s *Server) route(ctx context.Context, c *client, f frame.Frame, wg *sync.WaitGroup) {
+	switch f.Type {
+	case frame.TypeCtrlSingle:
+		s.routeA1(c, f.Payload)
+	case frame.TypeCtrlMulti:
+		s.routeA2(c, f.Payload)
+	case frame.TypeFileStart, frame.TypeFileMD5, frame.TypeFileView, frame.TypeFileData,
+		frame.TypeFileEnd, frame.TypeFileCancel, frame.TypeFileRetry:
+		s.routeTransfer(ctx, c, f, wg)
+	default:
+		c.log.Debug("dropping client frame of unknown type", "type", f.Type)
+	}
+}
+
+func (s *Server) routeA1(c *client, payload []byte) {
+	if len(payload) != 1 {
+		c.log.Debug("dropping A1 frame", "len", len(payload))
+		return
+	}
+	if payload[0] == statusQuery {
+		s.answerStatus(c)
+		return
+	}
+	// The link decides on its own goroutine whether a transfer is running:
+	// realtime bytes cancel it, other bytes (the jog keepalive) are dropped.
+	s.link.Realtime(payload[0])
+}
+
+// answerStatus replies from the cache. A stale status gets no reply, so the
+// client shows that communication is lost; during a transfer the machine
+// cannot answer, so the last status is served unchanged.
+func (s *Server) answerStatus(c *client) {
+	payload, ok := s.cache.Get(time.Now(), s.cfg.StatusMaxAge)
+	if !ok && s.link.SessionActive() {
+		payload, ok = s.cache.Last()
+	}
+	if !ok {
+		return
+	}
+	c.queue(frame.Encode(frame.Frame{Type: frame.TypeStatus, Payload: payload}))
+}
+
+func (s *Server) routeA2(c *client, payload []byte) {
+	text, ok := proto.NormalizeA2(payload)
+	if !ok {
+		// NormalizeA2 refuses empty and too-long lines alike; only the
+		// latter is the sender's mistake worth telling it about.
+		if strings.TrimSpace(strings.TrimRight(string(payload), "\r\n")) == "" {
+			return
+		}
+		c.log.Warn("rejecting line too long", "len", len(payload))
+		c.queue(lineTooLong)
+		return
+	}
+	if proto.IsPriority(text) {
+		s.link.Priority(text)
+		return
+	}
+	s.link.Submit(c.id, text)
+}
+
+// routeTransfer feeds c's current transfer, or starts one on B0. B-frames
+// with no transfer running are dropped.
+func (s *Server) routeTransfer(ctx context.Context, c *client, f frame.Frame, wg *sync.WaitGroup) {
+	prev := c.xfer
+	if prev != nil {
+		select {
+		case <-prev.done:
+			prev, c.xfer = nil, nil
+		default:
+		}
+	}
+	if f.Type != frame.TypeFileStart {
+		if prev == nil {
+			c.log.Debug("dropping B-frame outside a transfer", "type", f.Type)
+			return
+		}
+		select {
+		case prev.in <- f:
+		case <-prev.done:
+			c.log.Debug("dropping B-frame after the transfer ended", "type", f.Type)
+		case <-ctx.Done():
+		}
+		return
+	}
+	x := &transfer{
+		c:          c,
+		in:         make(chan frame.Frame, transferInbox),
+		done:       make(chan struct{}),
+		superseded: make(chan struct{}),
+	}
+	c.xfer = x
+	if prev != nil {
+		close(prev.superseded)
+	}
+	wg.Go(func() {
+		defer close(x.done)
+		// The previous transfer may still hold the link while it relays
+		// the firmware's closing text (or, if the client abandoned it,
+		// while it cancels); the new one starts once it has let go.
+		if prev != nil {
+			select {
+			case <-prev.done:
+			case <-ctx.Done():
+				return
+			}
+		}
+		s.runTransfer(ctx, c, x, f)
+	})
+}
+
+func (s *Server) runTransfer(ctx context.Context, c *client, x *transfer, b0 frame.Frame) {
+	if op, _, _ := proto.ParseB0(b0.Payload); op == opDownload {
+		if err := s.relay.Download(ctx, c.id, x, b0); err != nil {
+			c.log.Warn("download failed", "err", err)
+		}
+		return
+	}
+	// Upload also refuses a malformed B0 to the client.
+	if err := s.relay.Upload(ctx, c.id, x, b0); err != nil {
+		c.log.Warn("upload failed", "err", err)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.isClosed {
+		s.link.FollowUp(c.id, uploadFollowQuiet)
+	}
+}
