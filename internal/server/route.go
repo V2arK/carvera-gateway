@@ -100,11 +100,13 @@ func (s *Server) routeTransfer(ctx context.Context, c *client, f frame.Frame, wg
 			c.log.Debug("dropping B-frame outside a transfer", "type", f.Type)
 			return
 		}
+		// Never wait here: the read loop must keep routing this client's
+		// `?` and halt. A frame the relay is not ready for is dropped; both
+		// sides re-request what they miss.
 		select {
 		case prev.in <- f:
-		case <-prev.done:
-			c.log.Debug("dropping B-frame after the transfer ended", "type", f.Type)
-		case <-ctx.Done():
+		default:
+			c.log.Warn("transfer not reading; dropping client B-frame", "type", f.Type)
 		}
 		return
 	}
@@ -129,6 +131,13 @@ func (s *Server) routeTransfer(ctx context.Context, c *client, f frame.Frame, wg
 			case <-ctx.Done():
 				return
 			}
+		}
+		select {
+		case <-x.superseded:
+			// The client sent yet another B0 meanwhile; only the newest runs.
+			c.log.Debug("skipping superseded transfer")
+			return
+		default:
 		}
 		s.runTransfer(ctx, c, x, f)
 	})

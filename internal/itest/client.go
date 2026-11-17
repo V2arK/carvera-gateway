@@ -36,6 +36,8 @@ const (
 	frameTimeout = 40 * time.Second
 	seqLen       = 4
 	viewLen      = 6
+	// heldPreview is how much of each payload a failure message shows.
+	heldPreview = 40
 )
 
 var (
@@ -44,6 +46,8 @@ var (
 	// ErrTimeout reports a frame that never came.
 	ErrTimeout = errors.New("itest: frame timeout")
 	errClosed  = errors.New("itest: connection closed")
+	// errUnexpected reports a transfer frame the client's state does not allow.
+	errUnexpected = errors.New("itest: unexpected transfer frame")
 )
 
 // Client is one TCP controller connection. Received frames are kept until a
@@ -57,6 +61,8 @@ type Client struct {
 	frames []frame.Frame
 	raw    []byte
 	isEOF  bool
+	// isClosing marks a Close by the test, as opposed to the gateway's.
+	isClosing bool
 	// changed is closed and replaced whenever frames, raw or isEOF change.
 	changed chan struct{}
 }
@@ -103,6 +109,9 @@ func (c *Client) read() {
 
 // Close closes the connection and waits for the reader.
 func (c *Client) Close() {
+	c.mu.Lock()
+	c.isClosing = true
+	c.mu.Unlock()
 	c.conn.Close()
 	<-c.done
 }
@@ -179,9 +188,24 @@ func (c *Client) Expect(t *testing.T, pred func(frame.Frame) bool, within time.D
 	t.Helper()
 	f, err := c.take(pred, within)
 	if err != nil {
-		t.Fatalf("expected frame not received within %v: %v", within, err)
+		t.Fatalf("no frame matching the predicate within %v (%v); held unmatched frames: %s", within, err, c.held())
 	}
 	return f
+}
+
+// held describes the frames received and not yet taken, so a failed Expect
+// shows what arrived instead.
+func (c *Client) held() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.frames) == 0 {
+		return "none"
+	}
+	parts := make([]string, len(c.frames))
+	for i, f := range c.frames {
+		parts[i] = fmt.Sprintf("%#x %q", f.Type, f.Payload[:min(len(f.Payload), heldPreview)])
+	}
+	return strings.Join(parts, ", ")
 }
 
 // NoFrame fails the test if a frame matching pred was received and not yet
@@ -189,9 +213,18 @@ func (c *Client) Expect(t *testing.T, pred func(frame.Frame) bool, within time.D
 func (c *Client) NoFrame(t *testing.T, pred func(frame.Frame) bool, within time.Duration) {
 	t.Helper()
 	f, err := c.take(pred, within)
-	if err == nil {
+	switch {
+	case err == nil:
 		t.Fatalf("unexpected frame type %#x payload %q", f.Type, f.Payload)
+	case errors.Is(err, errClosed) && c.closedByGateway():
+		t.Fatal("the gateway closed the connection")
 	}
+}
+
+func (c *Client) closedByGateway() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.isEOF && !c.isClosing
 }
 
 func isTransfer(f frame.Frame) bool {
@@ -243,6 +276,8 @@ func (c *Client) Upload(path string, data []byte) error {
 			c.Send(seqFrame(seq, data[start:min(start+packetSize, len(data))]))
 		case frame.TypeFileEnd:
 			return nil
+		default:
+			return fmt.Errorf("%w: %#x during upload", errUnexpected, f.Type)
 		}
 	}
 }
@@ -288,10 +323,9 @@ func (c *Client) Download(path string) ([]byte, error) {
 }
 
 func (c *Client) recvTransferType(want byte) (frame.Frame, error) {
-	for {
-		f, err := c.recvTransfer()
-		if err != nil || f.Type == want {
-			return f, err
-		}
+	f, err := c.recvTransfer()
+	if err == nil && f.Type != want {
+		return f, fmt.Errorf("%w: %#x, want %#x", errUnexpected, f.Type, want)
 	}
+	return f, err
 }

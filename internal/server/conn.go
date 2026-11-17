@@ -20,6 +20,9 @@ const (
 	// clients send one frame per request, so a few slots are plenty.
 	transferInbox = 16
 	readBuffer    = 16384
+	// clientWriteTimeout matches how long the stock clients wait for a
+	// transfer frame; a peer that takes longer to accept bytes is gone.
+	clientWriteTimeout = 40 * time.Second
 )
 
 var (
@@ -35,6 +38,12 @@ type client struct {
 	nc  net.Conn
 	log *slog.Logger
 	out chan []byte
+	// writeTimeout bounds each socket write, so a peer that stops reading
+	// cannot hold a transfer (and with it the machine link) forever.
+	writeTimeout time.Duration
+	// dropped counts frames lost to a full queue since it last had room; it
+	// is touched by the link's goroutine and the read loop.
+	dropped atomic.Uint64
 	// gone closes when the connection ends; queued and transfer sends stop.
 	gone chan struct{}
 	// isActive is set by the first valid frame; until then the client gets
@@ -66,11 +75,12 @@ type transfer struct {
 func (s *Server) newClient(nc net.Conn) *client {
 	id := s.lastID.Add(1)
 	return &client{
-		id:   id,
-		nc:   nc,
-		log:  s.log.With("client", id, "remote", nc.RemoteAddr().String()),
-		out:  make(chan []byte, sendQueue),
-		gone: make(chan struct{}),
+		id:           id,
+		nc:           nc,
+		log:          s.log.With("client", id, "remote", nc.RemoteAddr().String()),
+		out:          make(chan []byte, sendQueue),
+		writeTimeout: s.writeTimeout,
+		gone:         make(chan struct{}),
 	}
 }
 
@@ -126,6 +136,11 @@ func (c *client) writeLoop() {
 	for {
 		select {
 		case wire := <-c.out:
+			if err := c.nc.SetWriteDeadline(time.Now().Add(c.writeTimeout)); err != nil {
+				c.log.Info("cannot set client write deadline", "err", err)
+				c.nc.Close()
+				return
+			}
 			if _, err := c.nc.Write(wire); err != nil {
 				c.log.Info("client write failed", "err", err)
 				// Closing ends the read loop, which cleans up.
@@ -146,8 +161,14 @@ func (c *client) queue(wire []byte) {
 	}
 	select {
 	case c.out <- wire:
+		if n := c.dropped.Swap(0); n != 0 {
+			c.log.Warn("client send queue has room again", "dropped", n)
+		}
 	default:
-		c.log.Warn("client send queue full; dropping frame", "len", len(wire))
+		// One line per overflow episode; the count follows when it ends.
+		if c.dropped.Add(1) == 1 {
+			c.log.Warn("client send queue full; dropping frames")
+		}
 	}
 }
 
@@ -164,6 +185,15 @@ func (x *transfer) Send(f frame.Frame) error {
 
 // Recv implements files.ClientIO with the B-frames the read loop forwards.
 func (x *transfer) Recv(timeout time.Duration) (frame.Frame, error) {
+	// An ended or superseded transfer must not consume frames still
+	// buffered for it, so those checks win over a ready frame.
+	select {
+	case <-x.c.gone:
+		return frame.Frame{}, errClientGone
+	case <-x.superseded:
+		return frame.Frame{}, errSuperseded
+	default:
+	}
 	t := time.NewTimer(timeout)
 	defer t.Stop()
 	select {

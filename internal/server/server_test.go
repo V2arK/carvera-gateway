@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -39,10 +40,19 @@ type harness struct {
 	m     *fakemachine.Machine
 	link  *machine.Link
 	cache *status.Cache
+	srv   *Server
+	ln    *stallListener
 	addr  string
 }
 
 func newHarness(t *testing.T, opts fakemachine.Options) *harness {
+	t.Helper()
+	return newHarnessTimeout(t, opts, clientWriteTimeout)
+}
+
+// newHarnessTimeout builds a harness whose server gives up on a client
+// write after writeTimeout.
+func newHarnessTimeout(t *testing.T, opts fakemachine.Options, writeTimeout time.Duration) *harness {
 	t.Helper()
 	if opts.Script == nil {
 		opts.Script = map[string]fakemachine.Reply{}
@@ -57,12 +67,16 @@ func newHarness(t *testing.T, opts fakemachine.Options) *harness {
 	// The server is the link's sink but needs the link first.
 	h.link = machine.New(open, cfg, h.cache, nil, log)
 	srv := New(h.link, files.NewRelay(h.link, log), h.cache, cfg, log)
+	srv.writeTimeout = writeTimeout
+	h.srv = srv
 	h.link.SetSink(srv)
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	inner, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
+	ln := &stallListener{Listener: inner, accepted: make(chan *stallConn, 64)}
+	h.ln = ln
 	h.addr = ln.Addr().String()
 	ctx, cancel := context.WithCancel(context.Background())
 	linkDone := make(chan error, 1)
@@ -83,6 +97,100 @@ func newHarness(t *testing.T, opts fakemachine.Options) *harness {
 		return ok
 	})
 	return h
+}
+
+// stallListener hands the server connections whose writes the test can hold
+// back, standing in for a peer that stops reading.
+type stallListener struct {
+	net.Listener
+	accepted chan *stallConn
+}
+
+func (l *stallListener) Accept() (net.Conn, error) {
+	nc, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	c := &stallConn{Conn: nc, closed: make(chan struct{})}
+	l.accepted <- c
+	return c, nil
+}
+
+// next returns the server side of the next accepted connection.
+func (h *harness) next() *stallConn {
+	h.t.Helper()
+	select {
+	case c := <-h.ln.accepted:
+		return c
+	case <-time.After(eventually):
+		h.t.Fatal("no connection accepted")
+		return nil
+	}
+}
+
+type stallConn struct {
+	net.Conn
+	closeOnce sync.Once
+	closed    chan struct{}
+
+	mu       sync.Mutex
+	gate     chan struct{}
+	deadline time.Time
+}
+
+// stall holds back every write until release, the write deadline, or Close.
+func (c *stallConn) stall() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.gate = make(chan struct{})
+}
+
+func (c *stallConn) release() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	close(c.gate)
+	c.gate = nil
+}
+
+func (c *stallConn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.deadline = t
+	c.mu.Unlock()
+	return c.Conn.SetWriteDeadline(t)
+}
+
+func (c *stallConn) Write(b []byte) (int, error) {
+	c.mu.Lock()
+	gate, deadline := c.gate, c.deadline
+	c.mu.Unlock()
+	if gate != nil {
+		var expired <-chan time.Time
+		if !deadline.IsZero() {
+			t := time.NewTimer(time.Until(deadline))
+			defer t.Stop()
+			expired = t.C
+		}
+		select {
+		case <-gate:
+		case <-c.closed:
+			return 0, net.ErrClosed
+		case <-expired:
+			return 0, os.ErrDeadlineExceeded
+		}
+	}
+	return c.Conn.Write(b)
+}
+
+func (c *stallConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+// client returns the server's state for a connected client.
+func (h *harness) client(id uint64) *client {
+	h.srv.mu.RLock()
+	defer h.srv.mu.RUnlock()
+	return h.srv.clients[id]
 }
 
 func (h *harness) waitFor(what string, cond func() bool) {
@@ -340,4 +448,80 @@ func TestClientDisconnectForgetsQueue(t *testing.T) {
 		t.Fatalf("fake received the departed client's queued line %d times", n)
 	}
 	b.NoFrame(t, textPrefix("ok"), silence)
+}
+
+func TestStatusAndHaltDuringTransferWithUnreadFrames(t *testing.T) {
+	const path = "/sd/gcodes/big.nc"
+	// Each machine packet takes this long, so the relay spends seconds
+	// assembling the first client packet and reads no client frames.
+	h := newHarness(t, fakemachine.Options{
+		Files:       map[string][]byte{path: bytes.Repeat([]byte("G0X0\n"), 2000)},
+		PacketDelay: 300 * time.Millisecond,
+	})
+	c := h.dial()
+	c.Send(frame.Frame{Type: frame.TypeFileStart, Payload: []byte("download " + path + "\n")})
+	c.Expect(t, isType(frame.TypeFileMD5), eventually)
+	c.Send(frame.Frame{Type: frame.TypeFileView})
+	c.Expect(t, isType(frame.TypeFileView), eventually)
+	seq1 := frame.Frame{Type: frame.TypeFileData, Payload: []byte{0, 0, 0, 1}}
+	c.Send(seq1)
+	h.waitFor("relay waiting on machine packets", func() bool { return h.received(isType(frame.TypeFileData)) >= 1 })
+	// Far more than the transfer's inbox holds.
+	for range 4 * transferInbox {
+		c.Send(seq1)
+	}
+	c.Send(a1('?'))
+	c.Expect(t, isType(frame.TypeStatus), time.Second)
+	c.Send(a1(0x18))
+	sent := time.Now()
+	h.waitFor("halt at the fake", func() bool { return h.received(isA1(0x18)) >= 1 })
+	if d := time.Since(sent); d > 2*time.Second {
+		t.Fatalf("halt reached the fake after %v", d)
+	}
+	c.Expect(t, isType(frame.TypeFileCancel), eventually)
+}
+
+func TestStalledReaderReleasesTransfer(t *testing.T) {
+	const path = "/sd/gcodes/b.nc"
+	h := newHarnessTimeout(t, fakemachine.Options{Files: map[string][]byte{path: []byte("G0X0\n")}}, 500*time.Millisecond)
+	a := itest.Dial(t, h.addr)
+	aConn := h.next()
+	b := h.dial()
+	h.next()
+	a.Send(a2("version"))
+	a.Expect(t, textPrefix("version = "), eventually)
+	// A stops reading, then starts a download: the relay's first frame to
+	// it cannot be written, and the relay holds the machine link meanwhile.
+	aConn.stall()
+	a.Send(frame.Frame{Type: frame.TypeFileStart, Payload: []byte("download " + path + "\n")})
+	h.waitFor("transfer session", h.link.SessionActive)
+	b.Send(a2("version"))
+	// Well inside the relay's own 40 s client timeout.
+	b.Expect(t, textPrefix("version = "), 5*time.Second)
+	if h.link.SessionActive() {
+		t.Fatal("stalled client's transfer still holds the link")
+	}
+}
+
+func TestQueueOverflowKeepsConnection(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	c := itest.Dial(t, h.addr)
+	sc := h.next()
+	c.Send(a2("version"))
+	c.Expect(t, textPrefix("version = "), eventually)
+	srvClient := h.client(1)
+	sc.stall()
+	const bursts = 2 * sendQueue
+	for range bursts {
+		h.m.Emit(frame.Text("ALARM: Hard limit +X\n"))
+	}
+	h.waitFor("send queue overflow", func() bool { return srvClient.dropped.Load() > 0 })
+	h.waitFor("all broadcasts handled", func() bool {
+		return int(srvClient.dropped.Load())+len(srvClient.out) >= bursts-1
+	})
+	sc.release()
+	c.Send(a2("version"))
+	c.Expect(t, textPrefix("version = "), eventually)
+	// NoFrame also fails if the gateway closed the connection.
+	c.NoFrame(t, textPrefix("never sent"), silence)
 }

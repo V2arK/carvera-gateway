@@ -10,6 +10,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/V2arK/carvera-gateway/internal/files"
 	"github.com/V2arK/carvera-gateway/internal/machine"
@@ -23,6 +24,8 @@ type Server struct {
 	cache *status.Cache
 	cfg   machine.Config
 	log   *slog.Logger
+	// writeTimeout is clientWriteTimeout; tests shorten it.
+	writeTimeout time.Duration
 
 	lastID atomic.Uint64
 
@@ -33,12 +36,13 @@ type Server struct {
 // New builds a Server. Pass it to link.SetSink before the link runs.
 func New(link *machine.Link, relay *files.Relay, cache *status.Cache, cfg machine.Config, log *slog.Logger) *Server {
 	return &Server{
-		link:    link,
-		relay:   relay,
-		cache:   cache,
-		cfg:     cfg,
-		log:     log,
-		clients: make(map[uint64]*client),
+		link:         link,
+		relay:        relay,
+		cache:        cache,
+		cfg:          cfg,
+		log:          log,
+		writeTimeout: clientWriteTimeout,
+		clients:      make(map[uint64]*client),
 	}
 }
 
