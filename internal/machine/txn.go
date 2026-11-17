@@ -56,9 +56,11 @@ func (l *Link) enqueue(t *txn) {
 	if fields := strings.Fields(t.text); len(fields) != 0 {
 		switch strings.ToUpper(fields[0]) {
 		case "$X", "M999":
-			// The operator has seen the halt and is unlocking.
+			// The operator has seen the halt and is unlocking; the unlock
+			// must not wait behind a command the halt cut short.
 			if l.halt != nil {
 				l.log.Info("halt loop ended by unlock", "client", t.client)
+				l.endHaltedTxn()
 				l.halt = nil
 			}
 		case "PLAY":

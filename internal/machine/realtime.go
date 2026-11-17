@@ -28,9 +28,10 @@ const (
 
 // haltLoop re-sends 0x18 until the machine shows that it halted.
 type haltLoop struct {
-	// seq is the write sequence of the first 0x18; only a status from a `?`
-	// written after it reflects the halt.
+	// seq is the write sequence of the first 0x18 actually written; only a
+	// status from a `?` written after it reflects the halt.
 	seq        uint64
+	isSent     bool
 	start      time.Time
 	isResendB5 bool
 	lastB5     time.Time
@@ -50,10 +51,6 @@ func (l *Link) Realtime(b byte) {
 }
 
 func (l *Link) realtime(b byte) {
-	if l.conn == nil {
-		l.log.Warn("dropping realtime byte while the machine link is down", "byte", b)
-		return
-	}
 	isCancelled := false
 	if l.session != nil {
 		if !proto.IsRealtime(b) {
@@ -63,18 +60,41 @@ func (l *Link) realtime(b byte) {
 		l.cancelSessionFor("realtime byte")
 		isCancelled = true
 	}
-	if b == haltByte && l.halt != nil {
+	if b == haltByte {
+		l.startHalt(isCancelled)
+		return
+	}
+	if l.conn == nil {
+		l.log.Warn("dropping realtime byte while the machine link is down", "byte", b)
+		return
+	}
+	l.write(frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{b}})
+}
+
+// startHalt writes 0x18 and starts the confirmation loop. The loop starts
+// even when the port is down or the write fails: the operator pressed stop,
+// so the halt is written as soon as the link is back, within the budget
+// counted from the press.
+func (l *Link) startHalt(isCancelled bool) {
+	if l.halt != nil {
 		// Concurrent halts share the running loop, which already re-sends.
 		return
 	}
-	if !l.write(frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{b}}) {
-		return
+	now := time.Now()
+	h := &haltLoop{start: now, isResendB5: isCancelled, lastB5: now}
+	l.halt = h
+	if l.conn == nil {
+		l.log.Warn("machine link down; halt will be sent when it is back")
+	} else {
+		l.writeHalt(h)
 	}
-	if b == haltByte {
-		now := time.Now()
-		h := &haltLoop{seq: l.wseq, start: now, isResendB5: isCancelled, lastB5: now}
-		l.halt = h
-		l.armHalt(h)
+	l.armHalt(h)
+}
+
+func (l *Link) writeHalt(h *haltLoop) {
+	if l.write(frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{haltByte}}) && !h.isSent {
+		h.isSent = true
+		h.seq = l.wseq
 	}
 }
 
@@ -101,7 +121,7 @@ func (l *Link) haltTick(h *haltLoop) {
 		if h.isResendB5 && now.Sub(h.lastB5) >= haltB5Resend && l.write(frame.Frame{Type: frame.TypeFileCancel}) {
 			h.lastB5 = now
 		}
-		l.write(frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{haltByte}})
+		l.writeHalt(h)
 	}
 	l.armHalt(h)
 }
@@ -114,10 +134,17 @@ func (l *Link) confirmHalt(reason string) {
 		return
 	}
 	l.log.Info("halt confirmed", "by", reason)
-	if l.cur != nil && l.cur.seq < l.halt.seq {
+	l.endHaltedTxn()
+	l.halt = nil
+}
+
+// endHaltedTxn ends the in-flight transaction if its line went out before
+// the 0x18: the halt cut it short, so it would otherwise hold the queue
+// until its limit (120 s for $H).
+func (l *Link) endHaltedTxn() {
+	if l.cur != nil && l.halt.isSent && l.cur.seq < l.halt.seq {
 		l.endTxn(l.cur)
 	}
-	l.halt = nil
 }
 
 // checkHaltStatus matches a status reply to the oldest outstanding `?` and
@@ -129,7 +156,7 @@ func (l *Link) checkHaltStatus(now time.Time) {
 	}
 	p := l.polls[0]
 	l.polls = l.polls[1:]
-	if l.halt != nil && p.seq > l.halt.seq && l.cache.State() == alarmState {
+	if l.halt != nil && l.halt.isSent && p.seq > l.halt.seq && l.cache.State() == alarmState {
 		l.confirmHalt("alarm status")
 	}
 }

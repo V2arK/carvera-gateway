@@ -811,21 +811,26 @@ func TestLinkRefusesWorkAfterRun(t *testing.T) {
 
 func TestLinkSurvivesFailedB5Write(t *testing.T) {
 	h := newHarness(t, fakemachine.Options{})
-	h.failWrites(isCancel)
-	cancels := map[string]func(){
-		"Realtime": func() { h.link.Realtime(0x18) },
-		"Forget":   func() { h.link.Forget(1) },
+	// Forget goes first: the halt that Realtime starts keeps Open busy.
+	cancels := []struct {
+		name   string
+		cancel func()
+	}{
+		{"Forget", func() { h.link.Forget(1) }},
+		{"Realtime", func() { h.link.Realtime(0x18) }},
 	}
-	for name, cancel := range cancels {
+	for _, c := range cancels {
+		h.failWrites(isCancel)
 		s, err := h.link.Open(context.Background(), 1)
 		if err != nil {
-			t.Fatalf("%s: Open: %v", name, err)
+			t.Fatalf("%s: Open: %v", c.name, err)
 		}
-		cancel()
-		h.waitClosed(s.Done(), eventually, name+": session after failed B5")
-		h.waitFor(eventually, name+": link down", func() bool { return !h.link.Up() })
+		c.cancel()
+		h.waitClosed(s.Done(), eventually, c.name+": session after failed B5")
+		h.waitFor(eventually, c.name+": link down", func() bool { return !h.link.Up() })
+		h.failWrites(nil)
 		h.replug()
-		h.waitFor(eventually, name+": link up", h.link.Up)
+		h.waitFor(eventually, c.name+": link up", h.link.Up)
 	}
 	h.waitClosed(h.link.Submit(1, "version"), eventually, "version after failed B5 writes")
 	if n := h.sink.count(deliveredText(1, "version = ")); n != 1 {
@@ -906,4 +911,56 @@ func TestHaltConfirmEndsInFlightTransaction(t *testing.T) {
 	if n := h.sink.count(deliveredText(1, "version = ")); n != 1 {
 		t.Fatalf("version after halt delivered %d times, want 1", n)
 	}
+}
+
+func TestHaltWhileDownSentOnReopen(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	h.unplug()
+	h.waitFor(eventually, "link down", func() bool { return !h.link.Up() })
+	h.link.Realtime(0x18)
+	h.replug()
+	h.waitFor(eventually, "0x18 at the fake after reopen", func() bool { return h.received(isA1(0x18)) >= 1 })
+	h.waitFor(eventually, "fake in Alarm", func() bool { return h.m.State() == "Alarm" })
+	h.waitFor(eventually, "halt confirmed", func() bool {
+		s, err := h.link.Open(context.Background(), 1)
+		if err != nil {
+			return false
+		}
+		s.Close(false)
+		return true
+	})
+}
+
+func TestHaltAfterFailedB5SentOnReopen(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	h.failWrites(isCancel)
+	s, err := h.link.Open(context.Background(), 1)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	h.link.Realtime(0x18)
+	h.waitClosed(s.Done(), eventually, "session after failed B5")
+	h.waitFor(eventually, "link down", func() bool { return !h.link.Up() })
+	h.failWrites(nil)
+	h.replug()
+	h.waitFor(eventually, "0x18 at the fake after reopen", func() bool { return h.received(isA1(0x18)) >= 1 })
+	h.waitFor(eventually, "fake in Alarm", func() bool { return h.m.State() == "Alarm" })
+}
+
+func TestUnlockEndsHaltedTransaction(t *testing.T) {
+	// $H never replies, and every 0x18 is lost, so the halt loop keeps running.
+	h := newHarness(t, fakemachine.Options{Script: map[string]fakemachine.Reply{"$H": {}}})
+	isHalt := isA1(0x18)
+	h.m.DropNext(isHalt, 1000)
+	homing := h.link.Submit(1, "$H")
+	h.waitFor(eventually, "$H at the fake", func() bool { return h.received(isA2("$H")) == 1 })
+	h.link.Realtime(0x18)
+	h.waitFor(eventually, "0x18 written", func() bool { return h.wire.count(isHalt) >= 1 })
+	unlock := h.link.Submit(1, "$X")
+	isUnlock := func(f frame.Frame) bool {
+		return f.Type == frame.TypeCtrlMulti && strings.HasPrefix(string(f.Payload), "$X\n")
+	}
+	h.waitFor(time.Second, "$X at the fake", func() bool { return h.received(isUnlock) == 1 })
+	h.waitClosed(homing, eventually, "halted $H")
+	h.waitClosed(unlock, eventually, "$X")
 }
