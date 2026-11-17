@@ -1,0 +1,215 @@
+package machine
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/V2arK/carvera-gateway/internal/frame"
+	"github.com/V2arK/carvera-gateway/internal/proto"
+)
+
+var (
+	// ErrBusy means the link cannot be lent for a transfer now.
+	ErrBusy = errors.New("machine: link busy")
+	// ErrCancelled means the session ended: the link took it back, or it was closed.
+	ErrCancelled = errors.New("machine: session cancelled")
+	// ErrTimeout means Recv saw no machine frame in time.
+	ErrTimeout = errors.New("machine: receive timeout")
+)
+
+const (
+	// openWait bounds how long Open waits for the in-flight transaction.
+	openWait = 5 * time.Second
+	// sessionBuffer holds machine frames until the owner calls Recv; the
+	// transfer protocol is request/response, so a few frames suffice.
+	sessionBuffer = 64
+)
+
+// Session is exclusive use of the link for one file transfer. While it is
+// held there are no status polls and no transactions.
+type Session struct {
+	l     *Link
+	owner uint64
+	req   *openReq
+	in    chan frame.Frame
+	done  chan struct{}
+	// isEnded is owned by the Run goroutine and guards closing done.
+	isEnded bool
+}
+
+type openReq struct {
+	client uint64
+	reply  chan openResult
+	timer  *time.Timer
+}
+
+type openResult struct {
+	s   *Session
+	err error
+}
+
+func (r *openReq) finish(s *Session, err error) {
+	if r.timer != nil {
+		r.timer.Stop()
+	}
+	r.reply <- openResult{s: s, err: err}
+}
+
+// Open lends the link to clientID for a transfer. It returns ErrBusy at once
+// if another session exists, a halt is being confirmed, or a blocking
+// (120 s) command is in flight, and after 5 s if the link stays busy.
+func (l *Link) Open(ctx context.Context, clientID uint64) (*Session, error) {
+	req := &openReq{client: clientID, reply: make(chan openResult, 1)}
+	if !l.post(l.reqs, func() { l.requestOpen(req) }) {
+		return nil, ErrBusy
+	}
+	select {
+	case r := <-req.reply:
+		return r.s, r.err
+	case <-ctx.Done():
+		l.post(l.reqs, func() { l.abandonOpen(req) })
+		return nil, ctx.Err()
+	case <-l.stopped:
+		return nil, ErrBusy
+	}
+}
+
+func (l *Link) requestOpen(req *openReq) {
+	if l.session != nil || l.pendingOpen != nil || l.halt != nil ||
+		(l.cur != nil && l.cur.rule.Limit == proto.LongLimit) {
+		req.finish(nil, ErrBusy)
+		return
+	}
+	l.pendingOpen = req
+	req.timer = time.AfterFunc(openWait, func() {
+		l.post(l.reqs, func() {
+			if l.pendingOpen == req {
+				l.pendingOpen = nil
+				req.finish(nil, ErrBusy)
+			}
+		})
+	})
+}
+
+// abandonOpen undoes an Open whose caller gave up, including one granted
+// just before the caller stopped waiting.
+func (l *Link) abandonOpen(req *openReq) {
+	if l.pendingOpen == req {
+		l.pendingOpen = nil
+		req.timer.Stop()
+		return
+	}
+	if l.session != nil && l.session.req == req {
+		l.endSession()
+	}
+}
+
+func (l *Link) grantOpen() {
+	req := l.pendingOpen
+	l.pendingOpen = nil
+	s := &Session{
+		l:     l,
+		owner: req.client,
+		req:   req,
+		in:    make(chan frame.Frame, sessionBuffer),
+		done:  make(chan struct{}),
+	}
+	l.session = s
+	l.holding.Store(true)
+	req.finish(s, nil)
+}
+
+// endSession releases the link. The owner's Send/Recv fail from now on.
+func (l *Link) endSession() {
+	s := l.session
+	l.session = nil
+	l.holding.Store(false)
+	if !s.isEnded {
+		s.isEnded = true
+		close(s.done)
+	}
+}
+
+// routeSession handles machine output while a transfer holds the link.
+func (l *Link) routeSession(f frame.Frame, wire []byte, broadcast bool) {
+	switch {
+	case broadcast:
+	case f.Type == frame.TypeText && proto.IsStaleMarker(f.Payload):
+		return
+	case f.Type == frame.TypeText && !proto.IsBroadcastText(f.Payload), isTransferFrame(f.Type):
+		select {
+		case l.session.in <- f:
+		default:
+			l.log.Warn("transfer session not reading; dropping machine frame", "type", f.Type)
+		}
+		return
+	}
+	l.sink.Broadcast(wire)
+}
+
+// Send writes one frame to the machine.
+func (s *Session) Send(f frame.Frame) error {
+	select {
+	case <-s.done:
+		return ErrCancelled
+	default:
+	}
+	result := make(chan error, 1)
+	send := func() {
+		if s.l.session != s || !s.l.write(f) {
+			result <- ErrCancelled
+			return
+		}
+		result <- nil
+	}
+	if !s.l.post(s.l.reqs, send) {
+		return ErrCancelled
+	}
+	select {
+	case err := <-result:
+		return err
+	case <-s.done:
+		return ErrCancelled
+	}
+}
+
+// Recv returns the next machine frame for the transfer.
+func (s *Session) Recv(timeout time.Duration) (frame.Frame, error) {
+	select {
+	case <-s.done:
+		return frame.Frame{}, ErrCancelled
+	default:
+	}
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	select {
+	case <-s.done:
+		return frame.Frame{}, ErrCancelled
+	case f := <-s.in:
+		return f, nil
+	case <-t.C:
+		return frame.Frame{}, ErrTimeout
+	}
+}
+
+// Done closes when the session ends, including when the link takes it back.
+func (s *Session) Done() <-chan struct{} { return s.done }
+
+// Close releases the link. With cancelMachine the link first writes B5 and
+// waits for the firmware to leave the transfer. After the link has
+// cancelled the session itself, Close only releases.
+func (s *Session) Close(cancelMachine bool) {
+	s.l.do(func() {
+		if s.l.session != s {
+			return
+		}
+		if cancelMachine {
+			s.l.write(frame.Frame{Type: frame.TypeFileCancel})
+			time.Sleep(cancelGap)
+		}
+		if s.l.session == s {
+			s.l.endSession()
+		}
+	})
+}

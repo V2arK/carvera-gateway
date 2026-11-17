@@ -1,0 +1,423 @@
+// Package machine owns the gateway's only serial link to the Carvera: it is
+// the single writer, polls status, serialises command transactions, writes
+// realtime bytes and priority lines ahead of the queue, and lends the link to
+// one file-transfer session at a time.
+package machine
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/V2arK/carvera-gateway/internal/frame"
+	"github.com/V2arK/carvera-gateway/internal/proto"
+	"github.com/V2arK/carvera-gateway/internal/status"
+)
+
+// lostLinkText tells every client that the machine is unreachable, in the
+// ALARM form the controllers already surface to the operator.
+const lostLinkText = "ALARM: gateway lost machine link\n"
+
+// requestBuffer lets callers hand work to the link without waiting for the
+// writer to finish a pacing gap.
+const requestBuffer = 256
+
+// Opener opens the serial port; it is called again after every link loss.
+type Opener func() (io.ReadWriteCloser, error)
+
+// Config holds the link timings that are tunable per deployment.
+type Config struct {
+	// Poll is the status `?` interval.
+	Poll time.Duration
+	// Pace is the gap after every written frame; the firmware has no receive
+	// buffer beyond a 16-byte FIFO, so back-to-back frames can be lost.
+	Pace time.Duration
+	// Quiet ends a transaction this long after an error line when the halt
+	// text never follows.
+	Quiet time.Duration
+	// Reopen is the retry interval for a lost or unopenable port.
+	Reopen time.Duration
+	// StatusMaxAge is how long a status reply stays current; a `?` unanswered
+	// for this long is treated as lost.
+	StatusMaxAge time.Duration
+}
+
+// DefaultConfig returns the timings from the design.
+func DefaultConfig() Config {
+	return Config{
+		Poll:         200 * time.Millisecond,
+		Pace:         5 * time.Millisecond,
+		Quiet:        150 * time.Millisecond,
+		Reopen:       2 * time.Second,
+		StatusMaxAge: 1500 * time.Millisecond,
+	}
+}
+
+// Sink receives machine output for clients. Wire bytes are relayed unchanged.
+type Sink interface {
+	Deliver(clientID uint64, wire []byte)
+	Broadcast(wire []byte)
+}
+
+// Link is the single owner of the serial port. All mutable state below the
+// marker is touched only by the Run goroutine; public methods hand closures
+// to it, so no locks are needed and the write order is the execution order.
+type Link struct {
+	open  Opener
+	cfg   Config
+	cache *status.Cache
+	sink  Sink
+	log   *slog.Logger
+
+	// prio carries realtime bytes and priority lines; Run drains it before
+	// any normal request so they overtake queued work.
+	prio    chan func()
+	reqs    chan func()
+	stopped chan struct{}
+	// postMu lets Run wait out posts racing with its exit, so every closure
+	// that was accepted is drained and run.
+	postMu sync.RWMutex
+
+	up      atomic.Bool
+	holding atomic.Bool
+
+	// Owned by the Run goroutine.
+	conn        *conn
+	nextWrite   time.Time
+	wseq        uint64
+	polls       []pollRecord
+	queue       []*txn
+	cur         *txn
+	markerN     uint64
+	session     *Session
+	pendingOpen *openReq
+	follow      followUp
+	halt        *haltLoop
+	priorities  []*priorityLine
+}
+
+// conn is one opened port and its reader goroutine.
+type conn struct {
+	port   io.ReadWriteCloser
+	events chan readEvent
+	quit   chan struct{}
+}
+
+// readEvent carries scanned items or the read error that ends the conn; one
+// channel keeps the final items ordered before the error.
+type readEvent struct {
+	items []frame.Item
+	err   error
+}
+
+// pollRecord remembers when a `?` was written, so a status reply can be
+// matched to it (the firmware answers in order) for halt confirmation.
+type pollRecord struct {
+	seq uint64
+	at  time.Time
+}
+
+// New builds a Link. The sink may be nil here but must be set with SetSink
+// before Run, because the server that implements it needs the Link first.
+func New(open Opener, cfg Config, cache *status.Cache, sink Sink, log *slog.Logger) *Link {
+	return &Link{
+		open:    open,
+		cfg:     cfg,
+		cache:   cache,
+		sink:    sink,
+		log:     log,
+		prio:    make(chan func(), requestBuffer),
+		reqs:    make(chan func(), requestBuffer),
+		stopped: make(chan struct{}),
+	}
+}
+
+// SetSink sets where machine output goes; call it before Run.
+func (l *Link) SetSink(s Sink) { l.sink = s }
+
+// Up reports whether the serial port is open.
+func (l *Link) Up() bool { return l.up.Load() }
+
+// SessionActive reports whether a transfer session holds the link.
+func (l *Link) SessionActive() bool { return l.holding.Load() }
+
+// Run owns the port until ctx ends, reopening it after every error.
+func (l *Link) Run(ctx context.Context) error {
+	defer l.shutdown()
+	poll := time.NewTicker(l.cfg.Poll)
+	defer poll.Stop()
+	reopen := time.NewTimer(0)
+	defer reopen.Stop()
+	reopenArmed := true
+
+	for {
+		var events <-chan readEvent
+		if l.conn != nil {
+			events = l.conn.events
+		}
+		select {
+		case fn := <-l.prio:
+			fn()
+		default:
+			select {
+			case <-ctx.Done():
+				return nil
+			case fn := <-l.prio:
+				fn()
+			case fn := <-l.reqs:
+				fn()
+			case ev := <-events:
+				l.handleRead(ev)
+			case <-poll.C:
+				l.poll()
+			case <-reopen.C:
+				reopenArmed = false
+				l.tryOpen()
+			}
+		}
+		if l.conn == nil && !reopenArmed {
+			reopen.Reset(l.cfg.Reopen)
+			reopenArmed = true
+		}
+		l.advance()
+	}
+}
+
+// post hands fn to the Run goroutine; it fails once Run is exiting.
+func (l *Link) post(ch chan func(), fn func()) bool {
+	l.postMu.RLock()
+	defer l.postMu.RUnlock()
+	select {
+	case <-l.stopped:
+		return false
+	default:
+	}
+	select {
+	case ch <- fn:
+		return true
+	case <-l.stopped:
+		return false
+	}
+}
+
+// do runs fn on the Run goroutine and waits for it, so the caller's next
+// action is ordered after fn's effect.
+func (l *Link) do(fn func()) {
+	done := make(chan struct{})
+	if !l.post(l.reqs, func() { fn(); close(done) }) {
+		return
+	}
+	select {
+	case <-done:
+	case <-l.stopped:
+	}
+}
+
+func (l *Link) tryOpen() {
+	port, err := l.open()
+	if err != nil {
+		l.log.Warn("cannot open machine port", "err", err, "retry", l.cfg.Reopen)
+		return
+	}
+	c := &conn{port: port, events: make(chan readEvent, requestBuffer), quit: make(chan struct{})}
+	go c.read()
+	l.conn = c
+	l.nextWrite = time.Time{}
+	l.polls = nil
+	l.up.Store(true)
+	l.log.Info("machine link up")
+}
+
+func (c *conn) read() {
+	sc := frame.NewScanner(frame.MaxClientLen, false)
+	buf := make([]byte, 4096)
+	for {
+		n, err := c.port.Read(buf)
+		var ev readEvent
+		if n > 0 {
+			ev.items = sc.Feed(buf[:n])
+		}
+		ev.err = err
+		if len(ev.items) != 0 || err != nil {
+			select {
+			case c.events <- ev:
+			case <-c.quit:
+				return
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (l *Link) handleRead(ev readEvent) {
+	for _, it := range ev.items {
+		l.route(it)
+	}
+	if ev.err != nil {
+		l.lose(ev.err)
+	}
+}
+
+// lose drops the port after a read or write error and ends everything that
+// depended on it; Run reopens the port later.
+func (l *Link) lose(err error) {
+	if l.conn == nil {
+		return
+	}
+	l.closeConn()
+	l.log.Warn("machine link lost", "err", err)
+	l.sink.Broadcast(frame.Encode(frame.Text(lostLinkText)))
+	l.dropAll()
+}
+
+func (l *Link) closeConn() {
+	close(l.conn.quit)
+	if err := l.conn.port.Close(); err != nil {
+		l.log.Debug("closing machine port", "err", err)
+	}
+	l.conn = nil
+	l.up.Store(false)
+	l.polls = nil
+}
+
+// dropAll ends work that cannot outlive the port: the machine forgets a
+// transfer and any re-sends once the cable is gone, so nothing is retried.
+func (l *Link) dropAll() {
+	if l.session != nil {
+		l.endSession()
+	}
+	l.abortTxns()
+	l.halt = nil
+	l.priorities = nil
+}
+
+// shutdown stops accepting work, runs what was already accepted (with the
+// port closed, so lines end at once and writes are refused), then ends
+// everything still waiting on the link.
+func (l *Link) shutdown() {
+	close(l.stopped)
+	// Once the write lock is held, no post is between its check and its send.
+	l.postMu.Lock()
+	l.postMu.Unlock()
+	if l.conn != nil {
+		l.closeConn()
+	}
+	for {
+		select {
+		case fn := <-l.prio:
+			fn()
+		case fn := <-l.reqs:
+			fn()
+		default:
+			l.dropAll()
+			if p := l.pendingOpen; p != nil {
+				l.pendingOpen = nil
+				p.finish(nil, ErrBusy)
+			}
+			return
+		}
+	}
+}
+
+// write sends one frame, keeping the pacing gap after the previous one. It
+// reports false when the port is down or the write failed.
+func (l *Link) write(f frame.Frame) bool {
+	if l.conn == nil {
+		return false
+	}
+	if d := time.Until(l.nextWrite); d > 0 {
+		time.Sleep(d)
+	}
+	_, err := l.conn.port.Write(frame.Encode(f))
+	l.nextWrite = time.Now().Add(l.cfg.Pace)
+	if err != nil {
+		l.lose(err)
+		return false
+	}
+	l.wseq++
+	return true
+}
+
+func (l *Link) writeLine(text string) bool {
+	return l.write(frame.Frame{Type: frame.TypeCtrlMulti, Payload: []byte(text)})
+}
+
+func (l *Link) poll() {
+	if l.conn == nil || l.session != nil {
+		return
+	}
+	l.expirePolls(time.Now())
+	if l.write(frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{'?'}}) {
+		l.polls = append(l.polls, pollRecord{seq: l.wseq, at: time.Now()})
+	}
+}
+
+// expirePolls forgets `?` writes that went unanswered, so a lost query does
+// not shift the matching of later replies for good.
+func (l *Link) expirePolls(now time.Time) {
+	for len(l.polls) > 0 && now.Sub(l.polls[0].at) > l.cfg.StatusMaxAge {
+		l.polls = l.polls[1:]
+	}
+}
+
+// route sends one machine item to wherever it belongs.
+func (l *Link) route(it frame.Item) {
+	now := time.Now()
+	if it.Frame == nil {
+		if l.cur != nil && l.session == nil {
+			l.noteOutput(l.cur)
+			l.deliverCur(it.Raw)
+		}
+		return
+	}
+	f := *it.Frame
+	if f.Type == frame.TypeStatus {
+		l.cache.Set(f.Payload, now)
+		l.checkHaltStatus(now)
+		return
+	}
+	confirms := false
+	if f.Type == frame.TypeText {
+		confirms = l.confirmPriority(f.Payload)
+		if proto.IsHaltConfirmation(f.Payload) {
+			l.stopHalt("halt text")
+		}
+	}
+	switch {
+	case l.session != nil:
+		l.routeSession(f, it.Wire, confirms)
+	case l.cur != nil:
+		l.routeTxn(f, it.Wire, confirms)
+	default:
+		l.routeIdle(f, it.Wire, confirms, now)
+	}
+}
+
+// routeIdle handles output that arrives outside any transaction or session.
+func (l *Link) routeIdle(f frame.Frame, wire []byte, broadcast bool, now time.Time) {
+	switch {
+	case broadcast:
+	case isTransferFrame(f.Type):
+		l.log.Debug("dropping machine transfer frame outside a session", "type", f.Type)
+		return
+	case f.Type != frame.TypeText:
+	case proto.IsStaleMarker(f.Payload):
+		return
+	case proto.IsStrayOK(f.Payload):
+		return
+	case !proto.IsBroadcastText(f.Payload) && l.follow.active(now):
+		l.follow.until = now.Add(l.follow.quiet)
+		l.sink.Deliver(l.follow.client, wire)
+		return
+	}
+	l.sink.Broadcast(wire)
+}
+
+func isTransferFrame(t byte) bool {
+	return t >= frame.TypeFileStart && t <= frame.TypeFileRetry
+}

@@ -1,0 +1,196 @@
+package machine
+
+import (
+	"slices"
+	"time"
+
+	"github.com/V2arK/carvera-gateway/internal/frame"
+	"github.com/V2arK/carvera-gateway/internal/proto"
+)
+
+const (
+	haltByte = 0x18
+	// haltResend, haltLimit and haltB5Resend bound the halt confirmation
+	// loop: a firmware still leaving a cancelled transfer may ignore the first
+	// B5 and stay deaf for up to 29 s.
+	haltResend   = 200 * time.Millisecond
+	haltLimit    = 30 * time.Second
+	haltB5Resend = time.Second
+	// priorityResend and priorityMaxWrites bound re-sends of abort, suspend
+	// and resume, which the FIFO can lose while the firmware is busy.
+	priorityResend    = 500 * time.Millisecond
+	priorityMaxWrites = 5
+	// cancelGap lets the firmware leave its transfer after B5 before it can
+	// act on the byte or line that caused the cancel.
+	cancelGap  = 50 * time.Millisecond
+	alarmState = "Alarm"
+)
+
+// haltLoop re-sends 0x18 until the machine shows that it halted.
+type haltLoop struct {
+	// seq is the write sequence of the first 0x18; only a status from a `?`
+	// written after it reflects the halt.
+	seq        uint64
+	start      time.Time
+	isResendB5 bool
+	lastB5     time.Time
+}
+
+// priorityLine is an abort/suspend/resume awaiting its confirmation text.
+type priorityLine struct {
+	text   string
+	writes int
+}
+
+// Realtime writes a single A1 byte ahead of all queued work. Feed hold, cycle
+// start and halt cancel a running transfer first; other bytes (the jog
+// keepalive) are dropped while a transfer runs.
+func (l *Link) Realtime(b byte) {
+	l.post(l.prio, func() { l.realtime(b) })
+}
+
+func (l *Link) realtime(b byte) {
+	if l.conn == nil {
+		l.log.Warn("dropping realtime byte while the machine link is down", "byte", b)
+		return
+	}
+	isCancelled := false
+	if l.session != nil {
+		if !proto.IsRealtime(b) {
+			l.log.Debug("dropping realtime byte during a transfer", "byte", b)
+			return
+		}
+		l.cancelSessionFor("realtime byte")
+		isCancelled = true
+	}
+	if b == haltByte && l.halt != nil {
+		// Concurrent halts share the running loop, which already re-sends.
+		return
+	}
+	if !l.write(frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{b}}) {
+		return
+	}
+	if b == haltByte {
+		now := time.Now()
+		h := &haltLoop{seq: l.wseq, start: now, isResendB5: isCancelled, lastB5: now}
+		l.halt = h
+		l.armHalt(h)
+	}
+}
+
+func (l *Link) armHalt(h *haltLoop) {
+	time.AfterFunc(haltResend, func() {
+		l.post(l.prio, func() {
+			if l.halt == h {
+				l.haltTick(h)
+			}
+		})
+	})
+}
+
+func (l *Link) haltTick(h *haltLoop) {
+	now := time.Now()
+	if now.Sub(h.start) >= haltLimit {
+		l.log.Warn("halt not confirmed; giving up", "after", haltLimit)
+		l.halt = nil
+		return
+	}
+	if h.isResendB5 && now.Sub(h.lastB5) >= haltB5Resend {
+		if !l.write(frame.Frame{Type: frame.TypeFileCancel}) {
+			return
+		}
+		h.lastB5 = now
+	}
+	if !l.write(frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{haltByte}}) {
+		return
+	}
+	l.armHalt(h)
+}
+
+func (l *Link) stopHalt(reason string) {
+	if l.halt == nil {
+		return
+	}
+	l.log.Info("halt confirmed", "by", reason)
+	l.halt = nil
+}
+
+// checkHaltStatus matches a status reply to the oldest outstanding `?` and
+// ends the halt loop when that query was written after the 0x18.
+func (l *Link) checkHaltStatus(now time.Time) {
+	l.expirePolls(now)
+	if len(l.polls) == 0 {
+		return
+	}
+	p := l.polls[0]
+	l.polls = l.polls[1:]
+	if l.halt != nil && p.seq > l.halt.seq && l.cache.State() == alarmState {
+		l.stopHalt("alarm status")
+	}
+}
+
+// Priority writes abort, suspend or resume ahead of the queue without
+// waiting for the in-flight transaction, then re-sends it until confirmed.
+func (l *Link) Priority(text string) {
+	l.post(l.prio, func() { l.priority(text) })
+}
+
+func (l *Link) priority(text string) {
+	if l.conn == nil {
+		l.log.Warn("dropping priority line while the machine link is down", "line", text)
+		return
+	}
+	if l.session != nil {
+		l.cancelSessionFor("priority line")
+	}
+	if !l.writeLine(text) {
+		return
+	}
+	l.priorities = slices.DeleteFunc(l.priorities, func(p *priorityLine) bool { return p.text == text })
+	p := &priorityLine{text: text, writes: 1}
+	l.priorities = append(l.priorities, p)
+	l.armPriority(p)
+}
+
+func (l *Link) armPriority(p *priorityLine) {
+	time.AfterFunc(priorityResend, func() {
+		l.post(l.prio, func() { l.resendPriority(p) })
+	})
+}
+
+func (l *Link) resendPriority(p *priorityLine) {
+	if !slices.Contains(l.priorities, p) {
+		return
+	}
+	if p.writes >= priorityMaxWrites {
+		l.log.Warn("priority line not confirmed", "line", p.text, "writes", p.writes)
+		l.priorities = slices.DeleteFunc(l.priorities, func(q *priorityLine) bool { return q == p })
+		return
+	}
+	if !l.writeLine(p.text) {
+		return
+	}
+	p.writes++
+	l.armPriority(p)
+}
+
+// confirmPriority reports whether text confirms a pending priority line; the
+// confirmation is then broadcast wherever it arrives.
+func (l *Link) confirmPriority(payload []byte) bool {
+	i := slices.IndexFunc(l.priorities, func(p *priorityLine) bool { return proto.PriorityConfirmed(p.text, payload) })
+	if i < 0 {
+		return false
+	}
+	l.priorities = slices.Delete(l.priorities, i, i+1)
+	return true
+}
+
+// cancelSessionFor makes the link take back a transfer session: B5 to the
+// machine, the owner's Send/Recv fail at once, then a gap so the firmware
+// has left the transfer before the caller's write.
+func (l *Link) cancelSessionFor(reason string) {
+	l.log.Info("cancelling transfer session", "reason", reason, "client", l.session.owner)
+	l.write(frame.Frame{Type: frame.TypeFileCancel})
+	l.endSession()
+	time.Sleep(cancelGap)
+}
