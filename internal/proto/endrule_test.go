@@ -69,7 +69,7 @@ func TestEndRules(t *testing.T) {
 }
 
 func TestNeedsMarker(t *testing.T) {
-	for _, c := range []string{"$J X1 F100", "$X", "play /sd/gcodes/a.nc", "time 1763400000", "config-set sd a b"} {
+	for _, c := range []string{"$J X1 F100", "$J=G91X1F100", "$j=G91X1F100", "$X", "$X extra", "play /sd/gcodes/a.nc", "time 1763400000", "config-set sd a b"} {
 		if !EndRuleFor(c).NeedsMarker() {
 			t.Errorf("NeedsMarker(%q) = false", c)
 		}

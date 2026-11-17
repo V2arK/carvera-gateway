@@ -19,7 +19,7 @@ const (
 // line, plus the end marker when its command needs one, fits the firmware limit.
 func NormalizeA2(payload []byte) (text string, ok bool) {
 	text = strings.TrimRight(string(payload), "\r\n")
-	if text == "" || len(text) > MaxA2Payload {
+	if strings.TrimSpace(text) == "" || len(text) > MaxA2Payload {
 		return "", false
 	}
 	if len(text) > maxMarkedA2Payload && EndRuleFor(text).NeedsMarker() {

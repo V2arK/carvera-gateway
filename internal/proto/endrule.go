@@ -82,7 +82,11 @@ func EndRuleFor(text string) EndRule {
 			return EndRule{Limit: ShortLimit, kind: endTextLine, prefix: "time = "}
 		}
 		return EndRule{Limit: ShortLimit, kind: endMarker}
-	case "$j", "$x":
+	case "$x":
+		return EndRule{Limit: ShortLimit, kind: endMarker}
+	}
+	// Grbl jog form "$J=G91X1F100" has no space; success prints nothing.
+	if lower := strings.ToLower(fields[0]); lower == "$j" || strings.HasPrefix(lower, "$j=") {
 		return EndRule{Limit: ShortLimit, kind: endMarker}
 	}
 	if isGCodeToken(token) {
@@ -184,4 +188,10 @@ func IsMarkerReply(payload []byte) (n uint64, ok bool) {
 		return 0, false
 	}
 	return n, true
+}
+
+// IsStaleMarker reports any "echo: gw..." reply, so the link can swallow
+// markers left over from earlier transactions whatever follows the prefix.
+func IsStaleMarker(payload []byte) bool {
+	return bytes.HasPrefix(payload, []byte(markerReply))
 }

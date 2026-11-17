@@ -14,6 +14,7 @@ func TestNormalizeA2(t *testing.T) {
 	}{
 		{"trims CRLF", "G0 X1\r\n", "G0 X1", true},
 		{"newline only is empty", "\n", "", false},
+		{"spaces only", "  \t\r\n", "", false},
 		{"255-byte G1", "G1" + strings.Repeat(" ", 253), "", false},
 		{"254-byte G1", "G1" + strings.Repeat(" ", 252), "G1" + strings.Repeat(" ", 252), true},
 		{"244-byte config-set", "config-set" + strings.Repeat("a", 234), "", false},
@@ -145,5 +146,18 @@ func TestIsStrayOK(t *testing.T) {
 	}
 	if IsStrayOK([]byte("ok T1\n")) {
 		t.Error("ok T1 treated as stray")
+	}
+}
+
+func TestIsStaleMarker(t *testing.T) {
+	for _, s := range []string{"echo: gw7\r\n", "echo: gwabc\n", "echo: gw"} {
+		if !IsStaleMarker([]byte(s)) {
+			t.Errorf("IsStaleMarker(%q) = false", s)
+		}
+	}
+	for _, s := range []string{"echo: hi\r\n", "ok\n"} {
+		if IsStaleMarker([]byte(s)) {
+			t.Errorf("IsStaleMarker(%q) = true", s)
+		}
 	}
 }
