@@ -1,0 +1,325 @@
+package fakemachine
+
+import (
+	"bytes"
+	"crypto/md5"
+	"encoding/binary"
+	"encoding/hex"
+	"io"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/V2arK/carvera-gateway/internal/frame"
+)
+
+const (
+	replyTimeout  = 2 * time.Second
+	silenceWindow = 200 * time.Millisecond
+	testRetryIdle = 150 * time.Millisecond
+)
+
+const idleStatus = "<Idle|MPos:0.0000,0.0000,0.0000,0.0000,0.0000|WPos:0.0000,0.0000,0.0000,0.0000,0.0000|F:0.0,3000.0,100.0|S:0.0,0.0,100.0,0,24.5,31.0,0,0,0|T:1,0.000,-1|W:0.00|C:2,0,0,1>\n"
+
+// host drives one end of the fake's pipe the way a controller would.
+type host struct {
+	t      *testing.T
+	port   io.ReadWriteCloser
+	frames chan frame.Frame
+}
+
+func newHost(t *testing.T, m *Machine) *host {
+	t.Helper()
+	h := &host{t: t, port: m.Port(), frames: make(chan frame.Frame, 256)}
+	go func() {
+		sc := frame.NewScanner(frame.MaxClientLen, true)
+		buf := make([]byte, 4096)
+		for {
+			n, err := h.port.Read(buf)
+			for _, it := range sc.Feed(buf[:n]) {
+				if it.Frame != nil {
+					h.frames <- *it.Frame
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	return h
+}
+
+func (h *host) send(f frame.Frame) {
+	h.t.Helper()
+	if _, err := h.port.Write(frame.Encode(f)); err != nil {
+		h.t.Fatalf("write %02X: %v", f.Type, err)
+	}
+}
+
+func (h *host) cmd(line string) {
+	h.send(frame.Frame{Type: frame.TypeCtrlMulti, Payload: []byte(line)})
+}
+
+func (h *host) rt(b byte) { h.send(frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{b}}) }
+
+func (h *host) next() frame.Frame {
+	h.t.Helper()
+	select {
+	case f := <-h.frames:
+		return f
+	case <-time.After(replyTimeout):
+		h.t.Fatal("timed out waiting for a frame")
+		return frame.Frame{}
+	}
+}
+
+func (h *host) expect(typ byte, payload string) {
+	h.t.Helper()
+	f := h.next()
+	if f.Type != typ || string(f.Payload) != payload {
+		h.t.Fatalf("got %02X %q, want %02X %q", f.Type, f.Payload, typ, payload)
+	}
+}
+
+func (h *host) expectSilence() {
+	h.t.Helper()
+	select {
+	case f := <-h.frames:
+		h.t.Fatalf("unexpected frame %02X %q", f.Type, f.Payload)
+	case <-time.After(silenceWindow):
+	}
+}
+
+func newMachine(t *testing.T, opts Options) (*Machine, *host) {
+	t.Helper()
+	m := New(opts)
+	t.Cleanup(m.Close)
+	return m, newHost(t, m)
+}
+
+func u32(v uint32) []byte { return binary.BigEndian.AppendUint32(nil, v) }
+
+func viewPayload(total uint32, size uint16) []byte {
+	return binary.BigEndian.AppendUint16(u32(total), size)
+}
+
+func md5Hex(b []byte) string {
+	sum := md5.Sum(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func testData(n int) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte(i*7 + 3)
+	}
+	return b
+}
+
+// uploadAfterView answers the fake's B3 requests with packets of size bytes
+// until it reports success.
+func (h *host) uploadAfterView(data []byte, size int) {
+	h.t.Helper()
+	total := (len(data) + size - 1) / size
+	h.send(frame.Frame{Type: frame.TypeFileView, Payload: viewPayload(uint32(total), uint16(size))})
+	for seq := 1; seq <= total; seq++ {
+		h.expect(frame.TypeFileData, string(u32(uint32(seq))))
+		chunk := data[(seq-1)*size : min(seq*size, len(data))]
+		h.send(frame.Frame{Type: frame.TypeFileData, Payload: append(u32(uint32(seq)), chunk...)})
+	}
+	h.expect(frame.TypeFileEnd, "ok\r\n")
+}
+
+func TestFakeStatusReply(t *testing.T) {
+	_, h := newMachine(t, Options{})
+	h.rt('?')
+	h.expect(frame.TypeStatus, idleStatus)
+}
+
+func TestFakeVersionReply(t *testing.T) {
+	_, h := newMachine(t, Options{})
+	h.cmd("version")
+	h.expect(frame.TypeText, "version = 1.0.8\n")
+}
+
+func TestFakeLsListsAndFinishes(t *testing.T) {
+	_, h := newMachine(t, Options{Files: map[string][]byte{
+		"/sd/gcodes/a.nc":       []byte("G0X0"),
+		"/sd/gcodes/my part.nc": []byte("G1"),
+		"/sd/gcodes/sub/b.nc":   []byte("x"),
+		"/sd/config.txt":        []byte("cfg"),
+	}})
+	h.cmd("ls -e -s /sd/gcodes")
+	f := h.next()
+	if f.Type != frame.TypeLoadInfo {
+		t.Fatalf("got %02X %q, want 83 listing", f.Type, f.Payload)
+	}
+	got := string(f.Payload)
+	for _, want := range []string{"a.nc 4 ", "my\x01part.nc 2 ", "sub/ 0 "} {
+		if !strings.Contains(got, want) {
+			t.Errorf("listing %q lacks %q", got, want)
+		}
+	}
+	if strings.Contains(got, "config.txt") {
+		t.Errorf("listing %q includes a file outside the directory", got)
+	}
+	h.expect(frame.TypeLoadFinish, "Load directory finished.\r\n")
+
+	h.cmd("ls -e -s /sd/empty")
+	h.expect(frame.TypeLoadError, "Could not open directory!\r\n")
+}
+
+func TestFakeUpload128(t *testing.T) {
+	m, h := newMachine(t, Options{RetryIdle: time.Minute})
+	data := testData(300)
+	h.send(frame.Frame{Type: frame.TypeFileStart, Payload: []byte("upload /sd/gcodes/x.nc.lz\n")})
+	h.send(frame.Frame{Type: frame.TypeFileMD5, Payload: []byte(md5Hex(data))})
+	h.expect(frame.TypeFileView, "ok\r\n")
+	h.uploadAfterView(data, 128)
+	h.expect(frame.TypeText, "#Info: decompart = 1\r\n")
+	h.expect(frame.TypeText, "Info: upload success: /sd/gcodes/x.nc.\r\n")
+
+	got, ok := m.File("/sd/gcodes/x.nc")
+	if !ok || !bytes.Equal(got, data) {
+		t.Fatalf("stored file = %d bytes (ok=%v), want the 300 uploaded bytes", len(got), ok)
+	}
+}
+
+func TestFakeDownload(t *testing.T) {
+	data := testData(300)
+	_, h := newMachine(t, Options{RetryIdle: time.Minute, Files: map[string][]byte{"/sd/config.txt": data}})
+	h.send(frame.Frame{Type: frame.TypeFileStart, Payload: []byte("download /sd/config.txt\n")})
+	h.expect(frame.TypeFileMD5, md5Hex(data))
+	h.send(frame.Frame{Type: frame.TypeFileView})
+	h.expect(frame.TypeFileView, string(viewPayload(3, 128)))
+	var got []byte
+	for seq := uint32(1); seq <= 3; seq++ {
+		h.send(frame.Frame{Type: frame.TypeFileData, Payload: u32(seq)})
+		f := h.next()
+		if f.Type != frame.TypeFileData || !bytes.Equal(f.Payload[:4], u32(seq)) {
+			t.Fatalf("got %02X %x, want B3 seq %d", f.Type, f.Payload, seq)
+		}
+		got = append(got, f.Payload[4:]...)
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatalf("downloaded %d bytes that differ from the file", len(got))
+	}
+	h.send(frame.Frame{Type: frame.TypeFileEnd})
+	h.expect(frame.TypeFileEnd, "ok\r\n")
+	h.expect(frame.TypeText, "Info: download success: /sd/config.txt.\r\n")
+}
+
+func TestFakeIgnoresHaltDuringTransfer(t *testing.T) {
+	m, h := newMachine(t, Options{RetryIdle: time.Minute})
+	h.send(frame.Frame{Type: frame.TypeFileStart, Payload: []byte("upload /sd/gcodes/a.nc\n")})
+	h.send(frame.Frame{Type: frame.TypeFileMD5, Payload: []byte(md5Hex([]byte("G0")))})
+	h.expect(frame.TypeFileView, "ok\r\n")
+
+	h.rt(0x18)
+	h.rt('?')
+	h.expectSilence()
+	if s := m.State(); s != "Idle" {
+		t.Fatalf("state = %q during transfer, want Idle", s)
+	}
+
+	h.send(frame.Frame{Type: frame.TypeFileCancel})
+	h.rt(0x18)
+	h.expect(frame.TypeText, "ALARM: Abort during cycle\r\n")
+	h.expect(frame.TypeText, "error: upload canceled\r\n")
+	if s := m.State(); s != "Alarm" {
+		t.Fatalf("state = %q after halt, want Alarm", s)
+	}
+}
+
+func TestFakeHaltKeepsHigherPrecedenceState(t *testing.T) {
+	m, h := newMachine(t, Options{})
+	m.SetState("Tool")
+	h.rt(0x18)
+	h.expect(frame.TypeText, "ALARM: Abort during cycle\r\n")
+	if s := m.State(); s != "Tool" {
+		t.Fatalf("state = %q, want Tool kept", s)
+	}
+}
+
+func TestFakeScriptOverridesWithOwnDelay(t *testing.T) {
+	const delay = 500 * time.Millisecond
+	_, h := newMachine(t, Options{Script: map[string]Reply{
+		"version": {Delay: delay, Frames: []frame.Frame{frame.Text("version = 9.9.9\n")}},
+	}})
+	start := time.Now()
+	h.cmd("version")
+	h.rt('?')
+	h.expect(frame.TypeStatus, idleStatus)
+	// Generous bound for -race; the point is that status is not queued
+	// behind the delayed reply.
+	if el := time.Since(start); el >= delay/2 {
+		t.Fatalf("status took %v while a scripted reply was pending", el)
+	}
+	h.expect(frame.TypeText, "version = 9.9.9\n")
+	if el := time.Since(start); el < delay {
+		t.Fatalf("scripted reply after %v, want at least %v", el, delay)
+	}
+}
+
+func TestFakeDropNext(t *testing.T) {
+	m, h := newMachine(t, Options{})
+	isVersion := func(f frame.Frame) bool {
+		return f.Type == frame.TypeCtrlMulti && string(f.Payload) == "version"
+	}
+	m.DropNext(isVersion, 1)
+	h.cmd("version")
+	h.expectSilence()
+	h.cmd("version")
+	h.expect(frame.TypeText, "version = 1.0.8\n")
+
+	n := 0
+	for _, f := range m.Received() {
+		if isVersion(f) {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("Received() holds %d version frames, want 1", n)
+	}
+}
+
+func TestFakeSDOpenDelayLosesB1(t *testing.T) {
+	m, h := newMachine(t, Options{SDOpenDelay: 100 * time.Millisecond, RetryIdle: testRetryIdle})
+	data := testData(200)
+	md5Frame := frame.Frame{Type: frame.TypeFileMD5, Payload: []byte(md5Hex(data))}
+	h.send(frame.Frame{Type: frame.TypeFileStart, Payload: []byte("upload /sd/gcodes/b.nc\n")})
+	time.Sleep(10 * time.Millisecond)
+	h.send(md5Frame)
+
+	h.expect(frame.TypeFileRetry, "ok\r\n")
+	h.send(md5Frame)
+	h.expect(frame.TypeFileView, "ok\r\n")
+	h.uploadAfterView(data, 128)
+	h.expect(frame.TypeText, "Info: upload success: /sd/gcodes/b.nc.\r\n")
+
+	got, ok := m.File("/sd/gcodes/b.nc")
+	if !ok || !bytes.Equal(got, data) {
+		t.Fatalf("stored file = %d bytes (ok=%v), want the 200 uploaded bytes", len(got), ok)
+	}
+}
+
+func TestFakeUnplugReplug(t *testing.T) {
+	m := New(Options{})
+	t.Cleanup(m.Close)
+	old := m.Port()
+	m.Unplug()
+	if _, err := old.Write(frame.Encode(frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{'?'}})); err == nil {
+		t.Fatal("write after Unplug succeeded")
+	}
+	if _, err := old.Read(make([]byte, 1)); err == nil {
+		t.Fatal("read after Unplug succeeded")
+	}
+
+	m.Replug()
+	if m.Port() == old {
+		t.Fatal("Port() after Replug returned the unplugged end")
+	}
+	h2 := newHost(t, m)
+	h2.rt('?')
+	h2.expect(frame.TypeStatus, idleStatus)
+}
