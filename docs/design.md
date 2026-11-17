@@ -1,0 +1,263 @@
+# carvera-gateway design
+
+## Problem
+
+The Makera Carvera Air (stock firmware v1.0.8, `makera` framed protocol) talks to one
+controller at a time. The owner is one person with several devices: a Raspberry Pi 5 with a
+7" touchscreen next to the machine, a laptop, and an Android phone. He wants every device's
+controller app connected at the same time, seeing live state, and able to operate the
+machine, switching devices without disconnecting anything.
+
+## Goals
+
+- G1. One process on the Pi owns the only machine link (USB FTDI serial).
+- G2. Any number of controller clients connect at once: the Pi's local Carvera Community
+  Controller (`127.0.0.1:2222`) and remote Community / official Makera controllers
+  (desktop and Android) over TCP 2222, found through UDP 3333 discovery.
+- G3. Every client shows live status at all times, and shows "no communication" when the
+  machine is not reachable.
+- G4. All clients are equal: any client can send any command at any time, and the gateway
+  never disconnects a client. There is no notion of an active or main client.
+- G5. Hold, resume, halt, and the job Pause/Resume/Stop buttons from any client reach the
+  machine without waiting behind other clients' commands.
+- G6. File upload and download of any size work from any client.
+- G7. No permission differences between clients (owner's decision).
+- G8. Runs as a systemd service; survives client crashes, client reconnects, and USB unplug.
+
+## Non-goals
+
+- Multiple people operating at once; conflict resolution beyond first-come-first-served.
+- Changing the firmware or the controller apps.
+- A web UI. (Phone access is through the Android controller apps.)
+- Wi-Fi link to the machine. The machine's own Wi-Fi is turned off
+  (`config-set sd wifi.enable false`).
+- Caching replies or files to save machine round trips.
+
+## Facts the design rests on
+
+Protocol details, with sources, are in [protocol.md](protocol.md). The load-bearing ones:
+
+- Machine replies carry no request id; a reply belongs to whatever was asked last.
+- Clients poll `?` about every 0.2 s (Community) / 0.3 s (official). Community shows
+  "Waiting on Comms" after 1.5 s without status; official disconnects after 10 s and
+  reconnects. Both reconnect when the socket closes.
+- The firmware answers `?` from its idle loop independently of its command queue, as an
+  81 frame that cannot be confused with command output.
+- The serial receiver drops frames whose LEN exceeds 513 and A2 text that does not fit its
+  255-byte ring buffer; it has no software buffer (16-byte UART FIFO, polled from the idle
+  loop) and never reports dropped frames.
+- TCP clients transfer files in 8192-byte packets; serial transfers use 128-byte packets.
+  During an upload the client waits at most 40 s for any frame; during a download it sends
+  B6 after 5 s of silence and gives up after 50 errors.
+- While the firmware is in a file transfer it processes neither status queries nor halt.
+  On a host B5 it leaves the transfer at once (sending no B5 back), keeps serving its idle
+  loop, and prints an error text about 1 s later.
+- `abort`, `suspend` and `resume` (the job Stop/Pause/Resume buttons) are A2 text lines.
+- `$J` prints nothing on success; `$X` prints only when halted; `$H`, `G28`, `G38.x`, `M6`
+  print `ok` only after the motion finishes.
+- Error output arrives as several 90 frames (`error:`, reason, `Entering Alarm/Halt state\n`).
+- A new client sends a raw `echo echo` probe and must receive nothing until it sends its
+  first valid frame, or it selects the wrong protocol.
+- The official controller treats every 90/81/82 frame as one line, so machine frames are
+  relayed byte-for-byte, never merged or split.
+
+## Architecture
+
+```
+  clients (TCP 2222)                 gateway (Go, one process)                 machine
+ ┌──────────────┐   frames   ┌──────────────────────────────────────┐  serial ┌───────────┐
+ │ Pi HMI (lo)  │──────────▶ │ server ─▶ route ─▶ machine.Link       │ ──────▶ │ Carvera   │
+ │ laptop       │◀────────── │    ▲         │      ▲     │           │ ◀────── │ Air       │
+ │ phone        │            │    │   status.Cache  files (relay)    │         └───────────┘
+ └──────────────┘            │  discovery (UDP 3333)                 │
+                             └──────────────────────────────────────┘
+```
+
+| Component | Responsibility |
+|---|---|
+| `frame` | Encode/decode/scan makera frames; CRC-16/XMODEM; size limits. |
+| `proto` | Classify client frames; per-command end rules; broadcast-class text. |
+| `status` | Latest 0x81 payload and its age. |
+| `machine.Link` | Owns the serial port. Single writer with pacing; 200 ms status ticker; transaction queue; priority lines; realtime bytes with halt confirmation; exclusive transfer sessions; reopen after errors. |
+| `files` | Streaming relay of client uploads/downloads between 8192-byte client packets and 128-byte machine packets. |
+| `server` | TCP accept, per-client read/write loops, probe silence, routing, broadcast. |
+| `discovery` | Machine-style UDP 3333 advertisement. |
+| `gateway` | `Run(ctx, Config, Opener, net.Listener, *slog.Logger)`: wires everything; used by `cmd/carvera-gateway` and end-to-end tests. |
+| `fakemachine` (tests) | Firmware 1.0.8 model built from protocol.md. |
+
+## Behaviour
+
+### Serial writes
+- One goroutine writes. After each frame it waits a pacing gap (default 5 ms) before the
+  next. The gap is a config value because the safe minimum is only known on hardware.
+- A2 text is trimmed of trailing CR/LF; empty lines are dropped; lines longer than
+  254 bytes are rejected (logged, the sender gets 90 `error: line too long\n`).
+
+### Status (G3)
+- The gateway sends `?` every 200 ms except while a transfer session holds the link,
+  and stores each 0x81 reply in `status.Cache` with its arrival time. 81 frames never go
+  to clients directly and never count as command output.
+- A client's `?` is answered from the cache with an 0x81 frame if the cached status is
+  younger than 1.5 s, or if a transfer session is running (the machine is deaf then; the
+  last status is served unchanged). Otherwise the client gets no reply, so its UI shows
+  that communication is lost.
+
+### Realtime and priority (G5)
+- A1 `!`, `~`, `0x18` from any client are written ahead of everything queued.
+- If a transfer session holds the link, `machine.Link` itself (the only writer) cancels it:
+  it writes B5 to the machine, marks the session cancelled (the session owner's pending and
+  later `Send`/`Recv` return `ErrCancelled` at once), waits 50 ms, then writes the byte.
+  The client of the cancelled transfer receives B5.
+- Halt confirmation: after `0x18` the link watches for the firmware's halt text
+  (`ALARM: Abort during cycle` or `HALTED`) or a status whose state is `Alarm` from a `?`
+  written after the `0x18`. While the confirmation loop runs, `Open` returns `ErrBusy`.
+  The loop also stops when any client sends `$X` or `M999` (the operator has seen the halt
+  and is unlocking), and concurrent halts share one loop. Until one
+  arrives it writes `0x18` again every 200 ms, and if a transfer was just cancelled it also
+  re-writes B5 every 1 s, for at most 30 s. (A cancelled firmware may ignore the first B5
+  and stay deaf for up to 29 s; status may show `Tool`/`Pause` instead of `Alarm`.)
+- A2 lines `abort`, `suspend`, `resume` are priority lines: written ahead of the queue
+  (cancelling a transfer session first, like realtime bytes), without waiting for the
+  in-flight transaction to end. Their output is broadcast. Each is confirmed by its reply
+  text and re-sent every 500 ms, at most 5 times, until confirmed:
+
+| Line | Confirmed by 90 text starting with |
+|---|---|
+| `abort` | `Aborted`, `Not currently playing` |
+| `suspend` | `Suspending`, `Suspended,`, `Already suspended` |
+| `resume` | `Resuming`, `Playing file resumed`, `Not suspended` |
+
+- Pending re-sends of a priority line are dropped as soon as any client queues `play`.
+- Only the halt byte stops the machine immediately: the firmware runs `abort`, `suspend`
+  and `resume` only after a blocking command in progress (`$H`, `G28`, `G38.*`) finishes.
+- Other A1 bytes (e.g. the 0x1A jog keepalive) are forwarded when no transfer session runs,
+  dropped otherwise.
+
+### Command queue and reply routing (G4)
+- All other A2 lines from all clients go into one FIFO and are sent one at a time. A
+  transaction is one line plus the machine output until its end rule:
+
+| Command | Ends on | Time limit |
+|---|---|---|
+| `ls`, `rm`, `mv`, `mkdir` | an 84 or 85 frame | 5 s |
+| `diagnose` | an 82 frame | 5 s |
+| `version`, `model`, `ftype`, `time` | a 90 frame starting with `version = ` / `model = ` / `ftype = ` / `time = ` | 5 s |
+| `$H`, `G28`, `G38.*`, `M6`, `M490`–`M499` (matched as whole tokens, so `M600` is not `M6`) | a complete line `ok` or `error...` | 120 s |
+| `$J ...`, `$X`, `time <n>`, `play`, `goto`, `progress`, `config-*`, `echo`, `cat`, anything not listed | the end marker (below) | 5 s |
+| other G/M/T/S lines and `$` lines | a complete line `ok` or `error...` | 5 s |
+
+- End marker: for commands whose output has no recognisable end, the link sends the
+  command and `echo gw<N>` (N = a counter modulo 1000) in one A2 frame, `"<cmd>\necho gw<N>"`; the
+  firmware splits stored text at `\n` and runs the two lines in order (one frame, so no
+  extra receive-buffer pressure). The gateway is the firmware's only stream, so the
+  90 `echo: gw<N>\r\n` reply marks the end of the command's output exactly. That reply is
+  swallowed; any other `echo: gw…` reply (a stale marker) is swallowed too. The 254-byte
+  limit applies to the combined payload.
+
+- "Complete line" means the 90 payloads received in this transaction, concatenated, contain
+  a line (ending in `\n`) equal to `ok` or starting with `ok ` or `error`; for `error`, the
+  transaction continues until `Entering Alarm/Halt state` or 150 ms of quiet.
+- Repeated `0x18` and priority lines may print repeated ALARM or status lines on every
+  client; this is accepted.
+- Output inside a transaction goes to the requesting client only, except broadcast-class
+  90 text (starts with `ALARM`, `ERROR`, `HALTED`, `echo:`, `Done ATC`, `Done printing`,
+  `[PRB:`, `Aborted`, `Not currently playing`, `Suspend`, `Playing file resumed`,
+  `Job restarted`), which goes to all clients.
+- Output outside any transaction is broadcast, except a stray 90 `ok\r\n`/`ok\n`, which is
+  dropped (it belongs to a transaction that already timed out).
+- Raw (unframed) machine bytes go to the requester inside a transaction and are discarded
+  outside one.
+- B-frames from a client that has no transfer running are dropped.
+
+### Files (G6)
+Transfers are relayed while they happen; nothing is buffered beyond one client packet.
+Only one transfer runs at a time. A client sending B0 while another transfer runs, or
+while a 120 s-limit command is in flight, or when the link cannot be had within 5 s, gets
+B5 and 90 `error: Machine is busy.\r\n`. Each transfer runs in its own goroutine, fed with
+the client's B-frames by the connection's read loop (which keeps routing `?` and realtime).
+
+Upload (client → machine):
+1. Client B0 `upload <path>` + B1 md5. Gateway opens a transfer session, sends machine
+   B0, waits 200 ms (the firmware is creating files on the SD card and is not reading),
+   sends the client's B1 unchanged; replies client B2 `ok\r\n`.
+2. Client B2 `total,P`. If `total` is 0 the client gets B5 and 90 `error: empty file\r\n`.
+   Otherwise the gateway requests client packet `total` (B3 seq=total) to learn the exact
+   size: `size = (total-1)*P + len(last)`.
+3. Machine B2 `ok\r\n` → gateway sends machine B2 `ceil(size/128),128`.
+4. Machine B3 seq k → gateway serves bytes `[(k-1)*128, min(k*128,size))`, requesting client
+   packet `((k-1)*128)/P + 1` when it is not the one held (clients seek on any seq).
+5. Machine B4 `ok\r\n` → client B4 `ok\r\n`; session released. The machine's following 90
+   text (`#Info: decompart`, `Info: upload success`, errors) goes to the uploader until
+   5 s pass with no such text (the link's follow-up route).
+6. Machine B5 or client B5 or client disconnect → B5 to the other side; release.
+7. Machine retries: machine B6 → resend the last frame sent to the machine; machine B1
+   (a re-request for the MD5) → resend the client's B1; a repeated machine B2 `ok\r\n` →
+   resend the machine B2 view (or, before the size is known, keep waiting for it).
+
+Download (machine → client):
+1. Client B0 `download <path>`. Gateway opens a session, sends machine B0.
+2. Machine B1 md5 → relayed to the client immediately.
+3. Client B5 (its cached MD5 matched) → machine B5; release. Client B2 → machine B2 empty.
+4. Machine B2 `total,128` → client B2 `ceil(total/64),8192`.
+5. Client B3 seq n → gateway requests machine packets `(n-1)*64+1 … min(n*64,total)`,
+   concatenates, sends client B3 n.
+6. After the last machine packet the gateway sends machine B4; machine B4 `ok\r\n` and the
+   client's B4 → client B4 `ok\r\n`; release. Following `Info: download success` text goes
+   to the downloader.
+7. Client B6 → resend the last client frame. Machine B6 → resend the last frame sent to
+   the machine. Machine or client B5 / disconnect → B5 to the other side; release.
+
+### Discovery (G2)
+- Every 1 s, broadcast `<name>,<ip>,2222,0` to UDP port 3333 on every IPv4 broadcast
+  address of the up, non-loopback interfaces. Name default `Carvera Air (Pi)`, deliberately
+  different from the machine's own name.
+- A new client receives nothing until its first valid frame; bytes that are not part of a
+  valid frame (the raw `echo echo` probe) are discarded.
+
+### Clients
+- Each client has a bounded send queue (256 frames). If it is full, further non-transfer
+  frames for that client are dropped and logged; the connection stays open. Transfer frames
+  are written synchronously.
+
+### Failure handling (G8)
+- Client disconnect: its queued lines are removed; output of its in-flight transaction is
+  discarded; its transfer is cancelled.
+- The serial port is opened once and kept open; it is reopened only after a read/write
+  error, every 2 s until it succeeds. The library's default modem lines are used
+  (DTR/RTS asserted, as pyserial and the Community Controller do). Whether opening the
+  port resets the machine is checked on hardware before the service is enabled
+  (see Testing); if it does, the service must not use `Restart=always`.
+- On link loss: one 90 `ALARM: gateway lost machine link\n` is broadcast, the in-flight
+  transaction and transfer end, clients stay connected and stop getting status (G3).
+
+## Configuration
+
+Flags: `-serial` (default `/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A50285BI-if00-port0`),
+`-baud` (115200), `-listen` (`:2222`), `-name` (`Carvera Air (Pi)`), `-pace` (5ms),
+`-log-level` (info).
+
+## Known limitations
+
+- Community computes local time with daylight saving, official without; if both connect
+  while their clocks differ by more than 10 s they may each reset the machine clock on
+  connect. Harmless for machining.
+- During a transfer the machine is deaf; a halt first cancels the transfer.
+
+## Testing
+
+- Unit tests per package against byte-level fixtures from protocol.md.
+- `fakemachine` speaks the serial side over an in-memory pipe; integration tests run the
+  gateway against it with several simulated clients.
+- Hardware gate before enabling the service, in order: (1) start and stop the gateway
+  three times with the machine idle and confirm it does not reset; (2) two real Community
+  Controllers (Pi + laptop) plus the Android app see live status; (3) jog, MDI, upload,
+  download, halt during an upload; spindle off, no tool, Z raised; (4) run `config-set`,
+  `play` and `cat` and check the gateway log for 5 s transaction timeouts; tune `-pace` if
+  commands are lost.
+
+## Deployment
+
+Static `linux/arm64` binary at `/usr/local/bin/carvera-gateway`, systemd unit running as
+system user `carvera-gw` with `SupplementaryGroups=dialout`. The Pi's Controller connects to
+`127.0.0.1`. ufw already allows 2222/tcp from the LAN and tailscale0; UDP 3333 broadcast is
+outbound.
