@@ -1,0 +1,16 @@
+[Unit]
+Description=Carvera serial gateway for controller apps
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=carvera-gw
+SupplementaryGroups=dialout
+ExecStart=/usr/local/bin/carvera-gateway
+# on-failure, not always: whether opening the port resets the machine is
+# checked in the hardware gate before this unit is enabled.
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

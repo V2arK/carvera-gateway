@@ -1,0 +1,71 @@
+# carvera-gateway
+
+A Raspberry Pi service that owns a Carvera Air's only USB serial link (stock firmware
+1.0.8) and lets several controller apps (Carvera Community Controller, the official Makera
+controllers on desktop and Android) connect to it over TCP 2222 at the same time. Every
+client sees live status and can command, halt and transfer files. The gateway advertises
+itself on UDP 3333 like a machine, so the apps find it in their device lists.
+
+Design: [docs/design.md](docs/design.md). Protocol reference: [docs/protocol.md](docs/protocol.md).
+
+## Build
+
+```sh
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o carvera-gateway ./cmd/carvera-gateway
+```
+
+Tests: `go test -race ./... && go vet ./...`
+
+## Flags
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `-serial` | `/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A50285BI-if00-port0` | Machine serial port |
+| `-baud` | `115200` | Serial baud rate |
+| `-listen` | `:2222` | TCP address for controller apps |
+| `-name` | `Carvera Air (Pi)` | Name advertised on UDP 3333 |
+| `-pace` | `5ms` | Gap after every frame written to the machine |
+| `-log-level` | `info` | `debug`, `info`, `warn` or `error` |
+
+To change flags for the service, run `sudo systemctl edit carvera-gateway` and override
+`ExecStart` (an empty `ExecStart=` line first, then the new command).
+
+## Install on the Pi
+
+1. Turn the machine's own Wi-Fi off, since the gateway is its only link: from any
+   controller's MDI console send `config-set sd wifi.enable false`, then restart the machine.
+2. Copy the binary and unit to the Pi and install them:
+
+   ```sh
+   sudo useradd --system --no-create-home --shell /usr/sbin/nologin carvera-gw
+   sudo install -m 0755 carvera-gateway /usr/local/bin/carvera-gateway
+   sudo install -m 0644 deploy/carvera-gateway.service /etc/systemd/system/carvera-gateway.service
+   sudo systemctl daemon-reload
+   ```
+
+3. Run the hardware gate below with `sudo systemctl start carvera-gateway` and
+   `sudo systemctl stop carvera-gateway`. Do **not** enable the unit yet.
+4. Only after every gate step passes: `sudo systemctl enable carvera-gateway`.
+
+Point the Pi's own Controller at `127.0.0.1` (port 2222). Remote controllers either pick
+`Carvera Air (Pi)` from their device list or connect to the Pi's address on port 2222.
+
+Logs: `journalctl -u carvera-gateway -f`
+
+## Hardware gate
+
+Before enabling the service, in order:
+
+1. Start and stop the gateway three times with the machine idle and confirm it does not
+   reset. If it does, the unit must not use `Restart=always`.
+2. Two real Community Controllers (Pi and laptop) plus the Android app see live status.
+3. Jog, MDI, upload, download, halt during an upload; spindle off, no tool, Z raised.
+4. Run `config-set`, `play` and `cat`, and check the gateway log for 5 s transaction
+   timeouts; tune `-pace` if commands are lost.
+
+## Known limitations
+
+- Community computes local time with daylight saving, the official controller without; if
+  both connect while their clocks differ by more than 10 s they may each reset the machine
+  clock on connect. Harmless for machining.
+- During a transfer the machine is deaf; a halt first cancels the transfer.
