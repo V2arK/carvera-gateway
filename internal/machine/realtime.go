@@ -88,6 +88,8 @@ func (l *Link) armHalt(h *haltLoop) {
 	})
 }
 
+// haltTick re-sends the halt. It keeps ticking while the port is down: an
+// unconfirmed halt is still owed after a reopen, within the original budget.
 func (l *Link) haltTick(h *haltLoop) {
 	now := time.Now()
 	if now.Sub(h.start) >= haltLimit {
@@ -95,23 +97,26 @@ func (l *Link) haltTick(h *haltLoop) {
 		l.halt = nil
 		return
 	}
-	if h.isResendB5 && now.Sub(h.lastB5) >= haltB5Resend {
-		if !l.write(frame.Frame{Type: frame.TypeFileCancel}) {
-			return
+	if l.conn != nil {
+		if h.isResendB5 && now.Sub(h.lastB5) >= haltB5Resend && l.write(frame.Frame{Type: frame.TypeFileCancel}) {
+			h.lastB5 = now
 		}
-		h.lastB5 = now
-	}
-	if !l.write(frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{haltByte}}) {
-		return
+		l.write(frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{haltByte}})
 	}
 	l.armHalt(h)
 }
 
-func (l *Link) stopHalt(reason string) {
+// confirmHalt ends the halt loop once the machine shows it halted. A
+// transaction started before the 0x18 was cut short by the halt, so it ends
+// too; its late reply, if any, is then a stray.
+func (l *Link) confirmHalt(reason string) {
 	if l.halt == nil {
 		return
 	}
 	l.log.Info("halt confirmed", "by", reason)
+	if l.cur != nil && l.cur.seq < l.halt.seq {
+		l.endTxn(l.cur)
+	}
 	l.halt = nil
 }
 
@@ -125,7 +130,7 @@ func (l *Link) checkHaltStatus(now time.Time) {
 	p := l.polls[0]
 	l.polls = l.polls[1:]
 	if l.halt != nil && p.seq > l.halt.seq && l.cache.State() == alarmState {
-		l.stopHalt("alarm status")
+		l.confirmHalt("alarm status")
 	}
 }
 
@@ -174,15 +179,12 @@ func (l *Link) resendPriority(p *priorityLine) {
 	l.armPriority(p)
 }
 
-// confirmPriority reports whether text confirms a pending priority line; the
-// confirmation is then broadcast wherever it arrives.
-func (l *Link) confirmPriority(payload []byte) bool {
-	i := slices.IndexFunc(l.priorities, func(p *priorityLine) bool { return proto.PriorityConfirmed(p.text, payload) })
-	if i < 0 {
-		return false
-	}
-	l.priorities = slices.Delete(l.priorities, i, i+1)
-	return true
+// confirmPriority stops re-sending the priority line that payload confirms.
+// Routing needs nothing extra: every confirmation is broadcast-class text.
+func (l *Link) confirmPriority(payload []byte) {
+	l.priorities = slices.DeleteFunc(l.priorities, func(p *priorityLine) bool {
+		return proto.PriorityConfirmed(p.text, payload)
+	})
 }
 
 // cancelSessionFor makes the link take back a transfer session: B5 to the
@@ -190,7 +192,10 @@ func (l *Link) confirmPriority(payload []byte) bool {
 // has left the transfer before the caller's write.
 func (l *Link) cancelSessionFor(reason string) {
 	l.log.Info("cancelling transfer session", "reason", reason, "client", l.session.owner)
-	l.write(frame.Frame{Type: frame.TypeFileCancel})
+	if !l.write(frame.Frame{Type: frame.TypeFileCancel}) {
+		// The failed write already lost the link and ended the session.
+		return
+	}
 	l.endSession()
 	time.Sleep(cancelGap)
 }

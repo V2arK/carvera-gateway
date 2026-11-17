@@ -21,6 +21,8 @@ type txn struct {
 
 	isMarked bool
 	marker   uint64
+	// seq is the write sequence of the line, to tell whether a halt came after it.
+	seq uint64
 	// isDiscarded is set when the client went away; its output is dropped
 	// but the transaction still runs to its end so the output is not
 	// mistaken for the next one's.
@@ -55,14 +57,18 @@ func (l *Link) enqueue(t *txn) {
 		switch strings.ToUpper(fields[0]) {
 		case "$X", "M999":
 			// The operator has seen the halt and is unlocking.
-			l.stopHalt("unlock submitted")
+			if l.halt != nil {
+				l.log.Info("halt loop ended by unlock", "client", t.client)
+				l.halt = nil
+			}
 		case "PLAY":
 			// A new job makes any pending abort/suspend/resume re-send wrong.
 			l.priorities = nil
 		}
 	}
 	if l.conn == nil {
-		l.log.Debug("dropping line while the machine link is down", "client", t.client, "line", t.text)
+		l.log.Warn("dropping line while the machine link is down", "client", t.client, "line", t.text)
+		l.sink.Deliver(t.client, frame.Encode(frame.Text(lineLostText)))
 		close(t.done)
 		return
 	}
@@ -141,6 +147,7 @@ func (l *Link) start(t *txn) {
 	if !l.writeLine(payload) {
 		return
 	}
+	t.seq = l.wseq
 	t.deadline = time.AfterFunc(t.rule.Limit, func() {
 		l.post(l.reqs, func() {
 			if l.cur == t {
@@ -171,7 +178,7 @@ func (l *Link) abortTxns() {
 }
 
 // routeTxn handles machine output while a transaction is in flight.
-func (l *Link) routeTxn(f frame.Frame, wire []byte, broadcast bool) {
+func (l *Link) routeTxn(f frame.Frame, wire []byte) {
 	t := l.cur
 	if f.Type == frame.TypeText {
 		if n, ok := proto.IsMarkerReply(f.Payload); ok && t.isMarked && n == t.marker {
@@ -187,7 +194,7 @@ func (l *Link) routeTxn(f frame.Frame, wire []byte, broadcast bool) {
 		return
 	}
 	ended := t.rule.Done(&t.acc, f)
-	if broadcast || (f.Type == frame.TypeText && proto.IsBroadcastText(f.Payload)) {
+	if f.Type == frame.TypeText && proto.IsBroadcastText(f.Payload) {
 		l.sink.Broadcast(wire)
 	} else {
 		l.deliverCur(wire)

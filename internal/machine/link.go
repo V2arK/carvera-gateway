@@ -17,9 +17,14 @@ import (
 	"github.com/V2arK/carvera-gateway/internal/status"
 )
 
-// lostLinkText tells every client that the machine is unreachable, in the
-// ALARM form the controllers already surface to the operator.
-const lostLinkText = "ALARM: gateway lost machine link\n"
+const (
+	// lostLinkText tells every client that the machine is unreachable, in
+	// the ALARM form the controllers already surface to the operator.
+	lostLinkText = "ALARM: gateway lost machine link\n"
+	// lineLostText answers a line that cannot be sent, so the requester
+	// does not wait for a reply that will never come.
+	lineLostText = "error: gateway lost machine link\n"
+)
 
 // requestBuffer lets callers hand work to the link without waiting for the
 // writer to finish a pacing gap.
@@ -57,6 +62,12 @@ func DefaultConfig() Config {
 }
 
 // Sink receives machine output for clients. Wire bytes are relayed unchanged.
+//
+// Deliver and Broadcast run on the Run goroutine and must not block: hand
+// the bytes to a client queue and return. They must not call Forget,
+// FollowUp, Open or any Session method (each waits for the Run goroutine,
+// so it would deadlock), nor Submit, Realtime or Priority, which block once
+// the request buffer is full.
 type Sink interface {
 	Deliver(clientID uint64, wire []byte)
 	Broadcast(wire []byte)
@@ -285,14 +296,13 @@ func (l *Link) closeConn() {
 	l.polls = nil
 }
 
-// dropAll ends work that cannot outlive the port: the machine forgets a
-// transfer and any re-sends once the cable is gone, so nothing is retried.
+// dropAll ends work that cannot outlive the port. Pending priority re-sends
+// are dropped: after a reconnect the operator sees the link-loss ALARM and
+// decides again. The halt loop is kept and resumes after a reopen, because
+// stopping the machine is still owed.
 func (l *Link) dropAll() {
-	if l.session != nil {
-		l.endSession()
-	}
+	l.endSession()
 	l.abortTxns()
-	l.halt = nil
 	l.priorities = nil
 }
 
@@ -315,6 +325,7 @@ func (l *Link) shutdown() {
 			fn()
 		default:
 			l.dropAll()
+			l.halt = nil
 			if p := l.pendingOpen; p != nil {
 				l.pendingOpen = nil
 				p.finish(nil, ErrBusy)
@@ -381,27 +392,25 @@ func (l *Link) route(it frame.Item) {
 		l.checkHaltStatus(now)
 		return
 	}
-	confirms := false
 	if f.Type == frame.TypeText {
-		confirms = l.confirmPriority(f.Payload)
+		l.confirmPriority(f.Payload)
 		if proto.IsHaltConfirmation(f.Payload) {
-			l.stopHalt("halt text")
+			l.confirmHalt("halt text")
 		}
 	}
 	switch {
 	case l.session != nil:
-		l.routeSession(f, it.Wire, confirms)
+		l.routeSession(f, it.Wire)
 	case l.cur != nil:
-		l.routeTxn(f, it.Wire, confirms)
+		l.routeTxn(f, it.Wire)
 	default:
-		l.routeIdle(f, it.Wire, confirms, now)
+		l.routeIdle(f, it.Wire, now)
 	}
 }
 
 // routeIdle handles output that arrives outside any transaction or session.
-func (l *Link) routeIdle(f frame.Frame, wire []byte, broadcast bool, now time.Time) {
+func (l *Link) routeIdle(f frame.Frame, wire []byte, now time.Time) {
 	switch {
-	case broadcast:
 	case isTransferFrame(f.Type):
 		l.log.Debug("dropping machine transfer frame outside a session", "type", f.Type)
 		return

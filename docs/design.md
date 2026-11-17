@@ -162,7 +162,9 @@ Protocol details, with sources, are in [protocol.md](protocol.md). The load-bear
 - Output inside a transaction goes to the requesting client only, except broadcast-class
   90 text (starts with `ALARM`, `ERROR`, `HALTED`, `echo:`, `Done ATC`, `Done printing`,
   `[PRB:`, `Aborted`, `Not currently playing`, `Suspend`, `Playing file resumed`,
-  `Job restarted`), which goes to all clients.
+  `Job restarted`, `Resuming`, `Not suspended`, `Already suspended`), which goes to all
+  clients. The list covers every priority-line confirmation, so replies to re-sends are
+  broadcast too.
 - Output outside any transaction is broadcast, except a stray 90 `ok\r\n`/`ok\n`, which is
   dropped (it belongs to a transaction that already timed out).
 - Raw (unframed) machine bytes go to the requester inside a transaction and are discarded

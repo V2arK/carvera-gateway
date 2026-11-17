@@ -125,7 +125,8 @@ func TestIsBroadcastText(t *testing.T) {
 	for _, s := range []string{
 		"ALARM: Hard limit X\n", "HALTED, M999 or $X to exit HALT state\r\n", "echo: hi\r\n",
 		"Done ATC\n", "[PRB:1.0,2.0,3.0:1]\n", "Suspending , waiting for queue to empty...\n",
-		"Playing file resumed\n",
+		"Playing file resumed\n", "Not currently playing\r\n", "Resuming\n", "Not suspended\n",
+		"Already suspended\n",
 	} {
 		if !IsBroadcastText([]byte(s)) {
 			t.Errorf("IsBroadcastText(%q) = false", s)

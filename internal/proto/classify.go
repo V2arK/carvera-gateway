@@ -82,9 +82,13 @@ func IsHaltConfirmation(payload []byte) bool {
 		bytes.HasPrefix(payload, []byte("HALTED"))
 }
 
+// broadcastPrefixes include every priority-line confirmation, so a reply to a
+// re-sent abort/suspend/resume reaches all clients even after the first
+// confirmation was already matched.
 var broadcastPrefixes = []string{
 	"ALARM", "ERROR", "HALTED", "echo:", "Done ATC", "Done printing", "[PRB:",
 	"Aborted", "Not currently playing", "Suspend", "Playing file resumed", "Job restarted",
+	"Resuming", "Not suspended", "Already suspended",
 }
 
 // IsBroadcastText reports whether 90 text goes to every client even inside

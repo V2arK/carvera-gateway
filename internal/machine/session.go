@@ -120,9 +120,13 @@ func (l *Link) grantOpen() {
 	req.finish(s, nil)
 }
 
-// endSession releases the link. The owner's Send/Recv fail from now on.
+// endSession releases the link, if held. The owner's Send/Recv fail from
+// now on. A failed B5 write may already have ended the session via lose.
 func (l *Link) endSession() {
 	s := l.session
+	if s == nil {
+		return
+	}
 	l.session = nil
 	l.holding.Store(false)
 	if !s.isEnded {
@@ -132,9 +136,8 @@ func (l *Link) endSession() {
 }
 
 // routeSession handles machine output while a transfer holds the link.
-func (l *Link) routeSession(f frame.Frame, wire []byte, broadcast bool) {
+func (l *Link) routeSession(f frame.Frame, wire []byte) {
 	switch {
-	case broadcast:
 	case f.Type == frame.TypeText && proto.IsStaleMarker(f.Payload):
 		return
 	case f.Type == frame.TypeText && !proto.IsBroadcastText(f.Payload), isTransferFrame(f.Type):
