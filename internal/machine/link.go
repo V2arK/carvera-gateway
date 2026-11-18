@@ -48,9 +48,20 @@ type Config struct {
 	Quiet time.Duration
 	// Reopen is the retry interval for a lost or unopenable port.
 	Reopen time.Duration
-	// StatusMaxAge is how long a status reply stays current; a `?` unanswered
-	// for this long is treated as lost.
+	// StatusMaxAge is how long a status reply stays current for clients.
 	StatusMaxAge time.Duration
+	// StatusAnswerExpiry is how long a `?` may stay unanswered before it is
+	// treated as lost; until then no other `?`, line or B0 is written.
+	StatusAnswerExpiry time.Duration
+	// PollAfterOutOfBand defers a poll this long after an out-of-band frame
+	// (A1 byte, priority line, B5), whose reply may still be on the wire.
+	PollAfterOutOfBand time.Duration
+	// OutOfBandWaitMax bounds how long an out-of-band frame waits for the
+	// reply to an unanswered `?`; a halt must not wait on a lost reply.
+	OutOfBandWaitMax time.Duration
+	// AfterSessionGap holds lines and B0 after a transfer ends, while the
+	// firmware prints its download/upload text.
+	AfterSessionGap time.Duration
 	// QueueMaxWait is how long a line may wait in the queue before it is
 	// refused; time behind a blocking (120 s) command does not count.
 	QueueMaxWait time.Duration
@@ -65,6 +76,11 @@ func DefaultConfig() Config {
 		Reopen:       2 * time.Second,
 		StatusMaxAge: 1500 * time.Millisecond,
 		QueueMaxWait: 10 * time.Second,
+
+		StatusAnswerExpiry: time.Second,
+		PollAfterOutOfBand: 40 * time.Millisecond,
+		OutOfBandWaitMax:   100 * time.Millisecond,
+		AfterSessionGap:    50 * time.Millisecond,
 	}
 }
 
@@ -103,16 +119,28 @@ type Link struct {
 	holding atomic.Bool
 
 	// Owned by the Run goroutine.
-	conn        *conn
-	nextWrite   time.Time
-	wseq        uint64
-	polls       []pollRecord
-	queue       []*txn
-	cur         *txn
-	markerN     uint64
-	session     *Session
-	pendingOpen *openReq
-	follow      followUp
+	conn      *conn
+	nextWrite time.Time
+	wseq      uint64
+	// The write gate (gate.go): the unanswered `?`, the last out-of-band
+	// write, frames waiting for the gate, and the timer that re-evaluates
+	// them.
+	unanswered *pollRecord
+	lastOOB    time.Time
+	oob        []*oobFrame
+	poll       pollState
+	sessionOut []*sessionWrite
+	gate       *time.Timer
+	// quietUntil holds every write after a B5 while the firmware leaves its
+	// transfer; sessionEnded starts the after-session gap.
+	quietUntil   time.Time
+	sessionEnded time.Time
+	queue        []*txn
+	cur          *txn
+	markerN      uint64
+	session      *Session
+	pendingOpen  *openReq
+	follow       followUp
 	// longEnded is when the last blocking (120 s) transaction ended.
 	longEnded time.Time
 	halt      *haltLoop
@@ -134,8 +162,8 @@ type readEvent struct {
 	err   error
 }
 
-// pollRecord remembers when a `?` was written, so a status reply can be
-// matched to it (the firmware answers in order) for halt confirmation.
+// pollRecord remembers when the unanswered `?` was written, so its status
+// reply can be told apart from one to a `?` before a halt.
 type pollRecord struct {
 	seq uint64
 	at  time.Time
@@ -144,7 +172,10 @@ type pollRecord struct {
 // New builds a Link. The sink may be nil here but must be set with SetSink
 // before Run, because the server that implements it needs the Link first.
 func New(open Opener, cfg Config, cache *status.Cache, sink Sink, log *slog.Logger) *Link {
+	gate := time.NewTimer(time.Hour)
+	gate.Stop()
 	return &Link{
+		gate:    gate,
 		open:    open,
 		cfg:     cfg,
 		cache:   cache,
@@ -168,6 +199,7 @@ func (l *Link) SessionActive() bool { return l.holding.Load() }
 // Run owns the port until ctx ends, reopening it after every error.
 func (l *Link) Run(ctx context.Context) error {
 	defer l.shutdown()
+	defer l.gate.Stop()
 	poll := time.NewTicker(l.cfg.Poll)
 	defer poll.Stop()
 	reopen := time.NewTimer(0)
@@ -193,7 +225,8 @@ func (l *Link) Run(ctx context.Context) error {
 			case ev := <-events:
 				l.handleRead(ev)
 			case <-poll.C:
-				l.poll()
+				l.pollTick()
+			case <-l.gate.C:
 			case <-reopen.C:
 				reopenArmed = false
 				l.tryOpen()
@@ -203,7 +236,7 @@ func (l *Link) Run(ctx context.Context) error {
 			reopen.Reset(l.cfg.Reopen)
 			reopenArmed = true
 		}
-		l.advance()
+		l.pump()
 	}
 }
 
@@ -247,16 +280,16 @@ func (l *Link) tryOpen() {
 	go c.read()
 	l.conn = c
 	l.nextWrite = time.Time{}
-	l.polls = nil
 	// The firmware may still be in a transfer begun before this port was
 	// opened (the gateway restarted, or the port dropped mid-transfer), and
 	// then it answers neither status nor halt. B5 ends such a transfer and is
-	// ignored otherwise; the gap lets the firmware leave it before the next
-	// frame. A failed write has already lost the port again.
+	// ignored otherwise; write holds the next frame for the gap the firmware
+	// needs to leave it. Nothing is unanswered on a fresh port, so the gate
+	// lets the B5 out at once. A failed write has already lost the port again.
 	if !l.write(frame.Frame{Type: frame.TypeFileCancel}) {
 		return
 	}
-	l.nextWrite = time.Now().Add(cancelGap)
+	l.lastOOB = time.Now()
 	l.up.Store(true)
 	l.log.Info("machine link up")
 }
@@ -312,6 +345,7 @@ func (l *Link) lose(err error) {
 // transfer holds it. If the bytes still get through, the firmware leaves the
 // transfer now instead of staying deaf to halt for up to 29 s. It bypasses
 // write, which would call lose again; a failure is expected and only logged.
+// Polls are paused during a transfer, so no `?` is unanswered to wait for.
 func (l *Link) abandonTransfer() {
 	if d := time.Until(l.nextWrite); d > 0 {
 		time.Sleep(d)
@@ -328,7 +362,12 @@ func (l *Link) closeConn() {
 	}
 	l.conn = nil
 	l.up.Store(false)
-	l.polls = nil
+	// Nothing written to the old port is still owed an answer, and nothing
+	// waiting for the gate can go out on it.
+	l.unanswered = nil
+	l.poll = pollState{}
+	l.oob = nil
+	l.failSessionWrites()
 }
 
 // dropAll ends work that cannot outlive the port. Pending priority re-sends
@@ -374,7 +413,8 @@ func (l *Link) shutdown() {
 }
 
 // write sends one frame, keeping the pacing gap after the previous one. It
-// reports false when the port is down or the write failed.
+// reports false when the port is down or the write failed. Only pump and
+// tryOpen call it: everything else waits for the gate.
 func (l *Link) write(f frame.Frame) bool {
 	if l.conn == nil {
 		return false
@@ -383,7 +423,13 @@ func (l *Link) write(f frame.Frame) bool {
 		time.Sleep(d)
 	}
 	_, err := l.conn.port.Write(frame.Encode(f))
-	l.nextWrite = time.Now().Add(l.cfg.Pace)
+	now := time.Now()
+	l.nextWrite = now.Add(l.cfg.Pace)
+	if f.Type == frame.TypeFileCancel {
+		// The firmware needs this long to leave a transfer before it can act
+		// on the next frame.
+		l.quietUntil = now.Add(cancelGap)
+	}
 	if err != nil {
 		l.lose(err)
 		return false
@@ -394,24 +440,6 @@ func (l *Link) write(f frame.Frame) bool {
 
 func (l *Link) writeLine(text string) bool {
 	return l.write(frame.Frame{Type: frame.TypeCtrlMulti, Payload: []byte(text)})
-}
-
-func (l *Link) poll() {
-	if l.conn == nil || l.session != nil {
-		return
-	}
-	l.expirePolls(time.Now())
-	if l.write(frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{'?'}}) {
-		l.polls = append(l.polls, pollRecord{seq: l.wseq, at: time.Now()})
-	}
-}
-
-// expirePolls forgets `?` writes that went unanswered, so a lost query does
-// not shift the matching of later replies for good.
-func (l *Link) expirePolls(now time.Time) {
-	for len(l.polls) > 0 && now.Sub(l.polls[0].at) > l.cfg.StatusMaxAge {
-		l.polls = l.polls[1:]
-	}
 }
 
 // route sends one machine item to wherever it belongs.

@@ -50,8 +50,9 @@ func newHarness(t *testing.T, opts fakemachine.Options) *harness {
 	t.Helper()
 	m := fakemachine.New(opts)
 	cfg := machine.DefaultConfig()
-	// A short pacing gap keeps the transfer tests fast; the fake has no FIFO
-	// to overrun.
+	// A short pacing gap keeps the transfer tests fast; with the fake's
+	// realistic receive model the write gate, not the gap, keeps frames
+	// from overrunning its FIFO.
 	cfg.Pace = time.Millisecond
 	cfg.Reopen = 100 * time.Millisecond
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -137,7 +138,7 @@ func dialProbed(t *testing.T, addr string) *itest.Client {
 }
 
 func TestThreeClientsSeeLiveStatus(t *testing.T) {
-	h := newHarness(t, fakemachine.Options{})
+	h := newHarness(t, fakemachine.Options{RealisticRx: true})
 	clients := []*itest.Client{dialProbed(t, h.addr), dialProbed(t, h.addr), dialProbed(t, h.addr)}
 
 	counts := make([]int, len(clients))
@@ -204,7 +205,7 @@ func TestHandoffWithoutReconnect(t *testing.T) {
 
 func TestCommunityConnectSequence(t *testing.T) {
 	config := bytes.Repeat([]byte("sd.config_line 1\n"), configSize/len("sd.config_line 1\n"))
-	h := newHarness(t, fakemachine.Options{Files: map[string][]byte{configPath: config}})
+	h := newHarness(t, fakemachine.Options{Files: map[string][]byte{configPath: config}, RealisticRx: true})
 	clients := []*itest.Client{dialProbed(t, h.addr), dialProbed(t, h.addr)}
 
 	steps := []struct {

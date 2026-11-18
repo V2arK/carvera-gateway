@@ -155,6 +155,7 @@ func (p *testPort) Read(b []byte) (int, error) {
 			if it.Frame == nil {
 				p.pending = append(p.pending, it.Raw...)
 			} else if !p.h.shouldDrop(*it.Frame) {
+				p.h.noteInbound(*it.Frame)
 				p.pending = append(p.pending, it.Wire...)
 			}
 		}
@@ -183,6 +184,8 @@ type harness struct {
 	failOn  func(frame.Frame) bool
 	dropIn  func(frame.Frame) bool
 	dropped int
+	// statusAt is when each status reply reached the link, in order.
+	statusAt []time.Time
 }
 
 func newHarness(t *testing.T, opts fakemachine.Options, tune ...func(*Config)) *harness {
@@ -265,6 +268,21 @@ func (h *harness) dropInbound(match func(frame.Frame) bool) {
 	defer h.mu.Unlock()
 	h.dropIn = match
 	h.dropped = 0
+}
+
+func (h *harness) noteInbound(f frame.Frame) {
+	if f.Type != frame.TypeStatus {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.statusAt = append(h.statusAt, time.Now())
+}
+
+func (h *harness) statusTimes() []time.Time {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.statusAt)
 }
 
 func (h *harness) droppedInbound() int {

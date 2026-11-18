@@ -1,6 +1,7 @@
 package machine
 
 import (
+	"slices"
 	"time"
 
 	"github.com/V2arK/carvera-gateway/internal/frame"
@@ -23,6 +24,7 @@ const (
 	// act on the byte or line that caused the cancel.
 	cancelGap  = 50 * time.Millisecond
 	alarmState = "Alarm"
+	feedHold   = '!'
 )
 
 // haltLoop re-sends 0x18 until the machine shows that it halted.
@@ -66,13 +68,13 @@ func (l *Link) realtime(b byte) {
 		l.log.Warn("dropping realtime byte while the machine link is down", "byte", b)
 		return
 	}
-	l.write(frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{b}})
+	l.queueOOB(&oobFrame{f: frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{b}}, isUrgent: b == feedHold})
 }
 
-// startHalt writes 0x18 and starts the confirmation loop. The loop starts
-// even when the port is down or the write fails: the operator pressed stop,
-// so the halt is written as soon as the link is back, within the budget
-// counted from the press.
+// startHalt queues 0x18 for the gate and starts the confirmation loop. The
+// loop starts even when the port is down or the write fails: the operator
+// pressed stop, so the halt is written as soon as the link is back, within
+// the budget counted from the press.
 func (l *Link) startHalt(isCancelled bool) {
 	if l.halt != nil {
 		// Concurrent halts share the running loop, which already re-sends.
@@ -86,16 +88,32 @@ func (l *Link) startHalt(isCancelled bool) {
 	if l.conn == nil {
 		l.log.Warn("machine link down; halt will be sent when it is back")
 	} else {
-		l.writeHalt(h)
+		l.queueHalt(h)
 	}
 	l.armHalt(h)
 }
 
-func (l *Link) writeHalt(h *haltLoop) {
-	if l.write(frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{haltByte}}) && !h.isSent {
-		h.isSent = true
-		h.seq = l.wseq
-	}
+// queueHalt hands the loop's 0x18 to the gate. A halt the link gave up on
+// or that was confirmed meanwhile is not written.
+func (l *Link) queueHalt(h *haltLoop) {
+	l.queueOOB(&oobFrame{
+		f:        frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{haltByte}},
+		isUrgent: true,
+		halt:     h,
+		isStale:  func() bool { return l.halt != h },
+		sent: func() {
+			if !h.isSent {
+				h.isSent = true
+				h.seq = l.wseq
+			}
+		},
+	})
+}
+
+// haltWaiting reports whether a frame of h still waits for the gate, so a
+// tick does not stack another behind it.
+func (l *Link) haltWaiting(h *haltLoop) bool {
+	return slices.ContainsFunc(l.oob, func(o *oobFrame) bool { return o.halt == h })
 }
 
 func (l *Link) armHalt(h *haltLoop) {
@@ -114,8 +132,9 @@ func (l *Link) armHalt(h *haltLoop) {
 // Every haltB5Resend it writes B5 first, whether or not the link lent the
 // port for a transfer: after a gateway restart or a port drop the firmware
 // may still be in a transfer nobody tracks, deaf to the 0x18, and outside a
-// transfer it ignores B5. The 0x18 of that tick follows cancelGap later, so
-// the firmware has left the transfer when it arrives.
+// transfer it ignores B5. The 0x18 of that tick is queued once the B5 is
+// written, and the gate holds it for cancelGap, so the firmware has left the
+// transfer when it arrives. Both wait for the gate like any out-of-band frame.
 func (l *Link) haltTick(h *haltLoop) {
 	now := time.Now()
 	if now.Sub(h.start) >= haltLimit {
@@ -123,23 +142,20 @@ func (l *Link) haltTick(h *haltLoop) {
 		l.halt = nil
 		return
 	}
-	if l.conn != nil && now.Sub(h.lastB5) >= haltB5Resend && l.write(frame.Frame{Type: frame.TypeFileCancel}) {
-		h.lastB5 = now
-		time.AfterFunc(cancelGap, func() {
-			l.post(l.prio, func() {
-				if l.halt == h {
-					l.resendHalt(h)
-				}
-			})
+	switch {
+	case l.conn == nil, l.haltWaiting(h):
+	case now.Sub(h.lastB5) >= haltB5Resend:
+		l.queueOOB(&oobFrame{
+			f:       frame.Frame{Type: frame.TypeFileCancel},
+			halt:    h,
+			isStale: func() bool { return l.halt != h },
+			sent: func() {
+				h.lastB5 = time.Now()
+				l.queueHalt(h)
+			},
 		})
-		return
-	}
-	l.resendHalt(h)
-}
-
-func (l *Link) resendHalt(h *haltLoop) {
-	if l.conn != nil {
-		l.writeHalt(h)
+	default:
+		l.queueHalt(h)
 	}
 	l.armHalt(h)
 }
@@ -165,15 +181,16 @@ func (l *Link) endHaltedTxn() {
 	}
 }
 
-// checkHaltStatus matches a status reply to the oldest outstanding `?` and
-// ends the halt loop when that query was written after the 0x18.
+// checkHaltStatus matches a status reply to the unanswered `?`, opening the
+// gate, and ends the halt loop when that query was written after the 0x18.
+// A reply with no `?` unanswered (a late one) proves nothing about the halt.
 func (l *Link) checkHaltStatus(now time.Time) {
-	l.expirePolls(now)
-	if len(l.polls) == 0 {
+	l.expireStatus(now)
+	p := l.unanswered
+	if p == nil {
 		return
 	}
-	p := l.polls[0]
-	l.polls = l.polls[1:]
+	l.unanswered = nil
 	if l.halt != nil && l.halt.isSent && p.seq > l.halt.seq && l.cache.State() == alarmState {
 		l.confirmHalt("alarm status")
 	}
@@ -197,15 +214,26 @@ func (l *Link) priority(clientID uint64, text string) {
 	if l.session != nil {
 		l.cancelSessionFor("priority line")
 	}
-	if !l.writeLine(text) {
-		return
-	}
 	// The newest priority line is the operator's current intent: re-sending
 	// an earlier unconfirmed resume after a suspend (or anything after an
 	// abort) would undo it. Only this line is re-sent from now on.
-	p := &priorityLine{text: text, writes: 1}
+	p := &priorityLine{text: text}
 	l.pendingPriority = p
-	l.armPriority(p)
+	l.queuePriority(p)
+}
+
+// queuePriority hands one write of p to the gate. A re-send no longer
+// wanted when the gate opens (confirmed, superseded, or dropped by play) is
+// not written; the first write always is.
+func (l *Link) queuePriority(p *priorityLine) {
+	l.queueOOB(&oobFrame{
+		f:       frame.Frame{Type: frame.TypeCtrlMulti, Payload: []byte(p.text)},
+		isStale: func() bool { return p.writes > 0 && l.pendingPriority != p },
+		sent: func() {
+			p.writes++
+			l.armPriority(p)
+		},
+	})
 }
 
 func (l *Link) armPriority(p *priorityLine) {
@@ -223,11 +251,10 @@ func (l *Link) resendPriority(p *priorityLine) {
 		l.pendingPriority = nil
 		return
 	}
-	if !l.writeLine(p.text) {
+	if l.conn == nil {
 		return
 	}
-	p.writes++
-	l.armPriority(p)
+	l.queuePriority(p)
 }
 
 // confirmPriority stops re-sending the priority line that payload confirms.
@@ -238,15 +265,13 @@ func (l *Link) confirmPriority(payload []byte) {
 	}
 }
 
-// cancelSessionFor makes the link take back a transfer session: B5 to the
-// machine, the owner's Send/Recv fail at once, then a gap so the firmware
-// has left the transfer before the caller's write.
+// cancelSessionFor makes the link take back a transfer session: the owner's
+// Send/Recv fail at once, and B5 goes to the machine ahead of the caller's
+// frame, which the gate then holds for cancelGap so the firmware has left
+// the transfer first. Polls are paused in a session, so the B5 meets no
+// unanswered `?`.
 func (l *Link) cancelSessionFor(reason string) {
 	l.log.Info("cancelling transfer session", "reason", reason, "client", l.session.owner)
-	if !l.write(frame.Frame{Type: frame.TypeFileCancel}) {
-		// The failed write already lost the link and ended the session.
-		return
-	}
+	l.queueOOB(&oobFrame{f: frame.Frame{Type: frame.TypeFileCancel}})
 	l.endSession()
-	time.Sleep(cancelGap)
 }

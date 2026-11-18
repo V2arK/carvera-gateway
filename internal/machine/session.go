@@ -113,9 +113,13 @@ func (l *Link) abandonOpen(req *openReq) {
 	}
 }
 
+// grantOpen lends the link once the gate would let a B0 out (pump checks
+// that), so the session's B0 never meets an unanswered `?`; polls then
+// pause until the session ends.
 func (l *Link) grantOpen() {
 	req := l.pendingOpen
 	l.pendingOpen = nil
+	l.poll = pollState{}
 	s := &Session{
 		l:     l,
 		owner: req.client,
@@ -137,6 +141,8 @@ func (l *Link) endSession() {
 	}
 	l.session = nil
 	l.holding.Store(false)
+	l.sessionEnded = time.Now()
+	l.failSessionWrites()
 	if !s.isEnded {
 		s.isEnded = true
 		close(s.done)
@@ -171,11 +177,11 @@ func (s *Session) Send(f frame.Frame) error {
 	}
 	result := make(chan error, 1)
 	send := func() {
-		if s.l.session != s || !s.l.write(f) {
+		if s.l.session != s {
 			result <- ErrCancelled
 			return
 		}
-		result <- nil
+		s.l.sessionOut = append(s.l.sessionOut, &sessionWrite{s: s, f: f, result: result})
 	}
 	if !s.l.post(s.l.reqs, send) {
 		return ErrCancelled
@@ -216,20 +222,17 @@ func (s *Session) AllowQueue() {
 	s.l.do(func() { s.isQueueAllowed = true })
 }
 
-// Close releases the link. With cancelMachine the link first writes B5 and
-// waits for the firmware to leave the transfer. After the link has
-// cancelled the session itself, Close only releases.
+// Close releases the link. With cancelMachine the link first writes B5, and
+// holds the next frame until the firmware has left the transfer. After the
+// link has cancelled the session itself, Close only releases.
 func (s *Session) Close(cancelMachine bool) {
 	s.l.do(func() {
 		if s.l.session != s {
 			return
 		}
 		if cancelMachine {
-			s.l.write(frame.Frame{Type: frame.TypeFileCancel})
-			time.Sleep(cancelGap)
+			s.l.queueOOB(&oobFrame{f: frame.Frame{Type: frame.TypeFileCancel}})
 		}
-		if s.l.session == s {
-			s.l.endSession()
-		}
+		s.l.endSession()
 	})
 }

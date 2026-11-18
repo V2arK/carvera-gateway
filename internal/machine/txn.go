@@ -219,7 +219,7 @@ func (l *Link) Forget(clientID uint64) {
 		}
 		if s := l.session; s != nil && s.owner == clientID {
 			l.log.Info("cancelling transfer of departed client", "client", clientID)
-			l.write(frame.Frame{Type: frame.TypeFileCancel})
+			l.queueOOB(&oobFrame{f: frame.Frame{Type: frame.TypeFileCancel}})
 			l.endSession()
 		}
 		if l.follow.client == clientID {
@@ -234,26 +234,6 @@ func (l *Link) FollowUp(clientID uint64, quiet time.Duration) {
 	l.do(func() {
 		l.follow = followUp{isSet: true, client: clientID, quiet: quiet, until: time.Now().Add(quiet)}
 	})
-}
-
-// advance gives a free link to a waiting session first (a transfer client
-// is blocked on it), otherwise starts the next queued transaction.
-func (l *Link) advance() {
-	l.expireQueue(time.Now())
-	if l.conn == nil || l.cur != nil || l.session != nil {
-		return
-	}
-	if l.pendingOpen != nil && l.halt == nil {
-		l.grantOpen()
-		return
-	}
-	if len(l.queue) == 0 {
-		return
-	}
-	t := l.queue[0]
-	l.queue[0] = nil
-	l.queue = l.queue[1:]
-	l.start(t)
 }
 
 func (l *Link) start(t *txn) {

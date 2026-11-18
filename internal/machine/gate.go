@@ -1,0 +1,220 @@
+package machine
+
+import (
+	"slices"
+	"time"
+
+	"github.com/V2arK/carvera-gateway/internal/frame"
+)
+
+// The write gate keeps at most one unconsumed frame at the machine
+// (docs/design.md "Serial writes"): the firmware reads its 16-byte UART FIFO
+// one frame per idle pass and is deaf while it transmits, so a frame written
+// during a status reply is lost. Writes are gated, not slept: pump runs after
+// every Run loop event (a status reply received in full, a transaction end,
+// a request, a timer) and writes whatever the gate allows.
+
+// oobFrame is an out-of-band frame (an A1 byte, a priority line or a B5)
+// waiting for the gate.
+type oobFrame struct {
+	f      frame.Frame
+	queued time.Time
+	// isUrgent marks halt and feed hold, which go even ahead of a poll whose
+	// deferral has ended.
+	isUrgent bool
+	// halt is the halt loop that queued the frame, if any.
+	halt *haltLoop
+	// isStale reports, just before the write, that the frame is no longer
+	// wanted; nil means always wanted.
+	isStale func() bool
+	// sent runs after a successful write.
+	sent func()
+}
+
+// pollState is a poll tick waiting for the gate.
+type pollState struct {
+	isPending bool
+	// isDeferred is set when an out-of-band frame was written less than
+	// PollAfterOutOfBand before the tick; the poll then waits until
+	// deadline, and at deadline goes ahead of later out-of-band frames.
+	isDeferred bool
+	deadline   time.Time
+}
+
+// sessionWrite is a frame a transfer session asked to have written.
+type sessionWrite struct {
+	s      *Session
+	f      frame.Frame
+	result chan error
+}
+
+func (l *Link) queueOOB(o *oobFrame) {
+	o.queued = time.Now()
+	l.oob = append(l.oob, o)
+}
+
+// pollTick takes one tick of the status ticker. A tick never stacks a second
+// `?`: while one is unanswered it is dropped, and the next tick retries.
+func (l *Link) pollTick() {
+	if l.conn == nil || l.session != nil || l.poll.isPending {
+		return
+	}
+	now := time.Now()
+	l.expireStatus(now)
+	if l.unanswered != nil {
+		return
+	}
+	// Deferred, not dropped, after an out-of-band frame, so a stream of them
+	// (the 200 ms halt re-send, the 30 ms jog keepalive) cannot starve
+	// polling: the deadline counts from the first frame that deferred it.
+	l.poll = pollState{isPending: true, deadline: now}
+	if until := l.lastOOB.Add(l.cfg.PollAfterOutOfBand); now.Before(until) {
+		l.poll.isDeferred = true
+		l.poll.deadline = until
+	}
+}
+
+// expireStatus forgets a `?` unanswered for StatusAnswerExpiry: the query or
+// its reply was lost, and waiting longer would hold every write.
+func (l *Link) expireStatus(now time.Time) {
+	if l.unanswered != nil && now.Sub(l.unanswered.at) >= l.cfg.StatusAnswerExpiry {
+		l.unanswered = nil
+	}
+}
+
+// pump writes every frame the gate allows now, then arms the gate timer for
+// the next moment the answer can change on its own.
+func (l *Link) pump() {
+	for l.writeNext(time.Now()) {
+	}
+	l.armGate(time.Now())
+}
+
+// writeNext writes (or grants) the most urgent thing the gate allows and
+// reports whether it did, so pump can look again.
+func (l *Link) writeNext(now time.Time) bool {
+	l.expireStatus(now)
+	l.expireQueue(now)
+	l.dropStaleOOB()
+	if l.conn == nil || now.Before(l.quietUntil) {
+		return false
+	}
+	isPollDue := l.poll.isPending && l.session == nil && l.unanswered == nil && !now.Before(l.poll.deadline)
+	if isPollDue && l.poll.isDeferred {
+		if i := slices.IndexFunc(l.oob, func(o *oobFrame) bool { return o.isUrgent }); i >= 0 {
+			return l.writeOOB(i)
+		}
+		return l.writePoll()
+	}
+	// Pending out-of-band frames go before any `?` once the unanswered one
+	// is answered or expired; while it is pending, each waits at most
+	// OutOfBandWaitMax, so a `?` that is never answered cannot hold a halt.
+	if len(l.oob) != 0 && (l.unanswered == nil || !now.Before(l.oob[0].queued.Add(l.cfg.OutOfBandWaitMax))) {
+		return l.writeOOB(0)
+	}
+	if isPollDue {
+		return l.writePoll()
+	}
+	if l.session != nil {
+		return l.writeSession()
+	}
+	// A line or a B0 makes the firmware print, so it waits for the pending
+	// status reply, the transaction before it, and the text the firmware
+	// prints after a transfer.
+	if l.cur != nil || l.unanswered != nil || now.Before(l.sessionEnded.Add(l.cfg.AfterSessionGap)) {
+		return false
+	}
+	if l.pendingOpen != nil && l.halt == nil {
+		l.grantOpen()
+		return true
+	}
+	if len(l.queue) == 0 {
+		return false
+	}
+	t := l.queue[0]
+	l.queue[0] = nil
+	l.queue = l.queue[1:]
+	l.start(t)
+	return true
+}
+
+func (l *Link) dropStaleOOB() {
+	l.oob = slices.DeleteFunc(l.oob, func(o *oobFrame) bool { return o.isStale != nil && o.isStale() })
+}
+
+func (l *Link) writeOOB(i int) bool {
+	o := l.oob[i]
+	l.oob = slices.Delete(l.oob, i, i+1)
+	if l.write(o.f) {
+		l.lastOOB = time.Now()
+		if o.sent != nil {
+			o.sent()
+		}
+	}
+	return true
+}
+
+func (l *Link) writePoll() bool {
+	l.poll = pollState{}
+	if l.write(frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{'?'}}) {
+		l.unanswered = &pollRecord{seq: l.wseq, at: time.Now()}
+	}
+	return true
+}
+
+// writeSession writes the session's next frame; the transfer protocol is
+// lock-step and polls are paused, so nothing else is outstanding.
+func (l *Link) writeSession() bool {
+	if len(l.sessionOut) == 0 {
+		return false
+	}
+	w := l.sessionOut[0]
+	l.sessionOut[0] = nil
+	l.sessionOut = l.sessionOut[1:]
+	if w.s != l.session || !l.write(w.f) {
+		w.result <- ErrCancelled
+		return true
+	}
+	w.result <- nil
+	return true
+}
+
+// failSessionWrites answers session writes that will not happen.
+func (l *Link) failSessionWrites() {
+	for _, w := range l.sessionOut {
+		w.result <- ErrCancelled
+	}
+	l.sessionOut = nil
+}
+
+// armGate wakes Run when a deferred write may become allowed without any
+// other event: a status expiry, an out-of-band wait ending, a poll
+// deferral, the post-cancel gap or the after-session gap.
+func (l *Link) armGate(now time.Time) {
+	var next time.Time
+	consider := func(t time.Time) {
+		if t.After(now) && (next.IsZero() || t.Before(next)) {
+			next = t
+		}
+	}
+	if l.conn != nil {
+		if l.unanswered != nil {
+			consider(l.unanswered.at.Add(l.cfg.StatusAnswerExpiry))
+			if len(l.oob) != 0 {
+				consider(l.oob[0].queued.Add(l.cfg.OutOfBandWaitMax))
+			}
+		}
+		if l.poll.isPending {
+			consider(l.poll.deadline)
+		}
+		consider(l.quietUntil)
+		if len(l.queue) != 0 || l.pendingOpen != nil {
+			consider(l.sessionEnded.Add(l.cfg.AfterSessionGap))
+		}
+	}
+	if next.IsZero() {
+		l.gate.Stop()
+		return
+	}
+	l.gate.Reset(next.Sub(now))
+}
