@@ -90,6 +90,20 @@ Protocol details, with sources, are in [protocol.md](protocol.md). The load-bear
 ### Serial writes
 - One goroutine writes. After each frame it waits a pacing gap (default 5 ms) before the
   next. The gap is a config value because the safe minimum is only known on hardware.
+- The firmware reads the UART only between its own jobs and does not read while it
+  transmits; a frame that arrives while it is sending a reply is lost (verified on
+  hardware: a `?` followed 5 ms later by an A2 or B0 loses the second frame, protocol.md
+  "Lost frames when writing during a status reply"). So, besides the pacing gap, a frame is
+  written only when the line is quiet:
+  - after a `?`, nothing else is written until its 81 reply has been received in full or
+    60 ms have passed (the reply takes about 19 ms at 115200);
+  - nothing is written while machine bytes are arriving: the writer waits until 3 ms have
+    passed since the last received byte (any type: replies, listings, unsolicited text);
+  - realtime bytes and priority lines wait for the same quiet line but for at most 30 ms,
+    then are written anyway (the halt and priority loops re-send them);
+  - inside a transfer session the protocol is already lock-step; the same rules apply.
+- The waits are measured from bytes actually read from the port, not from frames parsed,
+  so a long reply still being received counts as "arriving".
 - A2 text is trimmed of trailing CR/LF; empty lines are dropped; lines longer than
   254 bytes are rejected (logged, the sender gets 90 `error: line too long\n`).
 
