@@ -181,6 +181,10 @@ func TestForgetsConfig(t *testing.T) {
 		{"config-get sd a", false},
 		{"rm /sd/gcodes/a.nc", false},
 		{"G0 X1", false},
+		// The firmware runs every line of a multi-line A2.
+		{"G0 X1\nconfig-set sd a b", true},
+		{"mv /sd/a /sd/b\nrm /sd/config.txt", true},
+		{"rm /sd/gcodes/a.nc\nconfig.txt", false},
 	} {
 		if got := ForgetsConfig(tc.line); got != tc.want {
 			t.Errorf("ForgetsConfig(%q) = %v, want %v", tc.line, got, tc.want)

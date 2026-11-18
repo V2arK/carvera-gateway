@@ -349,16 +349,20 @@ func IsConfigPath(escapedPath string, isUpload bool) bool {
 var configWriters = []string{"config-set", "config-restore", "enable_4th_hd", "disable_4th_hd"}
 
 // ForgetsConfig reports whether line may change config.txt on the machine.
+// The firmware runs every `\n`-separated line of an A2, so each is checked.
 func ForgetsConfig(line string) bool {
-	fields := strings.Fields(line)
-	if len(fields) == 0 {
-		return false
+	for l := range strings.SplitSeq(line, "\n") {
+		fields := strings.Fields(l)
+		if len(fields) == 0 {
+			continue
+		}
+		cmd := strings.ToLower(fields[0])
+		if slices.Contains(configWriters, cmd) ||
+			((cmd == "mv" || cmd == "rm") && strings.Contains(l, "config.txt")) {
+			return true
+		}
 	}
-	cmd := strings.ToLower(fields[0])
-	if slices.Contains(configWriters, cmd) {
-		return true
-	}
-	return (cmd == "mv" || cmd == "rm") && strings.Contains(line, "config.txt")
+	return false
 }
 
 func md5Hex(b []byte) string {
