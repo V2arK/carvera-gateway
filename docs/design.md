@@ -118,8 +118,10 @@ Protocol details, with sources, are in [protocol.md](protocol.md). The load-bear
     long waits answer it).
   - An A2 line or a B0 is written only when no `?` is unanswered, no transaction is in
     flight, at least 50 ms have passed since a transfer session ended (the firmware
-    prints its download/upload text then), and at least 40 ms have passed since the last
-    out-of-band frame (its handler may be busy or still printing, e.g. `abort`'s reply).
+    prints its download/upload text then), and at least 40 ms have passed since the first
+    out-of-band frame that held it (its handler may be busy or still printing, e.g.
+    `abort`'s reply); later out-of-band frames do not extend that hold, so a stream of
+    keepalive bytes cannot starve lines.
     After a halt-loop B5 the 50 ms gap before its 0x18 also holds polls back, so that
     deferral lasts 50 ms rather than 40 ms.
   - An out-of-band frame (A1 byte, priority line, B5) is written at once if no `?` is
