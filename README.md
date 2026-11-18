@@ -1,10 +1,16 @@
 # carvera-gateway
 
-A Raspberry Pi service that owns a Carvera Air's only USB serial link (stock firmware
-1.0.8) and lets several controller apps (Carvera Community Controller, the official Makera
-controllers on desktop and Android) connect to it over TCP 2222 at the same time. Every
-client sees live status and can command, halt and transfer files. The gateway advertises
-itself on UDP 3333 like a machine, so the apps find it in their device lists.
+A Raspberry Pi service designed to own a Carvera Air's only USB serial link (stock
+firmware 1.0.8) and let several controller apps (Carvera Community Controller, the official
+Makera controllers on desktop and Android) connect to it over TCP 2222 at the same time. It
+is designed so that every client sees live status and can command, halt and transfer
+files, and it advertises itself on UDP 3333 like a machine so the apps can find it in
+their device lists.
+
+Status: so far this is tested only against a fake firmware built from
+[docs/protocol.md](docs/protocol.md) (`internal/fakemachine`), not against the machine or
+the real controller apps. Treat the behaviour above as intended until the hardware gate
+below has passed.
 
 Design: [docs/design.md](docs/design.md). Protocol reference: [docs/protocol.md](docs/protocol.md).
 
@@ -34,12 +40,19 @@ To change flags for the service, run `sudo systemctl edit carvera-gateway` and o
 
 1. Turn the machine's own Wi-Fi off, since the gateway is its only link: from any
    controller's MDI console send `config-set sd wifi.enable false`, then restart the machine.
-2. Copy the binary and unit to the Pi and install them:
+2. Copy the binary and unit to the Pi (from the build machine, in the repository root;
+   `<user>@<pi>` is your login on the Pi):
 
    ```sh
-   sudo useradd --system --no-create-home --shell /usr/sbin/nologin carvera-gw
-   sudo install -m 0755 carvera-gateway /usr/local/bin/carvera-gateway
-   sudo install -m 0644 deploy/carvera-gateway.service /etc/systemd/system/carvera-gateway.service
+   scp carvera-gateway deploy/carvera-gateway.service <user>@<pi>:/tmp/
+   ```
+
+   Then install them on the Pi:
+
+   ```sh
+   id carvera-gw >/dev/null 2>&1 || sudo useradd --system --no-create-home --shell /usr/sbin/nologin carvera-gw
+   sudo install -m 0755 /tmp/carvera-gateway /usr/local/bin/carvera-gateway
+   sudo install -m 0644 /tmp/carvera-gateway.service /etc/systemd/system/carvera-gateway.service
    sudo systemctl daemon-reload
    ```
 
@@ -68,4 +81,6 @@ Before enabling the service, in order:
 - Community computes local time with daylight saving, the official controller without; if
   both connect while their clocks differ by more than 10 s they may each reset the machine
   clock on connect. Harmless for machining.
-- During a transfer the machine is deaf; a halt first cancels the transfer.
+- During a transfer the machine is deaf; a halt first cancels the transfer. Other lines
+  sent while a transfer runs are refused with `error: Machine is busy.`; send them again
+  when it ends.
