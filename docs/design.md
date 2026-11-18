@@ -112,7 +112,9 @@ Protocol details, with sources, are in [protocol.md](protocol.md). The load-bear
   - A poll tick never stacks a second `?`: if a `?` is unanswered the tick is dropped
     (the next tick retries); if an out-of-band frame was written less than 40 ms ago the
     `?` is deferred until 40 ms after it, not dropped, so a 200 ms halt re-send can never
-    starve polling. Polling continues during transactions (one `?` fits in the FIFO and
+    starve polling. A deferred `?` is written no later than 40 ms after the first
+    out-of-band frame that deferred it, and goes out before any later out-of-band frame
+    except a halt byte, so a client streaming the 0x1A jog keepalive cannot postpone it. Polling continues during transactions (one `?` fits in the FIFO and
     long waits answer it).
   - An A2 line or a B0 is written only when no `?` is unanswered, no transaction is in
     flight, and at least 50 ms have passed since a transfer session ended (the firmware
