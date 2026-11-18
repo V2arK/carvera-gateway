@@ -1,6 +1,7 @@
 package machine
 
 import (
+	"fmt"
 	"slices"
 	"time"
 
@@ -29,6 +30,13 @@ type oobFrame struct {
 	isStale func() bool
 	// sent runs after a successful write.
 	sent func()
+	// kind names the frame in the origin log written after a successful
+	// write; empty means unlogged (the 0x1A jog keepalive arrives every
+	// 30 ms).
+	kind string
+	// origin is the client that caused the frame; nil means the gateway
+	// itself (halt loop, session cancel).
+	origin *Origin
 }
 
 // pollState is a poll tick waiting for the gate.
@@ -194,8 +202,32 @@ func (l *Link) writeOOB(i int) bool {
 		if o.sent != nil {
 			o.sent()
 		}
+		l.logOrigin(o)
 	}
 	return true
+}
+
+const originLogMessage = "wrote out-of-band frame"
+
+// logOrigin records who caused a logged out-of-band frame, so an unexplained
+// feed hold can be traced to a device.
+func (l *Link) logOrigin(o *oobFrame) {
+	if o.kind == "" {
+		return
+	}
+	attrs := []any{"kind", o.kind}
+	switch o.f.Type {
+	case frame.TypeCtrlSingle:
+		attrs = append(attrs, "byte", fmt.Sprintf("%#02x", o.f.Payload[0]))
+	case frame.TypeCtrlMulti:
+		attrs = append(attrs, "line", string(o.f.Payload))
+	}
+	if o.origin == nil {
+		attrs = append(attrs, "origin", gatewayOrigin)
+	} else {
+		attrs = append(attrs, "client", o.origin.Client, "remote", o.origin.Remote)
+	}
+	l.log.Info(originLogMessage, attrs...)
 }
 
 func (l *Link) writePoll() bool {

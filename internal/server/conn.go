@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/V2arK/carvera-gateway/internal/frame"
+	"github.com/V2arK/carvera-gateway/internal/machine"
 )
 
 const (
@@ -82,6 +83,11 @@ func (s *Server) newClient(nc net.Conn) *client {
 		writeTimeout: s.writeTimeout,
 		gone:         make(chan struct{}),
 	}
+}
+
+// origin names c in the link's log of realtime bytes and priority lines.
+func (c *client) origin() machine.Origin {
+	return machine.Origin{Client: c.id, Remote: c.nc.RemoteAddr().String()}
 }
 
 // serveClient runs one connection to its end, then makes the link forget

@@ -38,7 +38,7 @@ func TestHaltTextBeforeHaltWrittenDoesNotConfirm(t *testing.T) {
 	h.dropInbound(isStatusFrame)
 	h.m.DropNext(isA1(0x18), 1000)
 	h.nextPoll()
-	h.link.Realtime(0x18)
+	h.link.Realtime(testOrigin, 0x18)
 	time.Sleep(20 * time.Millisecond)
 	// Halt text from before the press (another client's, or a late one)
 	// says nothing about this halt.
@@ -57,8 +57,8 @@ func TestLineAfterBackToBackPriorityLines(t *testing.T) {
 	h.waitFor(eventually, "first status", func() bool { return h.cache.State() != "" })
 	const rounds = 12
 	for i := range rounds {
-		h.link.Priority(2, "abort")
-		h.link.Priority(2, "abort")
+		h.link.Priority(Origin{Client: 2}, "abort")
+		h.link.Priority(Origin{Client: 2}, "abort")
 		h.waitClosed(h.link.Submit(1, "get wcs"), time.Second, fmt.Sprintf("get wcs %d behind two aborts", i))
 	}
 	if n := h.received(hasA2Prefix("get wcs\n")); n != rounds {
@@ -78,8 +78,8 @@ func TestB0AfterBackToBackPriorityLines(t *testing.T) {
 	h.waitFor(eventually, "first status", func() bool { return h.cache.State() != "" })
 	const rounds = 6
 	for i := range rounds {
-		h.link.Priority(2, "abort")
-		h.link.Priority(2, "abort")
+		h.link.Priority(Origin{Client: 2}, "abort")
+		h.link.Priority(Origin{Client: 2}, "abort")
 		s := h.openWhenFree(1)
 		if err := s.Send(frame.Frame{Type: frame.TypeFileStart, Payload: []byte("download /sd/a.nc\n")}); err != nil {
 			t.Fatalf("round %d: Send B0: %v", i, err)
@@ -125,7 +125,7 @@ func TestOpenBusyWhilePriorityResendPending(t *testing.T) {
 	h := newHarness(t, fakemachine.Options{})
 	isAbort := isA2("abort")
 	h.m.DropNext(isAbort, 10)
-	h.link.Priority(1, "abort")
+	h.link.Priority(Origin{Client: 1}, "abort")
 	h.waitFor(eventually, "first abort", func() bool { return h.wire.count(isAbort) == 1 })
 	if _, err := h.link.Open(context.Background(), 2); !errors.Is(err, ErrBusy) {
 		t.Fatalf("Open with an abort re-send pending: %v, want ErrBusy", err)
@@ -135,7 +135,7 @@ func TestOpenBusyWhilePriorityResendPending(t *testing.T) {
 		t.Fatalf("Open before the re-send loop ended: %v, want ErrBusy", err)
 	}
 	// The loop ends one interval after its last write.
-	time.Sleep(priorityResend + 100*time.Millisecond)
+	time.Sleep(testPriorityResend + 100*time.Millisecond)
 	s, err := h.link.Open(context.Background(), 2)
 	if err != nil {
 		t.Fatalf("Open after the re-send loop ended: %v", err)

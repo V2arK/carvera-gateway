@@ -219,7 +219,7 @@ func (l *Link) Forget(clientID uint64) {
 		}
 		if s := l.session; s != nil && s.owner == clientID {
 			l.log.Info("cancelling transfer of departed client", "client", clientID)
-			l.queueOOB(&oobFrame{f: frame.Frame{Type: frame.TypeFileCancel}})
+			l.queueOOB(&oobFrame{f: frame.Frame{Type: frame.TypeFileCancel}, kind: kindB5})
 			l.endSession()
 		}
 		if l.follow.client == clientID {

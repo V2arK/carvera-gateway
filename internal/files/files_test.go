@@ -740,7 +740,7 @@ func TestHaltDuringUpload(t *testing.T) {
 	})
 	h.waitFor(eventually, "upload under way", func() bool { return h.received(isType(frame.TypeFileData)) >= 10 })
 	mark := len(h.m.Received())
-	h.link.Realtime(0x18)
+	h.link.Realtime(machine.Origin{Client: 1}, 0x18)
 	if err := wait(t, done, eventually, "Upload"); err == nil {
 		t.Fatal("Upload returned nil after a halt")
 	}
@@ -764,7 +764,7 @@ func TestHaltWhileClientStalls(t *testing.T) {
 	})
 	h.waitFor(eventually, "client stalled", c.stalled)
 	mark := len(h.m.Received())
-	h.link.Realtime(0x18)
+	h.link.Realtime(machine.Origin{Client: 1}, 0x18)
 	h.waitFor(300*time.Millisecond, "B5 then 0x18 at the fake", func() bool {
 		got := h.m.Received()
 		cancel := firstIndex(got, mark, isType(frame.TypeFileCancel))
@@ -787,7 +787,7 @@ func TestAbortDuringDownload(t *testing.T) {
 	})
 	h.waitFor(eventually, "download under way", func() bool { return h.received(isType(frame.TypeFileData)) >= 10 })
 	mark := len(h.m.Received())
-	h.link.Priority(1, "abort")
+	h.link.Priority(machine.Origin{Client: 1}, "abort")
 	if err := wait(t, done, eventually, "Download"); err == nil {
 		t.Fatal("Download returned nil after an abort")
 	}
@@ -900,8 +900,8 @@ func TestConfigPullIgnoresClientFrames(t *testing.T) {
 
 func TestConfigPullCancelledRemembersNothing(t *testing.T) {
 	for name, interrupt := range map[string]func(*harness){
-		"halt":          func(h *harness) { h.link.Realtime(0x18) },
-		"priority line": func(h *harness) { h.link.Priority(2, "abort") },
+		"halt":          func(h *harness) { h.link.Realtime(machine.Origin{Client: 1}, 0x18) },
+		"priority line": func(h *harness) { h.link.Priority(machine.Origin{Client: 2}, "abort") },
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness(t, fakemachine.Options{Files: map[string][]byte{ConfigPath: configData}, PacketDelay: 5 * time.Millisecond})

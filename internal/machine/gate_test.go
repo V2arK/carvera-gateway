@@ -177,7 +177,7 @@ func TestRealtimeWaitsForPendingStatus(t *testing.T) {
 	h := newRealisticHarness(t, fakemachine.Options{})
 	h.waitFor(eventually, "first status", func() bool { return h.cache.State() != "" })
 	q := h.nextPoll()
-	h.link.Realtime(0x18)
+	h.link.Realtime(testOrigin, 0x18)
 	h.waitFor(eventually, "halt text", func() bool { return h.sink.count(broadcastText("ALARM: Abort during cycle")) >= 1 })
 	w, _ := h.writeTime(isA1(0x18), 0)
 	status := h.statusTimes()
@@ -231,7 +231,7 @@ func TestPollDeferredNotSkippedAfterOutOfBand(t *testing.T) {
 	time.Sleep(time.Until(q.Add(DefaultConfig().Poll - 20*time.Millisecond)))
 	polls := h.wire.count(isPoll)
 	start := time.Now()
-	h.link.Realtime(0x18)
+	h.link.Realtime(testOrigin, 0x18)
 	const window = 2 * time.Second
 	time.Sleep(window)
 	if n := h.wire.count(isPoll) - polls; n < 8 {
@@ -252,7 +252,7 @@ func TestHaltConfirmedByStatusWhenHaltTextLost(t *testing.T) {
 	h.waitFor(eventually, "first status", func() bool { return h.cache.State() != "" })
 	q := h.nextPoll()
 	time.Sleep(time.Until(q.Add(DefaultConfig().Poll - 20*time.Millisecond)))
-	h.link.Realtime(0x18)
+	h.link.Realtime(testOrigin, 0x18)
 	h.waitFor(eventually, "fake in Alarm", func() bool { return h.m.State() == "Alarm" })
 	h.waitFor(time.Second, "halt confirmed by status", func() bool {
 		s, err := h.link.Open(context.Background(), 1)
@@ -290,7 +290,7 @@ func TestPollsContinueUnderKeepaliveStream(t *testing.T) {
 			case <-stop:
 				return
 			case <-tick.C:
-				h.link.Realtime(keepalive)
+				h.link.Realtime(testOrigin, keepalive)
 			}
 		}
 	}()
@@ -322,7 +322,7 @@ func TestB5GatedLikeRealtime(t *testing.T) {
 	h.link.Submit(1, "config-set sd a b")
 	h.waitFor(eventually, "config-set at the fake", func() bool { return h.received(hasA2Prefix("config-set")) == 1 })
 	mark := h.wire.len()
-	h.link.Realtime(0x18)
+	h.link.Realtime(testOrigin, 0x18)
 	h.waitFor(eventually, "two halt-loop B5", func() bool { return h.countWritten(mark, isCancel) >= 2 })
 	time.Sleep(2 * cancelGap)
 	frames, at := h.wire.since(mark)
@@ -337,7 +337,7 @@ func TestHaltNotStarvedWhenStatusNeverAnswered(t *testing.T) {
 	h.m.DropNext(isA1(0x18), 1000)
 	h.nextPoll()
 	start := time.Now()
-	h.link.Realtime(0x18)
+	h.link.Realtime(testOrigin, 0x18)
 	limit := designOOBWaitMax + DefaultConfig().Pace + 3*gateSlack
 	h.waitFor(eventually, "first 0x18", func() bool { return h.wire.count(isA1(0x18)) >= 1 })
 	if w, _ := h.writeTime(isA1(0x18), 0); w.Sub(start) > limit {
@@ -394,7 +394,7 @@ func TestHaltDuringBusyHandlerConfirmedWithinOneResend(t *testing.T) {
 	h.waitFor(eventually, "status for that poll", func() bool { return len(h.statusTimes()) > n })
 	set := h.link.Submit(1, "config-set sd a b")
 	h.waitFor(eventually, "config-set at the fake", func() bool { return h.received(hasA2Prefix("config-set")) == 1 })
-	h.link.Realtime(0x18)
+	h.link.Realtime(testOrigin, 0x18)
 	h.waitFor(eventually, "halt confirmed", func() bool {
 		s, err := h.link.Open(context.Background(), 1)
 		if err != nil {
@@ -438,7 +438,7 @@ func TestLineWaitsAfterPriorityLine(t *testing.T) {
 	h.nextPoll()
 	n := len(h.statusTimes())
 	h.waitFor(eventually, "status for that poll", func() bool { return len(h.statusTimes()) > n })
-	h.link.Priority(2, "abort")
+	h.link.Priority(Origin{Client: 2}, "abort")
 	h.waitClosed(h.link.Submit(1, "get wcs"), time.Second, "get wcs behind abort")
 	if n := h.received(hasA2Prefix("get wcs\n")); n != 1 {
 		t.Fatalf("fake read the line %d times, want 1", n)
@@ -468,7 +468,7 @@ func TestHaltBehindQueuedStatusDuringBusyHandler(t *testing.T) {
 	h.waitFor(eventually, "config-set at the fake", func() bool { return h.received(hasA2Prefix("config-set")) == 1 })
 	h.nextPoll()
 	start := time.Now()
-	h.link.Realtime(0x18)
+	h.link.Realtime(testOrigin, 0x18)
 	h.waitFor(busy+600*time.Millisecond, "halt confirmed", func() bool {
 		return h.sink.count(broadcastText("ALARM: Abort during cycle")) >= 1
 	})
@@ -496,7 +496,7 @@ func TestLinesNotStarvedByKeepaliveStream(t *testing.T) {
 			case <-stop:
 				return
 			case <-tick.C:
-				h.link.Realtime(0x1A)
+				h.link.Realtime(testOrigin, 0x1A)
 			}
 		}
 	}()

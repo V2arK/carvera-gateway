@@ -16,16 +16,27 @@ const (
 	haltResend   = 200 * time.Millisecond
 	haltLimit    = 30 * time.Second
 	haltB5Resend = time.Second
-	// priorityResend and priorityMaxWrites bound re-sends of abort, suspend
-	// and resume, which the FIFO can lose while the firmware is busy.
-	priorityResend    = 500 * time.Millisecond
-	priorityMaxWrites = 5
+	// priorityMaxWrites bounds writes of abort, suspend and resume, which
+	// the FIFO can lose while the firmware is busy.
+	priorityMaxWrites = 3
 	// cancelGap lets the firmware leave its transfer after B5 before it can
 	// act on the byte or line that caused the cancel.
 	cancelGap  = 50 * time.Millisecond
 	alarmState = "Alarm"
 	feedHold   = '!'
+	// gatewayOrigin is the logged origin of frames the link writes on its
+	// own account.
+	gatewayOrigin = "gateway"
+	// keepalive is the jog keepalive byte, too frequent to log.
+	keepalive = 0x1A
+	kindB5    = "B5"
 )
+
+// Origin identifies the client a realtime byte or priority line came from.
+type Origin struct {
+	Client uint64
+	Remote string
+}
 
 // haltLoop re-sends 0x18 until the machine shows that it halted.
 type haltLoop struct {
@@ -40,17 +51,18 @@ type haltLoop struct {
 // priorityLine is the abort/suspend/resume awaiting its confirmation text.
 type priorityLine struct {
 	text   string
+	origin Origin
 	writes int
 }
 
 // Realtime writes a single A1 byte ahead of all queued work. Feed hold, cycle
 // start and halt cancel a running transfer first; other bytes (the jog
 // keepalive) are dropped while a transfer runs.
-func (l *Link) Realtime(b byte) {
-	l.post(l.prio, func() { l.realtime(b) })
+func (l *Link) Realtime(o Origin, b byte) {
+	l.post(l.prio, func() { l.realtime(o, b) })
 }
 
-func (l *Link) realtime(b byte) {
+func (l *Link) realtime(o Origin, b byte) {
 	isCancelled := false
 	if l.session != nil {
 		if !proto.IsRealtime(b) {
@@ -61,21 +73,25 @@ func (l *Link) realtime(b byte) {
 		isCancelled = true
 	}
 	if b == haltByte {
-		l.startHalt(isCancelled)
+		l.startHalt(o, isCancelled)
 		return
 	}
 	if l.conn == nil {
 		l.log.Warn("dropping realtime byte while the machine link is down", "byte", b)
 		return
 	}
-	l.queueOOB(&oobFrame{f: frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{b}}, isUrgent: b == feedHold})
+	f := &oobFrame{f: frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{b}}, isUrgent: b == feedHold, origin: &o}
+	if b != keepalive {
+		f.kind = "realtime byte"
+	}
+	l.queueOOB(f)
 }
 
 // startHalt queues 0x18 for the gate and starts the confirmation loop. The
 // loop starts even when the port is down or the write fails: the operator
 // pressed stop, so the halt is written as soon as the link is back, within
 // the budget counted from the press.
-func (l *Link) startHalt(isCancelled bool) {
+func (l *Link) startHalt(o Origin, isCancelled bool) {
 	if l.halt != nil {
 		// Concurrent halts share the running loop, which already re-sends.
 		return
@@ -88,18 +104,21 @@ func (l *Link) startHalt(isCancelled bool) {
 	if l.conn == nil {
 		l.log.Warn("machine link down; halt will be sent when it is back")
 	} else {
-		l.queueHalt(h)
+		l.queueHalt(h, &o)
 	}
 	l.armHalt(h)
 }
 
 // queueHalt hands the loop's 0x18 to the gate. A halt the link gave up on
-// or that was confirmed meanwhile is not written.
-func (l *Link) queueHalt(h *haltLoop) {
+// or that was confirmed meanwhile is not written. origin is the client whose
+// press started the loop; nil for the loop's own re-sends.
+func (l *Link) queueHalt(h *haltLoop, origin *Origin) {
 	l.queueOOB(&oobFrame{
 		f:        frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{haltByte}},
 		isUrgent: true,
 		halt:     h,
+		kind:     "realtime byte",
+		origin:   origin,
 		isStale:  func() bool { return l.halt != h },
 		sent: func() {
 			if !h.isSent {
@@ -148,14 +167,15 @@ func (l *Link) haltTick(h *haltLoop) {
 		l.queueOOB(&oobFrame{
 			f:       frame.Frame{Type: frame.TypeFileCancel},
 			halt:    h,
+			kind:    kindB5,
 			isStale: func() bool { return l.halt != h },
 			sent: func() {
 				h.lastB5 = time.Now()
-				l.queueHalt(h)
+				l.queueHalt(h, nil)
 			},
 		})
 	default:
-		l.queueHalt(h)
+		l.queueHalt(h, nil)
 	}
 	l.armHalt(h)
 }
@@ -199,16 +219,16 @@ func (l *Link) checkHaltStatus(now time.Time) {
 // Priority writes abort, suspend or resume from clientID ahead of the queue
 // without waiting for the in-flight transaction, then re-sends it until
 // confirmed.
-func (l *Link) Priority(clientID uint64, text string) {
-	l.post(l.prio, func() { l.priority(clientID, text) })
+func (l *Link) Priority(o Origin, text string) {
+	l.post(l.prio, func() { l.priority(o, text) })
 }
 
-func (l *Link) priority(clientID uint64, text string) {
+func (l *Link) priority(o Origin, text string) {
 	if l.conn == nil {
 		// Tell the sender, as for a queued line, so its Stop/Pause/Resume
 		// button does not look accepted.
-		l.log.Warn("dropping priority line while the machine link is down", "client", clientID, "line", text)
-		l.sink.Deliver(clientID, frame.Encode(frame.Text(lineLostText)))
+		l.log.Warn("dropping priority line while the machine link is down", "client", o.Client, "line", text)
+		l.sink.Deliver(o.Client, frame.Encode(frame.Text(lineLostText)))
 		return
 	}
 	if l.session != nil {
@@ -217,7 +237,7 @@ func (l *Link) priority(clientID uint64, text string) {
 	// The newest priority line is the operator's current intent: re-sending
 	// an earlier unconfirmed resume after a suspend (or anything after an
 	// abort) would undo it. Only this line is re-sent from now on.
-	p := &priorityLine{text: text}
+	p := &priorityLine{text: text, origin: o}
 	l.pendingPriority = p
 	l.queuePriority(p)
 }
@@ -232,6 +252,8 @@ func (l *Link) priority(clientID uint64, text string) {
 func (l *Link) queuePriority(p *priorityLine) {
 	l.queueOOB(&oobFrame{
 		f:       frame.Frame{Type: frame.TypeCtrlMulti, Payload: []byte(p.text)},
+		kind:    "priority line",
+		origin:  &p.origin,
 		isStale: func() bool { return p.writes > 0 && l.pendingPriority != p },
 		sent: func() {
 			p.writes++
@@ -246,7 +268,7 @@ func (l *Link) queuePriority(p *priorityLine) {
 }
 
 func (l *Link) armPriority(p *priorityLine) {
-	time.AfterFunc(priorityResend, func() {
+	time.AfterFunc(l.cfg.PriorityResend, func() {
 		l.post(l.prio, func() { l.resendPriority(p) })
 	})
 }
@@ -281,6 +303,6 @@ func (l *Link) confirmPriority(payload []byte) {
 // unanswered `?`.
 func (l *Link) cancelSessionFor(reason string) {
 	l.log.Info("cancelling transfer session", "reason", reason, "client", l.session.owner)
-	l.queueOOB(&oobFrame{f: frame.Frame{Type: frame.TypeFileCancel}})
+	l.queueOOB(&oobFrame{f: frame.Frame{Type: frame.TypeFileCancel}, kind: kindB5})
 	l.endSession()
 }

@@ -50,7 +50,7 @@ func (s *Server) routeA1(c *client, payload []byte) {
 	}
 	// The link decides on its own goroutine whether a transfer is running:
 	// realtime bytes cancel it, other bytes (the jog keepalive) are dropped.
-	s.link.Realtime(payload[0])
+	s.link.Realtime(c.origin(), payload[0])
 }
 
 // answerStatus replies from the cache. A stale status gets no reply, so the
@@ -80,7 +80,7 @@ func (s *Server) routeA2(c *client, payload []byte) {
 		return
 	}
 	if proto.IsPriority(text) {
-		s.link.Priority(c.id, text)
+		s.link.Priority(c.origin(), text)
 		return
 	}
 	done := s.link.Submit(c.id, text)

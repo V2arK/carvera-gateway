@@ -63,6 +63,10 @@ type Config struct {
 	// AfterSessionGap holds lines and B0 after a transfer ends, while the
 	// firmware prints its download/upload text.
 	AfterSessionGap time.Duration
+	// PriorityResend is how long an abort, suspend or resume waits for its
+	// reply text before it is written again; on hardware the reply comes
+	// about 2 s after the line while the machine moves.
+	PriorityResend time.Duration
 	// QueueMaxWait is how long a line may wait in the queue before it is
 	// refused; time behind a blocking (120 s) command does not count.
 	QueueMaxWait time.Duration
@@ -82,6 +86,7 @@ func DefaultConfig() Config {
 		PollAfterOutOfBand: 40 * time.Millisecond,
 		OutOfBandWaitMax:   100 * time.Millisecond,
 		AfterSessionGap:    50 * time.Millisecond,
+		PriorityResend:     2500 * time.Millisecond,
 	}
 }
 

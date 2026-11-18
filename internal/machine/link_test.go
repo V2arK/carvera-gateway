@@ -25,7 +25,14 @@ const (
 	eventually = 5 * time.Second
 	// silence is how long a test watches for something that must not happen.
 	silence = 300 * time.Millisecond
+	// testPriorityResend shortens the priority re-send wait of the harness's
+	// link; tests of the real 2.5 s wait set DefaultConfig's value.
+	testPriorityResend = 500 * time.Millisecond
 )
+
+// testOrigin is the client behind realtime bytes and priority lines sent
+// by tests that do not look at the origin log.
+var testOrigin = Origin{Client: 1, Remote: "192.0.2.1:50000"}
 
 // record is one frame (or raw run) the link handed to the Sink.
 type record struct {
@@ -186,17 +193,49 @@ type harness struct {
 	dropped int
 	// statusAt is when each status reply reached the link, in order.
 	statusAt []time.Time
+	// origins holds the link's origin log records, in order.
+	origins []originRecord
 	// oobWaits is how long each out-of-band frame the link wrote past an
 	// unanswered `?` had been queued, as the link logged it.
 	oobWaits []time.Duration
 }
 
-// waitLog keeps the link's out-of-band wait records and drops other logs.
+// originRecord is one origin log record: the frame kind and either the
+// client and remote address or the gateway origin.
+type originRecord struct {
+	kind, origin, remote, byteText string
+	client                         uint64
+}
+
+// waitLog keeps the link's out-of-band wait and origin records and drops
+// other logs.
 type waitLog struct{ h *harness }
 
 func (w *waitLog) Enabled(context.Context, slog.Level) bool { return true }
 
 func (w *waitLog) Handle(_ context.Context, r slog.Record) error {
+	if r.Message == originLogMessage {
+		var rec originRecord
+		r.Attrs(func(a slog.Attr) bool {
+			switch a.Key {
+			case "kind":
+				rec.kind = a.Value.String()
+			case "byte":
+				rec.byteText = a.Value.String()
+			case "origin":
+				rec.origin = a.Value.String()
+			case "remote":
+				rec.remote = a.Value.String()
+			case "client":
+				rec.client = a.Value.Uint64()
+			}
+			return true
+		})
+		w.h.mu.Lock()
+		w.h.origins = append(w.h.origins, rec)
+		w.h.mu.Unlock()
+		return nil
+	}
 	r.Attrs(func(a slog.Attr) bool {
 		if a.Key != "waited" {
 			return true
@@ -225,6 +264,7 @@ func newHarness(t *testing.T, opts fakemachine.Options, tune ...func(*Config)) *
 	}
 	cfg := DefaultConfig()
 	cfg.Reopen = 100 * time.Millisecond
+	cfg.PriorityResend = testPriorityResend
 	for _, f := range tune {
 		f(&cfg)
 	}
@@ -530,7 +570,7 @@ func TestLinkRealtimeBypassesQueue(t *testing.T) {
 	homing := h.link.Submit(1, "$H")
 	queued := h.link.Submit(1, "version")
 	h.waitFor(eventually, "$H at the fake", func() bool { return h.received(isA2("$H")) == 1 })
-	h.link.Realtime('!')
+	h.link.Realtime(testOrigin, '!')
 	h.waitFor(eventually, "feed hold at the fake", func() bool { return h.received(isA1('!')) == 1 })
 	if isClosed(homing) || h.received(isA2("version")) != 0 {
 		t.Fatal("feed hold waited for the queue")
@@ -545,7 +585,7 @@ func TestLinkPriorityBypassesQueue(t *testing.T) {
 	homing := h.link.Submit(1, "$H")
 	h.link.Submit(1, "version")
 	h.waitFor(eventually, "$H at the fake", func() bool { return h.received(isA2("$H")) == 1 })
-	h.link.Priority(1, "abort")
+	h.link.Priority(Origin{Client: 1}, "abort")
 	h.waitFor(eventually, "abort at the fake", func() bool { return h.received(isA2("abort")) >= 1 })
 	if isClosed(homing) || h.received(isA2("version")) != 0 {
 		t.Fatal("abort waited for the queue")
@@ -562,7 +602,7 @@ func TestLinkPriorityResend(t *testing.T) {
 	h := newHarness(t, fakemachine.Options{})
 	isAbort := isA2("abort")
 	h.m.DropNext(isAbort, 1)
-	h.link.Priority(1, "abort")
+	h.link.Priority(Origin{Client: 1}, "abort")
 	h.waitFor(eventually, "confirmation", func() bool { return h.sink.count(broadcastText("Not currently playing")) == 1 })
 	time.Sleep(700 * time.Millisecond)
 	if n := h.wire.count(isAbort); n != 2 {
@@ -580,7 +620,7 @@ func TestPlayDropsPriorityResends(t *testing.T) {
 	h := newHarness(t, fakemachine.Options{})
 	isSuspend := isA2("suspend")
 	h.m.DropNext(isSuspend, 10)
-	h.link.Priority(1, "suspend")
+	h.link.Priority(Origin{Client: 1}, "suspend")
 	h.waitFor(eventually, "first suspend", func() bool { return h.wire.count(isSuspend) == 1 })
 	h.waitClosed(h.link.Submit(1, "play /sd/gcodes/a.nc"), eventually, "play")
 	time.Sleep(1200 * time.Millisecond)
@@ -593,7 +633,7 @@ func TestLinkHaltConfirmResends(t *testing.T) {
 	h := newHarness(t, fakemachine.Options{})
 	isHalt := isA1(0x18)
 	h.m.DropNext(isHalt, 1)
-	h.link.Realtime(0x18)
+	h.link.Realtime(testOrigin, 0x18)
 	h.waitFor(eventually, "fake in Alarm", func() bool { return h.m.State() == "Alarm" })
 	time.Sleep(500 * time.Millisecond)
 	if n := h.wire.count(isHalt); n != 2 {
@@ -607,7 +647,7 @@ func TestLinkHaltConfirmResends(t *testing.T) {
 func TestLinkHaltConfirmedByTextInToolState(t *testing.T) {
 	h := newHarness(t, fakemachine.Options{})
 	h.m.SetState("Tool")
-	h.link.Realtime(0x18)
+	h.link.Realtime(testOrigin, 0x18)
 	h.waitFor(eventually, "halt text", func() bool { return h.sink.count(broadcastText("ALARM: Abort during cycle")) == 1 })
 	time.Sleep(500 * time.Millisecond)
 	if n := h.wire.count(isA1(0x18)); n != 1 {
@@ -622,8 +662,8 @@ func TestHaltLoopBlocksOpenUntilUnlock(t *testing.T) {
 	h := newHarness(t, fakemachine.Options{})
 	isHalt := isA1(0x18)
 	h.m.DropNext(isHalt, 1000)
-	h.link.Realtime(0x18)
-	h.link.Realtime(0x18)
+	h.link.Realtime(testOrigin, 0x18)
+	h.link.Realtime(testOrigin, 0x18)
 	h.waitFor(eventually, "repeated halt re-sends", func() bool { return h.wire.count(isHalt) >= 3 })
 	if _, err := h.link.Open(context.Background(), 1); !errors.Is(err, ErrBusy) {
 		t.Fatalf("Open during halt loop: %v, want ErrBusy", err)
@@ -821,7 +861,7 @@ func TestRealtimeCancelsBlockedSession(t *testing.T) {
 
 	mark := len(h.m.Received())
 	cancels := h.wire.count(isCancel)
-	h.link.Realtime(0x18)
+	h.link.Realtime(testOrigin, 0x18)
 	h.waitFor(300*time.Millisecond, "B5 then 0x18 at the fake", func() bool {
 		after := h.m.Received()[mark:]
 		return len(after) >= 2 && isCancel(after[0]) && isA1(0x18)(after[1])
@@ -891,7 +931,7 @@ func TestLinkSurvivesFailedB5Write(t *testing.T) {
 		cancel func()
 	}{
 		{"Forget", func() { h.link.Forget(1) }},
-		{"Realtime", func() { h.link.Realtime(0x18) }},
+		{"Realtime", func() { h.link.Realtime(testOrigin, 0x18) }},
 	}
 	for _, c := range cancels {
 		h.failWrites(isCancel)
@@ -916,7 +956,7 @@ func TestHaltLoopSurvivesLinkLoss(t *testing.T) {
 	h := newHarness(t, fakemachine.Options{})
 	isHalt := isA1(0x18)
 	h.m.DropNext(isHalt, 1000)
-	h.link.Realtime(0x18)
+	h.link.Realtime(testOrigin, 0x18)
 	h.waitFor(eventually, "first 0x18", func() bool { return h.wire.count(isHalt) >= 1 })
 	h.unplug()
 	h.waitFor(eventually, "link down", func() bool { return !h.link.Up() })
@@ -941,7 +981,7 @@ func TestHaltNeedsAlarmFromLaterPoll(t *testing.T) {
 	// outstanding, then answer one of them late with Alarm.
 	h.dropInbound(isStatus)
 	h.waitFor(eventually, "three unanswered polls", func() bool { return h.droppedInbound() >= 3 })
-	h.link.Realtime(0x18)
+	h.link.Realtime(testOrigin, 0x18)
 	h.waitFor(eventually, "0x18 written", func() bool { return h.wire.count(isHalt) >= 1 })
 	h.dropInbound(nil)
 	h.m.Emit(frame.Frame{Type: frame.TypeStatus, Payload: []byte("<Alarm|MPos:0,0,0>\n")})
@@ -979,7 +1019,7 @@ func TestHaltConfirmEndsInFlightTransaction(t *testing.T) {
 	h := newHarness(t, fakemachine.Options{Script: map[string]fakemachine.Reply{"$H": {}}})
 	homing := h.link.Submit(1, "$H")
 	h.waitFor(eventually, "$H at the fake", func() bool { return h.received(isA2("$H")) == 1 })
-	h.link.Realtime(0x18)
+	h.link.Realtime(testOrigin, 0x18)
 	h.waitClosed(homing, eventually, "$H after confirmed halt")
 	h.waitClosed(h.link.Submit(1, "version"), eventually, "version after halt")
 	if n := h.sink.count(deliveredText(1, "version = ")); n != 1 {
@@ -991,7 +1031,7 @@ func TestHaltWhileDownSentOnReopen(t *testing.T) {
 	h := newHarness(t, fakemachine.Options{})
 	h.unplug()
 	h.waitFor(eventually, "link down", func() bool { return !h.link.Up() })
-	h.link.Realtime(0x18)
+	h.link.Realtime(testOrigin, 0x18)
 	h.replug()
 	h.waitFor(eventually, "0x18 at the fake after reopen", func() bool { return h.received(isA1(0x18)) >= 1 })
 	h.waitFor(eventually, "fake in Alarm", func() bool { return h.m.State() == "Alarm" })
@@ -1012,7 +1052,7 @@ func TestHaltAfterFailedB5SentOnReopen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	h.link.Realtime(0x18)
+	h.link.Realtime(testOrigin, 0x18)
 	h.waitClosed(s.Done(), eventually, "session after failed B5")
 	h.waitFor(eventually, "link down", func() bool { return !h.link.Up() })
 	h.failWrites(nil)
@@ -1028,7 +1068,7 @@ func TestUnlockEndsHaltedTransaction(t *testing.T) {
 	h.m.DropNext(isHalt, 1000)
 	homing := h.link.Submit(1, "$H")
 	h.waitFor(eventually, "$H at the fake", func() bool { return h.received(isA2("$H")) == 1 })
-	h.link.Realtime(0x18)
+	h.link.Realtime(testOrigin, 0x18)
 	h.waitFor(eventually, "0x18 written", func() bool { return h.wire.count(isHalt) >= 1 })
 	unlock := h.link.Submit(1, "$X")
 	isUnlock := func(f frame.Frame) bool {
@@ -1304,7 +1344,7 @@ func TestHaltLoopResendsB5WithoutSession(t *testing.T) {
 	// does not know about, which ignores the 0x18 until it gets a B5.
 	h.m.DropNext(isA1(0x18), 1000)
 	mark := h.wire.len()
-	h.link.Realtime(0x18)
+	h.link.Realtime(testOrigin, 0x18)
 	h.waitFor(eventually, "two B5 re-sends", func() bool {
 		frames, _ := h.wire.since(mark)
 		n := 0
@@ -1399,12 +1439,12 @@ func TestNewPriorityLineDropsOtherResends(t *testing.T) {
 			isFirst := isA2(c.first)
 			// The first line never reaches the firmware, so it stays unconfirmed.
 			h.m.DropNext(isFirst, 10)
-			h.link.Priority(1, c.first)
+			h.link.Priority(Origin{Client: 1}, c.first)
 			h.waitFor(eventually, "first "+c.first, func() bool { return h.wire.count(isFirst) == 1 })
-			h.link.Priority(1, c.next)
+			h.link.Priority(Origin{Client: 1}, c.next)
 			h.waitFor(eventually, c.next+" written", func() bool { return h.wire.count(isA2(c.next)) >= 1 })
 			n := h.wire.count(isFirst)
-			time.Sleep(3 * priorityResend)
+			time.Sleep(3 * testPriorityResend)
 			if m := h.wire.count(isFirst); m != n {
 				t.Fatalf("link re-sent %s %d times after %s", c.first, m-n, c.next)
 			}
@@ -1416,12 +1456,75 @@ func TestPriorityWhileDownGetsError(t *testing.T) {
 	h := newHarness(t, fakemachine.Options{})
 	h.unplug()
 	h.waitFor(eventually, "link down", func() bool { return !h.link.Up() })
-	h.link.Priority(5, "abort")
+	h.link.Priority(Origin{Client: 5}, "abort")
 	h.waitFor(eventually, "link-lost error", func() bool {
 		return h.sink.count(deliveredText(5, "error: gateway lost machine link\n")) == 1
 	})
 	time.Sleep(silence)
 	if n := h.sink.count(textIs("error: gateway lost machine link")); n != 1 {
 		t.Fatalf("link-lost error reached the sink %d times, want 1 (to the sender)", n)
+	}
+}
+
+func (h *harness) originLog() []originRecord {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.origins)
+}
+
+func TestPriorityResendWaitsTwoAndAHalfSeconds(t *testing.T) {
+	// On hardware the reply to a priority line arrives about 2 s after it
+	// while the machine moves; a shorter wait sent duplicates.
+	const replyDelay = 2 * time.Second
+	h := newHarness(t, fakemachine.Options{Script: map[string]fakemachine.Reply{
+		"suspend": {Delay: replyDelay, Frames: []frame.Frame{frame.Text("Suspending, waiting for pause...\r\n")}},
+	}}, func(c *Config) { c.PriorityResend = DefaultConfig().PriorityResend })
+	isSuspend := isA2("suspend")
+	h.link.Priority(testOrigin, "suspend")
+	h.waitFor(eventually, "suspend confirmation", func() bool { return h.sink.count(broadcastText("Suspending")) == 1 })
+	time.Sleep(DefaultConfig().PriorityResend - replyDelay + silence)
+	if n := h.wire.count(isSuspend); n != 1 {
+		t.Fatalf("link wrote suspend %d times, want 1", n)
+	}
+}
+
+func TestPriorityResendCapThreeWrites(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	isAbort := isA2("abort")
+	h.m.DropNext(isAbort, 10)
+	h.link.Priority(testOrigin, "abort")
+	h.waitFor(eventually, "three abort writes", func() bool { return h.wire.count(isAbort) == 3 })
+	time.Sleep(2 * testPriorityResend)
+	if n := h.wire.count(isAbort); n != 3 {
+		t.Fatalf("link wrote abort %d times, want 3", n)
+	}
+}
+
+func TestRealtimeLogsOrigin(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	other := Origin{Client: 7, Remote: "192.0.2.7:50007"}
+	h.m.DropNext(isA1(0x18), 1000)
+	h.link.Realtime(testOrigin, '!')
+	h.link.Realtime(other, 0x1A)
+	h.waitFor(eventually, "feed hold at the fake", func() bool { return h.received(isA1('!')) == 1 })
+	h.link.Priority(other, "abort")
+	h.waitFor(eventually, "abort at the fake", func() bool { return h.received(isA2("abort")) == 1 })
+	h.link.Realtime(testOrigin, 0x18)
+	h.waitFor(eventually, "halt-loop B5", func() bool {
+		return slices.ContainsFunc(h.originLog(), func(r originRecord) bool { return r.kind == kindB5 && r.origin == gatewayOrigin })
+	})
+	var holds, keepalives, aborts int
+	for _, r := range h.originLog() {
+		switch {
+		case r.byteText == "0x21" && r.client == testOrigin.Client && r.remote == testOrigin.Remote:
+			holds++
+		case r.kind == "priority line" && r.client == other.Client && r.remote == other.Remote:
+			aborts++
+		case r.client == other.Client && r.kind == "realtime byte":
+			keepalives++
+		}
+	}
+	if holds != 1 || aborts != 1 || keepalives != 0 {
+		t.Fatalf("origin log %+v: holds %d, aborts %d, keepalives %d", h.originLog(), holds, aborts, keepalives)
 	}
 }
