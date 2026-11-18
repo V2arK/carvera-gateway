@@ -92,7 +92,10 @@ func (r *diagRequest) isReady() bool {
 // Join registers a client that may receive diagnose frames; with
 // SyncClients, reads run only while at least one client is joined.
 func (l *Link) Join(clientID uint64) {
-	l.post(l.reqs, func() { l.diagClient(clientID) })
+	l.post(l.reqs, func() {
+		l.diagClient(clientID)
+		l.replayJob(clientID)
+	})
 }
 
 func (l *Link) diagClient(clientID uint64) *diagClient {

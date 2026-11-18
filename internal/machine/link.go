@@ -181,6 +181,9 @@ type Link struct {
 	pendingPriority *priorityLine
 	// diag is the shared diagnose cache (diag.go).
 	diag diagState
+	// job tracks whether a job may be running and what it plays (job.go).
+	job    jobState
+	onText TextObserver
 }
 
 // conn is one opened port and its reader goroutine.
@@ -530,6 +533,7 @@ func (l *Link) route(it frame.Item) {
 	if f.Type == frame.TypeStatus {
 		l.cache.Set(f.Payload, now)
 		l.noteStatusAfterLoss(now)
+		l.noteJobStatus(f.Payload, now)
 		l.checkHaltStatus(now)
 		l.noteStatusDiag(f.Payload)
 		return
@@ -539,6 +543,10 @@ func (l *Link) route(it frame.Item) {
 		return
 	}
 	if f.Type == frame.TypeText {
+		if l.onText != nil {
+			l.onText(f.Payload)
+		}
+		l.noteJobText(f.Payload, it.Wire, now)
 		l.confirmPriority(f.Payload)
 		// Halt text before this halt's 0x18 went out (another client's
 		// earlier halt, or a late one) says nothing about it.

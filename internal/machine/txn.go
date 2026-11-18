@@ -265,6 +265,7 @@ func (l *Link) start(t *txn) {
 		return
 	}
 	t.seq = l.wseq
+	l.noteJobLine(t)
 	t.deadline = time.AfterFunc(t.rule.Limit, func() {
 		l.post(l.reqs, func() {
 			if l.cur != t {

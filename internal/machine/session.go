@@ -50,6 +50,8 @@ type openReq struct {
 	client uint64
 	reply  chan openResult
 	timer  *time.Timer
+	// isIdleOnly refuses the request while a job may be active (OpenIdle).
+	isIdleOnly bool
 }
 
 type openResult struct {
@@ -69,7 +71,10 @@ func (r *openReq) finish(s *Session, err error) {
 // still being re-sent, or a blocking (120 s) command is in flight, and after
 // 5 s if the link stays busy.
 func (l *Link) Open(ctx context.Context, clientID uint64) (*Session, error) {
-	req := &openReq{client: clientID, reply: make(chan openResult, 1)}
+	return l.openReq(ctx, &openReq{client: clientID, reply: make(chan openResult, 1)})
+}
+
+func (l *Link) openReq(ctx context.Context, req *openReq) (*Session, error) {
 	if !l.post(l.reqs, func() { l.requestOpen(req) }) {
 		return nil, ErrBusy
 	}
@@ -85,6 +90,9 @@ func (l *Link) Open(ctx context.Context, clientID uint64) (*Session, error) {
 }
 
 func (l *Link) requestOpen(req *openReq) {
+	if l.refuseIdleOnly(req) {
+		return
+	}
 	// A pending priority re-send would land inside the transfer.
 	if l.session != nil || l.pendingOpen != nil || l.halt != nil || l.pendingPriority != nil ||
 		(l.cur != nil && l.cur.rule.Limit == proto.LongLimit) {
@@ -121,6 +129,10 @@ func (l *Link) abandonOpen(req *openReq) {
 func (l *Link) grantOpen() {
 	req := l.pendingOpen
 	l.pendingOpen = nil
+	// A play line may have been written while the request waited.
+	if l.refuseIdleOnly(req) {
+		return
+	}
 	l.poll = pollState{}
 	s := &Session{
 		l:     l,
