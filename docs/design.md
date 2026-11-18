@@ -142,9 +142,18 @@ Protocol details, with sources, are in [protocol.md](protocol.md). The load-bear
 | `ls`, `rm`, `mv`, `mkdir` | an 84 or 85 frame | 5 s |
 | `diagnose` | an 82 frame | 5 s |
 | `version`, `model`, `ftype`, `time` | a 90 frame starting with `version = ` / `model = ` / `ftype = ` / `time = ` | 5 s |
-| `$H`, `G28`, `G38.*`, `M6`, `M490`–`M499` (matched as whole tokens, so `M600` is not `M6`) | a complete line `ok` or `error...` | 120 s |
+| `$H`, and G-code lines with a `G28`, `G38.*`, `M6` or `M490`–`M499` word anywhere (see below) | a complete line `ok` or `error...` | 120 s |
 | `$J ...`, `$X`, `time <n>`, `play`, `goto`, `progress`, `config-*`, `echo`, `cat`, anything not listed | the end marker (below) | 5 s |
 | other G/M/T/S lines and `$` lines | a complete line `ok` or `error...` | 5 s |
+| `buffer <G-code>` | the end marker | 120 s if its G-code is a blocking line as above, else 5 s |
+
+- Blocking words are found by scanning every word of a G-code line (one whose first word
+  is a G/M/T/S word), so `T3 M6` counts. Words may be glued (`M6T3`, `M6T-1` are `M6` and
+  `T3`/`T-1`) and zero-padded (`M06`, `G028`); a `.<subcode>` is ignored (`G38.2`,
+  `M490.1`), and the number must match exactly, so `M600`, `M61` and `M60` are not `M6`.
+  Comments (`(...)`, `; ...`) are skipped. `buffer` hands its argument to the firmware's
+  G-code parser, so its G-code words decide the limit; what `buffer` prints back is not
+  documented, so the end marker ends it.
 
 - End marker: for commands whose output has no recognisable end, the link sends the
   command and `echo gw<N>` (N = a counter modulo 1000) in one A2 frame, `"<cmd>\necho gw<N>"`; the

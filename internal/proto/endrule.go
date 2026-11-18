@@ -50,26 +50,16 @@ type Accum struct {
 // not ended; the link then waits for the halt text or a quiet period.
 func (a *Accum) ErrorPending() bool { return a.errorSeen && !a.haltSeen }
 
-// longCommands are the blocking commands that get LongLimit. Matching is on the
-// first token with any ".<subcode>" removed, so G38.2 matches but M600 and M61
-// do not match M6.
-var longCommands = map[string]bool{
-	"$H": true, "G28": true, "G38": true, "M6": true,
-	"M490": true, "M491": true, "M492": true, "M493": true, "M494": true,
-	"M495": true, "M496": true, "M497": true, "M498": true, "M499": true,
-}
-
 // EndRuleFor returns the end rule for a normalised A2 command line.
 func EndRuleFor(text string) EndRule {
 	fields := strings.Fields(text)
 	if len(fields) == 0 {
 		return EndRule{Limit: ShortLimit, kind: endMarker}
 	}
-	token := strings.ToUpper(fields[0])
-	base, _, _ := strings.Cut(token, ".")
-	if longCommands[base] {
+	if isLongLine(fields, text) {
 		return EndRule{Limit: LongLimit, kind: endOKLine}
 	}
+	token := strings.ToUpper(fields[0])
 	switch strings.ToLower(fields[0]) {
 	case "ls", "rm", "mv", "mkdir":
 		return EndRule{Limit: ShortLimit, kind: endFile}
@@ -80,6 +70,15 @@ func EndRuleFor(text string) EndRule {
 	case "time":
 		if len(fields) == 1 {
 			return EndRule{Limit: ShortLimit, kind: endTextLine, prefix: "time = "}
+		}
+		return EndRule{Limit: ShortLimit, kind: endMarker}
+	case "buffer":
+		// The console hands its argument to the G-code parser. What it prints
+		// back is not documented, so the marker ends it; the G-code words
+		// decide the limit, so a buffered tool change is still a blocking one.
+		rest := fields[1:]
+		if isLongLine(rest, strings.Join(rest, " ")) {
+			return EndRule{Limit: LongLimit, kind: endMarker}
 		}
 		return EndRule{Limit: ShortLimit, kind: endMarker}
 	case "$x":
@@ -105,6 +104,63 @@ func isGCodeToken(token string) bool {
 		return false
 	}
 	return token[1] >= '0' && token[1] <= '9'
+}
+
+// isLongLine reports whether a line is a blocking command: $H, or a G-code
+// line with a G28, G38.x, M6 or M490-M499 word anywhere in it.
+func isLongLine(fields []string, text string) bool {
+	if len(fields) == 0 {
+		return false
+	}
+	token := strings.ToUpper(fields[0])
+	if token == "$H" {
+		return true
+	}
+	return token[0] != '$' && isGCodeToken(token) && hasLongWord(text)
+}
+
+// hasLongWord scans every G-code word of line. Controllers glue words
+// together ("M6T3") and may zero-pad numbers ("M06"), so a word is a letter
+// followed by its digits; a ".<subcode>" is ignored, so G38.2 is G38 while
+// M600 and M61 stay distinct from M6. Comments are skipped.
+func hasLongWord(line string) bool {
+	s := strings.ToUpper(line)
+	for i := 0; i < len(s); {
+		c := s[i]
+		switch {
+		case c == ';':
+			return false
+		case c == '(':
+			end := strings.IndexByte(s[i:], ')')
+			if end < 0 {
+				return false
+			}
+			i += end + 1
+		case c >= 'A' && c <= 'Z':
+			j := i + 1
+			for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+				j++
+			}
+			if n, err := strconv.Atoi(s[i+1 : j]); err == nil && isLongWord(c, n) {
+				return true
+			}
+			i = j
+		default:
+			i++
+		}
+	}
+	return false
+}
+
+func isLongWord(letter byte, n int) bool {
+	switch letter {
+	case 'G':
+		return n == 28 || n == 38
+	case 'M':
+		return n == 6 || (n >= 490 && n <= 499)
+	default:
+		return false
+	}
 }
 
 // NeedsMarker reports whether the link must append an end marker to the command.
