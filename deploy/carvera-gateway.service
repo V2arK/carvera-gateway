@@ -7,7 +7,9 @@ After=network.target
 
 [Service]
 User=carvera-gw
-SupplementaryGroups=dialout
+# Raspberry Pi OS ships an openocd udev rule (60-openocd.rules) that puts the
+# FTDI 0403:6001 adapter in group plugdev instead of dialout.
+SupplementaryGroups=dialout plugdev
 # /var/lib/carvera-gateway, owned by the service user, for the config.txt
 # fallback copy (-state-dir).
 StateDirectory=carvera-gateway
