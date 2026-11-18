@@ -179,15 +179,19 @@ func (l *Link) checkHaltStatus(now time.Time) {
 	}
 }
 
-// Priority writes abort, suspend or resume ahead of the queue without
-// waiting for the in-flight transaction, then re-sends it until confirmed.
-func (l *Link) Priority(text string) {
-	l.post(l.prio, func() { l.priority(text) })
+// Priority writes abort, suspend or resume from clientID ahead of the queue
+// without waiting for the in-flight transaction, then re-sends it until
+// confirmed.
+func (l *Link) Priority(clientID uint64, text string) {
+	l.post(l.prio, func() { l.priority(clientID, text) })
 }
 
-func (l *Link) priority(text string) {
+func (l *Link) priority(clientID uint64, text string) {
 	if l.conn == nil {
-		l.log.Warn("dropping priority line while the machine link is down", "line", text)
+		// Tell the sender, as for a queued line, so its Stop/Pause/Resume
+		// button does not look accepted.
+		l.log.Warn("dropping priority line while the machine link is down", "client", clientID, "line", text)
+		l.sink.Deliver(clientID, frame.Encode(frame.Text(lineLostText)))
 		return
 	}
 	if l.session != nil {

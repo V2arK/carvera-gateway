@@ -765,7 +765,7 @@ func TestAbortDuringDownload(t *testing.T) {
 	done := start(func() error { return h.relay.Download(context.Background(), 1, c, downloadB0(downloadPath)) })
 	h.waitFor(eventually, "download under way", func() bool { return h.received(isType(frame.TypeFileData)) >= 10 })
 	mark := len(h.m.Received())
-	h.link.Priority("abort")
+	h.link.Priority(1, "abort")
 	if err := wait(t, done, eventually, "Download"); err == nil {
 		t.Fatal("Download returned nil after an abort")
 	}

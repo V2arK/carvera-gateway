@@ -496,7 +496,7 @@ func TestLinkPriorityBypassesQueue(t *testing.T) {
 	homing := h.link.Submit(1, "$H")
 	h.link.Submit(1, "version")
 	h.waitFor(eventually, "$H at the fake", func() bool { return h.received(isA2("$H")) == 1 })
-	h.link.Priority("abort")
+	h.link.Priority(1, "abort")
 	h.waitFor(eventually, "abort at the fake", func() bool { return h.received(isA2("abort")) >= 1 })
 	if isClosed(homing) || h.received(isA2("version")) != 0 {
 		t.Fatal("abort waited for the queue")
@@ -513,7 +513,7 @@ func TestLinkPriorityResend(t *testing.T) {
 	h := newHarness(t, fakemachine.Options{})
 	isAbort := isA2("abort")
 	h.m.DropNext(isAbort, 1)
-	h.link.Priority("abort")
+	h.link.Priority(1, "abort")
 	h.waitFor(eventually, "confirmation", func() bool { return h.sink.count(broadcastText("Not currently playing")) == 1 })
 	time.Sleep(700 * time.Millisecond)
 	if n := h.wire.count(isAbort); n != 2 {
@@ -531,7 +531,7 @@ func TestPlayDropsPriorityResends(t *testing.T) {
 	h := newHarness(t, fakemachine.Options{})
 	isSuspend := isA2("suspend")
 	h.m.DropNext(isSuspend, 10)
-	h.link.Priority("suspend")
+	h.link.Priority(1, "suspend")
 	h.waitFor(eventually, "first suspend", func() bool { return h.wire.count(isSuspend) == 1 })
 	h.waitClosed(h.link.Submit(1, "play /sd/gcodes/a.nc"), eventually, "play")
 	time.Sleep(1200 * time.Millisecond)
@@ -1284,9 +1284,9 @@ func TestNewPriorityLineDropsOtherResends(t *testing.T) {
 			isFirst := isA2(c.first)
 			// The first line never reaches the firmware, so it stays unconfirmed.
 			h.m.DropNext(isFirst, 10)
-			h.link.Priority(c.first)
+			h.link.Priority(1, c.first)
 			h.waitFor(eventually, "first "+c.first, func() bool { return h.wire.count(isFirst) == 1 })
-			h.link.Priority(c.next)
+			h.link.Priority(1, c.next)
 			h.waitFor(eventually, c.next+" written", func() bool { return h.wire.count(isA2(c.next)) >= 1 })
 			n := h.wire.count(isFirst)
 			time.Sleep(3 * priorityResend)
@@ -1294,5 +1294,19 @@ func TestNewPriorityLineDropsOtherResends(t *testing.T) {
 				t.Fatalf("link re-sent %s %d times after %s", c.first, m-n, c.next)
 			}
 		})
+	}
+}
+
+func TestPriorityWhileDownGetsError(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	h.unplug()
+	h.waitFor(eventually, "link down", func() bool { return !h.link.Up() })
+	h.link.Priority(5, "abort")
+	h.waitFor(eventually, "link-lost error", func() bool {
+		return h.sink.count(deliveredText(5, "error: gateway lost machine link\n")) == 1
+	})
+	time.Sleep(silence)
+	if n := h.sink.count(textIs("error: gateway lost machine link")); n != 1 {
+		t.Fatalf("link-lost error reached the sink %d times, want 1 (to the sender)", n)
 	}
 }

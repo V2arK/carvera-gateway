@@ -270,6 +270,9 @@ Download (machine → client):
   transfer held the link, one B5 is attempted on the failing port first (best effort), so
   a firmware that can still hear it does not stay in the transfer; the same is done when
   the gateway shuts down during a transfer.
+- While the link is down, every A2 line, priority lines included, is answered to its
+  sender with 90 `error: gateway lost machine link\n` instead of being written, so no
+  button looks accepted.
 
 ## Configuration
 

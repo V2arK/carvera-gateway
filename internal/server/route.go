@@ -78,7 +78,7 @@ func (s *Server) routeA2(c *client, payload []byte) {
 		return
 	}
 	if proto.IsPriority(text) {
-		s.link.Priority(text)
+		s.link.Priority(c.id, text)
 		return
 	}
 	s.link.Submit(c.id, text)
