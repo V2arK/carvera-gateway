@@ -130,6 +130,9 @@ Protocol details, with sources, are in [protocol.md](protocol.md). The load-bear
 | `suspend` | `Suspending`, `Suspended,`, `Already suspended` |
 | `resume` | `Resuming`, `Playing file resumed`, `Not suspended` |
 
+- Only the newest priority line is re-sent: a new one drops the pending re-sends of the
+  earlier ones, because the last operator intent wins (an unconfirmed `resume` must not be
+  re-sent after a `suspend`, nor anything after an `abort`).
 - Pending re-sends of a priority line are dropped as soon as any client queues `play`.
 - Only the halt byte stops the machine immediately: the firmware runs `abort`, `suspend`
   and `resume` only after a blocking command in progress (`$H`, `G28`, `G38.*`) finishes.

@@ -1,7 +1,6 @@
 package machine
 
 import (
-	"slices"
 	"time"
 
 	"github.com/V2arK/carvera-gateway/internal/frame"
@@ -36,7 +35,7 @@ type haltLoop struct {
 	lastB5 time.Time
 }
 
-// priorityLine is an abort/suspend/resume awaiting its confirmation text.
+// priorityLine is the abort/suspend/resume awaiting its confirmation text.
 type priorityLine struct {
 	text   string
 	writes int
@@ -197,9 +196,11 @@ func (l *Link) priority(text string) {
 	if !l.writeLine(text) {
 		return
 	}
-	l.priorities = slices.DeleteFunc(l.priorities, func(p *priorityLine) bool { return p.text == text })
+	// The newest priority line is the operator's current intent: re-sending
+	// an earlier unconfirmed resume after a suspend (or anything after an
+	// abort) would undo it. Only this line is re-sent from now on.
 	p := &priorityLine{text: text, writes: 1}
-	l.priorities = append(l.priorities, p)
+	l.pendingPriority = p
 	l.armPriority(p)
 }
 
@@ -210,12 +211,12 @@ func (l *Link) armPriority(p *priorityLine) {
 }
 
 func (l *Link) resendPriority(p *priorityLine) {
-	if !slices.Contains(l.priorities, p) {
+	if l.pendingPriority != p {
 		return
 	}
 	if p.writes >= priorityMaxWrites {
 		l.log.Warn("priority line not confirmed", "line", p.text, "writes", p.writes)
-		l.priorities = slices.DeleteFunc(l.priorities, func(q *priorityLine) bool { return q == p })
+		l.pendingPriority = nil
 		return
 	}
 	if !l.writeLine(p.text) {
@@ -228,9 +229,9 @@ func (l *Link) resendPriority(p *priorityLine) {
 // confirmPriority stops re-sending the priority line that payload confirms.
 // Routing needs nothing extra: every confirmation is broadcast-class text.
 func (l *Link) confirmPriority(payload []byte) {
-	l.priorities = slices.DeleteFunc(l.priorities, func(p *priorityLine) bool {
-		return proto.PriorityConfirmed(p.text, payload)
-	})
+	if p := l.pendingPriority; p != nil && proto.PriorityConfirmed(p.text, payload) {
+		l.pendingPriority = nil
+	}
 }
 
 // cancelSessionFor makes the link take back a transfer session: B5 to the

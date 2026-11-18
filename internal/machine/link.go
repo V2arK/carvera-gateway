@@ -114,9 +114,10 @@ type Link struct {
 	pendingOpen *openReq
 	follow      followUp
 	// longEnded is when the last blocking (120 s) transaction ended.
-	longEnded  time.Time
-	halt       *haltLoop
-	priorities []*priorityLine
+	longEnded time.Time
+	halt      *haltLoop
+	// pendingPriority is the last priority line, re-sent until confirmed.
+	pendingPriority *priorityLine
 }
 
 // conn is one opened port and its reader goroutine.
@@ -337,7 +338,7 @@ func (l *Link) closeConn() {
 func (l *Link) dropAll() {
 	l.endSession()
 	l.abortTxns()
-	l.priorities = nil
+	l.pendingPriority = nil
 }
 
 // shutdown stops accepting work, runs what was already accepted (with the

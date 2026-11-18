@@ -100,7 +100,7 @@ func (l *Link) enqueue(t *txn) {
 			}
 		case "PLAY":
 			// A new job makes any pending abort/suspend/resume re-send wrong.
-			l.priorities = nil
+			l.pendingPriority = nil
 		}
 	}
 	if l.conn == nil {

@@ -1276,3 +1276,23 @@ func TestLinkLossCancelsOpenSession(t *testing.T) {
 		t.Fatalf("frames written around the link loss: %v, want the failed B3 then B5", frames)
 	}
 }
+
+func TestNewPriorityLineDropsOtherResends(t *testing.T) {
+	for _, c := range []struct{ first, next string }{{"resume", "suspend"}, {"suspend", "abort"}} {
+		t.Run(c.first+" then "+c.next, func(t *testing.T) {
+			h := newHarness(t, fakemachine.Options{})
+			isFirst := isA2(c.first)
+			// The first line never reaches the firmware, so it stays unconfirmed.
+			h.m.DropNext(isFirst, 10)
+			h.link.Priority(c.first)
+			h.waitFor(eventually, "first "+c.first, func() bool { return h.wire.count(isFirst) == 1 })
+			h.link.Priority(c.next)
+			h.waitFor(eventually, c.next+" written", func() bool { return h.wire.count(isA2(c.next)) >= 1 })
+			n := h.wire.count(isFirst)
+			time.Sleep(3 * priorityResend)
+			if m := h.wire.count(isFirst); m != n {
+				t.Fatalf("link re-sent %s %d times after %s", c.first, m-n, c.next)
+			}
+		})
+	}
+}
