@@ -100,21 +100,28 @@ Protocol details, with sources, are in [protocol.md](protocol.md). The load-bear
   also swallows the head of the next one while the parser waits up to 100 ms for it.
   Verified on hardware: a `?` followed 5 ms later by an A2 or B0 loses the second frame
   (protocol.md "Lost frames when writing during a status reply").
-- Rule: never have more than one unconsumed frame outstanding. The writer tracks:
-  - an unanswered `?` (cleared when its 81 has been received in full, or after 1 s);
+- Rule: never have more than one unconsumed frame outstanding. The Run loop keeps one
+  gate record:
+  - the unanswered `?` (its sequence number; cleared when its 81 has been received in full,
+    or after 1 s — one expiry, also used for status-age bookkeeping);
   - the in-flight transaction (cleared by its end rule, as before);
-  - the last A1 write time.
+  - the time of the last out-of-band frame: any A1 byte, priority line or B5.
   Writes are gated, not slept: the Run loop defers a write and re-evaluates it when an 81
-  completes, a transaction ends, or a timer fires; the writer goroutine never sleeps
-  waiting for the machine.
-  - `?` is written only when no `?` is unanswered and no A1 frame was written in the last
-    40 ms; otherwise that poll tick is skipped. Polling continues during transactions
-    (one `?` fits in the FIFO and long waits answer it).
-  - An A2 line or a B0 is written only when no `?` is unanswered and no transaction is in
-    flight.
-  - A realtime byte or priority line is written at once if no `?` is unanswered; otherwise
-    as soon as that 81 arrives, or after 40 ms at most (an 81 arrives about 35 ms after its
-    `?` on the observed adapter). The halt loop's own re-sends recover a frame lost anyway.
+  completes, a transaction ends, or a timer fires; neither the Run loop nor the writer
+  goroutine sleeps waiting for the machine (the post-cancel 50 ms gap is a timer too).
+  - A poll tick never stacks a second `?`: if a `?` is unanswered the tick is dropped
+    (the next tick retries); if an out-of-band frame was written less than 40 ms ago the
+    `?` is deferred until 40 ms after it, not dropped, so a 200 ms halt re-send can never
+    starve polling. Polling continues during transactions (one `?` fits in the FIFO and
+    long waits answer it).
+  - An A2 line or a B0 is written only when no `?` is unanswered, no transaction is in
+    flight, and at least 50 ms have passed since a transfer session ended (the firmware
+    prints its download/upload text then).
+  - An out-of-band frame (A1 byte, priority line, B5) is written at once if no `?` is
+    unanswered; otherwise as soon as that 81 arrives (the 1 s expiry is the limit). A busy
+    firmware would truncate it anyway, and while the machine moves its waits keep reading,
+    so the 81 arrives about 35 ms after its `?`. The halt loop's B5 and its 0x18 50 ms later
+    each follow this rule.
   - Inside a transfer session the protocol is lock-step and polls are paused, as before.
 - The host sees machine output in chunks about 16 ms apart (observed; inferred to be the
   FTDI latency timer), so no rule relies on timing gaps between received bytes.
