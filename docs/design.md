@@ -265,8 +265,12 @@ fallback copy and uses it only when a config download would otherwise be refused
   - if the client cancels with B5 after B1 and the gateway holds no bytes for that MD5,
     the gateway keeps the session and downloads the rest itself (the machine is idle and
     the link is already held; about 1-2 s, only at connect), then remembers it. If that
-    pull fails, nothing is remembered.
-  A remember is dropped if a forget happened after that download's B0. A zero-length
+    pull fails, nothing is remembered. During the pull client lines are queued, not
+    refused (the client sends `time`/`ftype`/`diagnose` or `time`/`model`/`version` right
+    after its B5); they run when the pull ends. The pull sets no follow-up route, and its
+    `Info: download success` text is dropped (the client asked to cancel).
+  A remember is dropped if a forget happened after that download's B0 (the forget
+  generation is captured before B0 is sent to the machine). A zero-length
   file is never remembered.
 - Persist: one file `<state dir>/config.txt.copy` holding the MD5 line, a newline and the
   bytes, written to a temp file, fsynced, renamed, and the directory fsynced. On load the
