@@ -248,35 +248,49 @@ Download (machine → client):
    the machine. Machine or client B5 / disconnect → B5 to the other side; release.
 
 ### Config file
-Every controller downloads `/sd/config.txt` when it connects (Community only while it sees
-`Idle` and not playing; official on every connect). The firmware refuses any download
-unless its motion queue is idle (`Player.cpp:1515`: B5 + `error: Machine is busy.`), and
-the gateway refuses a transfer while another one runs. The owner sees repeated "config
-download failed" errors when connecting during a job; the exact moment the app attempts
-the download is not established. So the gateway keeps a fallback copy and uses it only when
-a config download would otherwise be refused.
+Every controller downloads `/sd/config.txt` when it connects, gated on seeing `Idle` and
+not playing (Community `main.py:6101-6114`, official `makera.py:3832`). Both keep a local
+copy and cancel with B5 right after the machine's B1 when the MD5 matches. The firmware
+refuses any download unless its motion queue is idle (`Player.cpp:1515`: B5 +
+`error: Machine is busy.`), and the gateway refuses a transfer while another one runs. The
+owner sees repeated "config download failed" errors when connecting during a job; the
+exact moment the app attempts the download is not established. So the gateway keeps a
+fallback copy and uses it only when a config download would otherwise be refused.
 
-- Remember: when a client download of `/sd/config.txt` completes through the gateway
-  (machine B4 received), the gateway keeps the bytes and the machine's B1 MD5 exactly as
-  sent, in memory and in `<state dir>/config.txt` + `config.txt.md5` (state dir from the
-  `-state-dir` flag, default `/var/lib/carvera-gateway`), so it survives restarts. Writes
-  are atomic (temp file + rename). The MD5 is replayed as the machine sent it, not
-  recomputed.
+- For `config.txt` the firmware computes the real MD5 of the file for B1 (it is not the
+  `.md5` side file, which covers only `gcodes/`), so B1 identifies the content exactly.
+- Remember: on every relayed download of `/sd/config.txt`:
+  - if the machine's B1 differs from the stored MD5, the stored copy is forgotten;
+  - if the client completes the download, the bytes and B1 are remembered;
+  - if the client cancels with B5 after B1 and the gateway holds no bytes for that MD5,
+    the gateway keeps the session and downloads the rest itself (the machine is idle and
+    the link is already held; about 1-2 s, only at connect), then remembers it. If that
+    pull fails, nothing is remembered.
+  A remember is dropped if a forget happened after that download's B0. A zero-length
+  file is never remembered.
+- Persist: one file `<state dir>/config.txt.copy` holding the MD5 line, a newline and the
+  bytes, written to a temp file, fsynced, renamed, and the directory fsynced. On load the
+  bytes' MD5 must equal the header, else the file is ignored. State dir from `-state-dir`
+  (default `/var/lib/carvera-gateway`); if it cannot be used the gateway logs a warning and
+  keeps the copy in memory only.
 - Fallback: a client `download` whose unescaped path is exactly `/sd/config.txt` is first
-  relayed normally. If the gateway cannot open a session (busy) or the machine answers B5
-  before its B1, and a copy exists, the client is served from the copy (client B1 = stored
-  MD5; client B5 ends it; B2 → `ceil(len/8192),8192`; B3 seq n → bytes
-  `[(n-1)*8192, min(n*8192,len))`; client B4 → B4 `ok\r\n` and 90
-  `Info: download success: /sd/config.txt.\r\n`; client B6 → resend the last frame),
-  without taking the link. The machine's busy text from that refusal is not forwarded. With
-  no copy, the refusal reaches the client as today.
-- Forget: the copy (memory and disk) is deleted when a client line is accepted for the
-  machine whose first word is `config-set`, `config-restore`, `enable_4th_hd` or
+  relayed normally. It falls back when the gateway cannot open a session (busy), or when the
+  machine answers B5 before its B1 followed by the text `error: Machine is busy.` (a B5
+  for other reasons, e.g. a missing file, reaches the client as today). In a fallback the
+  client has received nothing yet; the machine's refusal text is not forwarded, no
+  follow-up route is set, and, if a copy exists, the client is served from it without the
+  link (client B1 = stored MD5; client B5 ends it; B2 → `ceil(len/8192),8192`; B3 seq n →
+  bytes `[(n-1)*8192, min(n*8192,len))`; client B4 → B4 `ok\r\n` and 90
+  `Info: download success: /sd/config.txt.\r\n`; client B6 → resend the last frame). With
+  no copy the client gets B5 + `error: Machine is busy.\r\n` as today.
+- Forget: the copy (memory and disk; memory even if the disk delete fails, logged) is
+  dropped when a client line is accepted for the machine whose first word
+  (case-insensitive) is `config-set`, `config-restore`, `enable_4th_hd` or
   `disable_4th_hd`, or that is an `mv`/`rm` line containing `config.txt`; and when an
   upload B0's path, unescaped and with a trailing `.lz` removed, is `/sd/config.txt`
-  (deleted at B0 and again when that upload ends, because the firmware decompresses after
-  B4). A zero-length download is never remembered. There is no background fetch: the
-  gateway never takes the link on its own.
+  (dropped at B0 and again when that upload ends, because the firmware decompresses after
+  B4). `config-default` writes only `config.default` and does not forget. The gateway never
+  starts a transfer on its own except the pull above, inside a session a client opened.
 
 ### Discovery (G2)
 - Every 1 s, broadcast `<name>,<ip>,2222,0` to UDP port 3333 on every IPv4 broadcast
