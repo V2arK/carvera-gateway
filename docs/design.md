@@ -90,20 +90,34 @@ Protocol details, with sources, are in [protocol.md](protocol.md). The load-bear
 ### Serial writes
 - One goroutine writes. After each frame it waits a pacing gap (default 5 ms) before the
   next. The gap is a config value because the safe minimum is only known on hardware.
-- The firmware reads the UART only between its own jobs and does not read while it
-  transmits; a frame that arrives while it is sending a reply is lost (verified on
-  hardware: a `?` followed 5 ms later by an A2 or B0 loses the second frame, protocol.md
-  "Lost frames when writing during a status reply"). So, besides the pacing gap, a frame is
-  written only when the line is quiet:
-  - after a `?`, nothing else is written until its 81 reply has been received in full or
-    60 ms have passed (the reply takes about 19 ms at 115200);
-  - nothing is written while machine bytes are arriving: the writer waits until 3 ms have
-    passed since the last received byte (any type: replies, listings, unsolicited text);
-  - realtime bytes and priority lines wait for the same quiet line but for at most 30 ms,
-    then are written anyway (the halt and priority loops re-send them);
-  - inside a transfer session the protocol is already lock-step; the same rules apply.
-- The waits are measured from bytes actually read from the port, not from frames parsed,
-  so a long reply still being received counts as "arriving".
+- The firmware has no receive interrupt and no software receive buffer: input waits in
+  the LPC1768's 16-byte UART FIFO and is read only in `on_idle`, one frame per pass, which
+  alternates with running one queued console line (`SerialConsole.cpp:55-61,333-372`,
+  `main.cpp:315-321`). Transmit blocks (`serial_putc` spins), so a pass is delayed by any
+  reply being sent (an 81 takes about 19 ms) and by any handler that does not pump
+  `ON_IDLE` (e.g. `config-set` rewriting `config.txt`); motion, `M6` and `safe_delay` waits
+  do pump it. Only the first 16 bytes written between two passes survive; a truncated frame
+  also swallows the head of the next one while the parser waits up to 100 ms for it.
+  Verified on hardware: a `?` followed 5 ms later by an A2 or B0 loses the second frame
+  (protocol.md "Lost frames when writing during a status reply").
+- Rule: never have more than one unconsumed frame outstanding. The writer tracks:
+  - an unanswered `?` (cleared when its 81 has been received in full, or after 1 s);
+  - the in-flight transaction (cleared by its end rule, as before);
+  - the last A1 write time.
+  Writes are gated, not slept: the Run loop defers a write and re-evaluates it when an 81
+  completes, a transaction ends, or a timer fires; the writer goroutine never sleeps
+  waiting for the machine.
+  - `?` is written only when no `?` is unanswered and no A1 frame was written in the last
+    40 ms; otherwise that poll tick is skipped. Polling continues during transactions
+    (one `?` fits in the FIFO and long waits answer it).
+  - An A2 line or a B0 is written only when no `?` is unanswered and no transaction is in
+    flight.
+  - A realtime byte or priority line is written at once if no `?` is unanswered; otherwise
+    as soon as that 81 arrives, or after 40 ms at most (an 81 arrives about 35 ms after its
+    `?` on the observed adapter). The halt loop's own re-sends recover a frame lost anyway.
+  - Inside a transfer session the protocol is lock-step and polls are paused, as before.
+- The host sees machine output in chunks about 16 ms apart (observed; inferred to be the
+  FTDI latency timer), so no rule relies on timing gaps between received bytes.
 - A2 text is trimmed of trailing CR/LF; empty lines are dropped; lines longer than
   254 bytes are rejected (logged, the sender gets 90 `error: line too long\n`).
 
