@@ -48,6 +48,20 @@ type Options struct {
 	SDOpenDelay time.Duration
 	// RetryIdle is the transfer silence after which the fake sends B6.
 	RetryIdle time.Duration
+
+	// RealisticRx replaces the ideal pipe with the firmware's receive path
+	// (rx.go): a 16-byte FIFO read one frame per idle pass, deaf while a
+	// handler runs or output is transmitted. Off, every frame is received.
+	RealisticRx bool
+	// Busy is how long a console line keeps the firmware deaf, keyed by its
+	// first word (e.g. config-set rewriting config.txt). RealisticRx only.
+	Busy map[string]time.Duration
+	// TimeScale multiplies the serial timings of the receive model (byte
+	// time, parser wait, RxTick); zero means 1.
+	TimeScale float64
+	// RxTick is how often output reaches the host under RealisticRx; zero
+	// means 16 ms × TimeScale, negative delivers each frame once sent.
+	RxTick time.Duration
 }
 
 // Machine is the fake. All methods are safe for concurrent use.
@@ -66,7 +80,15 @@ type Machine struct {
 	console  []consoleEntry
 	draining bool
 
+	// txEnd is when the transmitter is free again and outAt the model time
+	// output starts at while the run goroutine handles an event; both are
+	// used only under RealisticRx.
+	txEnd time.Time
+	outAt time.Time
+
 	// Owned by the run goroutine.
+	rx           *rxModel
+	rxIn         chan rxChunk
 	xfer         *transfer
 	discardUntil time.Time
 	notice       string
@@ -110,6 +132,13 @@ func New(opts Options) *Machine {
 	}
 	m.retry.Stop()
 	m.noticeTimer.Stop()
+	if opts.RealisticRx {
+		if m.opts.TimeScale == 0 {
+			m.opts.TimeScale = 1
+		}
+		m.rx = newRxModel(m.opts.TimeScale)
+		m.rxIn = make(chan rxChunk, inputQueueLen)
+	}
 	for p, b := range opts.Files {
 		m.files[p] = append([]byte(nil), b...)
 	}
@@ -149,7 +178,7 @@ func (m *Machine) Replug() {
 	if m.link != nil {
 		m.link.close()
 	}
-	m.link = newLink()
+	m.link = newLink(m.rxTick())
 	m.wg.Add(2)
 	go func(l *link) { defer m.wg.Done(); l.writeLoop() }(m.link)
 	go func(l *link) { defer m.wg.Done(); m.readLoop(l) }(m.link)
@@ -207,6 +236,17 @@ func (m *Machine) SetFile(path string, data []byte) {
 	m.files[path] = bytes.Clone(data)
 }
 
+// rxTick is the host delivery interval; zero delivers at once.
+func (m *Machine) rxTick() time.Duration {
+	if !m.opts.RealisticRx || m.opts.RxTick < 0 {
+		return 0
+	}
+	if m.opts.RxTick > 0 {
+		return m.opts.RxTick
+	}
+	return scaleDuration(defaultRxTick, m.opts.TimeScale)
+}
+
 // Emit sends unsolicited output, such as an ALARM line.
 func (m *Machine) Emit(f frame.Frame) { m.send(f) }
 
@@ -222,7 +262,7 @@ func (m *Machine) DropNext(match func(frame.Frame) bool, n int) {
 func (m *Machine) send(f frame.Frame) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.link.enqueue(frame.Encode(f))
+	m.emitLocked(frame.Encode(f))
 }
 
 func (m *Machine) readLoop(l *link) {
@@ -233,13 +273,25 @@ func (m *Machine) readLoop(l *link) {
 	for {
 		n, err := l.dev.Read(buf)
 		now := time.Now()
+		if m.rxIn != nil && n > 0 {
+			// The receive model decides what the firmware reads, and when.
+			select {
+			case m.rxIn <- rxChunk{b: bytes.Clone(buf[:n]), at: now}:
+			case <-m.done:
+				return
+			}
+		}
+		if m.rxIn != nil {
+			if err != nil {
+				return
+			}
+			continue
+		}
 		for _, it := range sc.Feed(buf[:n]) {
 			if it.Frame == nil {
 				continue
 			}
-			w := it.Wire
-			crc := uint16(w[len(w)-4])<<8 | uint16(w[len(w)-3])
-			in := input{f: *it.Frame, at: now, crcOK: frame.CRC16(w[2:len(w)-4]) == crc}
+			in := toInput(it, now)
 			select {
 			case m.in <- in:
 			case <-m.done:
@@ -252,20 +304,40 @@ func (m *Machine) readLoop(l *link) {
 	}
 }
 
+// toInput keeps a scanned frame with whether its CRC matched: CRC is only
+// checked during transfers (protocol.md §1), so the run loop decides.
+func toInput(it frame.Item, at time.Time) input {
+	w := it.Wire
+	crc := uint16(w[len(w)-4])<<8 | uint16(w[len(w)-3])
+	return input{f: *it.Frame, at: at, crcOK: frame.CRC16(w[2:len(w)-4]) == crc}
+}
+
 func (m *Machine) run() {
 	defer m.wg.Done()
 	defer m.retry.Stop()
 	defer m.noticeTimer.Stop()
+	var pass <-chan time.Time
+	if m.rx != nil {
+		defer m.rx.timer.Stop()
+		pass = m.rx.timer.C
+	}
 	for {
 		select {
 		case <-m.done:
 			return
 		case in := <-m.in:
 			m.accept(in)
+		case c := <-m.rxIn:
+			m.rxArrive(c)
+		case <-pass:
+			m.rxAdvance(time.Now())
 		case <-m.retry.C:
 			m.retryIdle()
 		case <-m.noticeTimer.C:
 			m.finishCancel()
+		}
+		if m.rx != nil {
+			m.rxSchedule()
 		}
 	}
 }
@@ -369,6 +441,11 @@ func (m *Machine) processLines(lines []string, at time.Time) {
 			m.deferred = append(m.deferred, line)
 			continue
 		}
+		if m.rx != nil {
+			// The firmware runs a queued line in a later idle pass.
+			m.rx.lines = append(m.rx.lines, line)
+			continue
+		}
 		m.handleLine(line, at)
 	}
 }
@@ -467,7 +544,7 @@ func (m *Machine) reply(delay time.Duration, frames ...frame.Frame) {
 	defer m.mu.Unlock()
 	if !m.draining && delay == 0 {
 		for _, f := range frames {
-			m.link.enqueue(frame.Encode(f))
+			m.emitLocked(frame.Encode(f))
 		}
 		return
 	}
@@ -510,27 +587,46 @@ func (m *Machine) drainConsole() {
 // is slow to read never blocks the fake.
 type link struct {
 	host, dev net.Conn
-	mu        sync.Mutex
-	cond      *sync.Cond
-	queue     [][]byte
-	closed    bool
+	// tick, when set, delivers output in batches on tick boundaries.
+	tick   time.Duration
+	start  time.Time
+	done   chan struct{}
+	mu     sync.Mutex
+	cond   *sync.Cond
+	queue  []outChunk
+	closed bool
 }
 
-func newLink() *link {
+// outChunk is output the host may see from ready on (zero: at once).
+type outChunk struct {
+	b     []byte
+	ready time.Time
+}
+
+func newLink(tick time.Duration) *link {
 	host, dev := net.Pipe()
-	l := &link{host: host, dev: dev}
+	l := &link{host: host, dev: dev, tick: tick, start: time.Now(), done: make(chan struct{})}
 	l.cond = sync.NewCond(&l.mu)
 	return l
 }
 
-func (l *link) enqueue(b []byte) {
+func (l *link) enqueue(b []byte, ready time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.closed {
 		return
 	}
-	l.queue = append(l.queue, b)
+	l.queue = append(l.queue, outChunk{b: b, ready: ready})
 	l.cond.Signal()
+}
+
+// deliverAt is when output ready at ready reaches the host.
+func (l *link) deliverAt(ready time.Time) time.Time {
+	if l.tick <= 0 || ready.IsZero() {
+		return ready
+	}
+	n := (ready.Sub(l.start) + l.tick - 1) / l.tick
+	return l.start.Add(n * l.tick)
 }
 
 func (l *link) writeLoop() {
@@ -543,9 +639,29 @@ func (l *link) writeLoop() {
 			l.mu.Unlock()
 			return
 		}
-		b := l.queue[0]
-		l.queue = l.queue[1:]
+		at := l.deliverAt(l.queue[0].ready)
 		l.mu.Unlock()
+		if d := time.Until(at); d > 0 {
+			t := time.NewTimer(d)
+			select {
+			case <-t.C:
+			case <-l.done:
+				t.Stop()
+				return
+			}
+		}
+		// Everything due by now goes in one write, as one USB transfer.
+		l.mu.Lock()
+		var b []byte
+		now := time.Now()
+		for len(l.queue) != 0 && !l.deliverAt(l.queue[0].ready).After(now) {
+			b = append(b, l.queue[0].b...)
+			l.queue = l.queue[1:]
+		}
+		l.mu.Unlock()
+		if len(b) == 0 {
+			continue
+		}
 		if _, err := l.dev.Write(b); err != nil {
 			return
 		}
@@ -554,6 +670,9 @@ func (l *link) writeLoop() {
 
 func (l *link) close() {
 	l.mu.Lock()
+	if !l.closed {
+		close(l.done)
+	}
 	l.closed = true
 	l.queue = nil
 	l.cond.Broadcast()

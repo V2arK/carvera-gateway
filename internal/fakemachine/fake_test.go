@@ -419,3 +419,75 @@ func TestFakeDropNextIgnoresSDOpenDiscards(t *testing.T) {
 	h.send(md5Frame)
 	h.expect(frame.TypeFileView, "ok\r\n")
 }
+
+// slowSerial stretches the receive model's serial timings so a frame written
+// right after another one lands inside the reply window even under -race.
+const slowSerial = 4
+
+// markedWCS is the 25-byte A2 frame that hardware lost after a `?`
+// (protocol.md "Lost frames when writing during a status reply").
+const markedWCS = "get wcs\necho gw0"
+
+func receivedA2(m *Machine, line string) int {
+	n := 0
+	for _, f := range m.Received() {
+		if f.Type == frame.TypeCtrlMulti && string(f.Payload) == line {
+			n++
+		}
+	}
+	return n
+}
+
+func TestFakeRealisticRxDropsFrameDuringReply(t *testing.T) {
+	m, h := newMachine(t, Options{RealisticRx: true, TimeScale: slowSerial})
+	h.rt('?')
+	h.cmd(markedWCS)
+	h.expect(frame.TypeStatus, idleStatus)
+	h.expectSilence()
+	if n := receivedA2(m, markedWCS); n != 0 {
+		t.Fatalf("fake read the A2 written during the status reply %d times, want 0", n)
+	}
+	// Alone, the same frame is answered in full.
+	time.Sleep(slowSerial * parserWait)
+	h.cmd(markedWCS)
+	h.expect(frame.TypeText, "[current WCS: G54]\n")
+	h.expect(frame.TypeText, "[G54:0.0000,0.0000,0.0000,0.0000,0.0000]\n")
+	h.expect(frame.TypeText, "echo: gw0\r\n")
+}
+
+func TestFakeTruncatedFrameSwallowsNext(t *testing.T) {
+	m, h := newMachine(t, Options{RealisticRx: true, TimeScale: slowSerial})
+	h.rt('?')
+	h.cmd(markedWCS)
+	h.expect(frame.TypeStatus, idleStatus)
+	// The parser still waits for the truncated frame's tail and takes the
+	// head of this one as that tail.
+	h.cmd("version")
+	h.expectSilence()
+	if n := receivedA2(m, "version"); n != 0 {
+		t.Fatalf("fake read the swallowed frame %d times, want 0", n)
+	}
+	time.Sleep(slowSerial * parserWait)
+	h.cmd("version")
+	h.expect(frame.TypeText, "version = 1.0.8\n")
+}
+
+func TestFakeBusyHandlerIsDeaf(t *testing.T) {
+	const busy = 300 * time.Millisecond
+	m, h := newMachine(t, Options{RealisticRx: true, Busy: map[string]time.Duration{"config-set": busy}})
+	start := time.Now()
+	h.cmd("config-set sd a b")
+	time.Sleep(busy / 6)
+	// The `?` fits the FIFO; the A2 behind it does not.
+	h.rt('?')
+	h.cmd("version")
+	h.expect(frame.TypeText, "sd: a has been set to b\r\n")
+	if el := time.Since(start); el < busy {
+		t.Fatalf("config-set answered after %v, before its %v handler returned", el, busy)
+	}
+	h.expect(frame.TypeStatus, idleStatus)
+	h.expectSilence()
+	if n := receivedA2(m, "version"); n != 0 {
+		t.Fatalf("fake read the frame that overflowed the FIFO %d times, want 0", n)
+	}
+}
