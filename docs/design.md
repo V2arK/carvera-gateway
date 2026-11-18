@@ -31,7 +31,8 @@ machine, switching devices without disconnecting anything.
 - A web UI. (Phone access is through the Android controller apps.)
 - Wi-Fi link to the machine. The machine's own Wi-Fi is turned off
   (`config-set sd wifi.enable false`).
-- Caching replies or files to save machine round trips.
+- Caching replies or files to save machine round trips. (The one cache, `/sd/config.txt`,
+  exists because the firmware refuses downloads while it moves; see Config file.)
 
 ## Facts the design rests on
 
@@ -246,6 +247,30 @@ Download (machine → client):
    to the downloader until 5 s pass with no such text (the link's follow-up route).
 7. Client B6 → resend the last client frame. Machine B6 → resend the last frame sent to
    the machine. Machine or client B5 / disconnect → B5 to the other side; release.
+
+### Config file
+The firmware refuses every download unless its motion queue is idle (`Player.cpp:1515`:
+B5 + `error: Machine is busy.`), and every Community Controller downloads `/sd/config.txt`
+when it connects (the official one too, every time). Without help, any app connected while
+a job runs shows "Download config file error". So the gateway keeps one cached copy.
+
+- Fetch: whenever the cache is empty or stale, the link is up, no session is held, no
+  transaction is in flight and the cached status state is `Idle`, the gateway opens a
+  session as an internal client and downloads `/sd/config.txt` like any download (128-byte
+  packets), keeping the bytes and the machine's B1 MD5. It is checked again every 2 s. A
+  failed or refused fetch leaves the cache empty/stale and is retried on a later check.
+- Serve: a client `download` whose unescaped path is exactly `/sd/config.txt` is answered
+  from a fresh cache without touching the machine, following the client side of the
+  download steps above (client B1 = cached MD5; client B5 ends it; B2 → `ceil(len/8192),8192`;
+  B3 seq n → bytes `[(n-1)*8192, min(n*8192,len))`; client B4 → B4 `ok\r\n` and 90
+  `Info: download success: /sd/config.txt.\r\n`; client B6 → resend the last frame). It
+  does not take the link, so it works while another transfer or a job runs.
+- If a fetch is in progress, the client waits for it (at most 10 s) and is then served from
+  the cache. If no fresh copy exists, the request is relayed to the machine as a normal
+  download (which the firmware refuses while it moves).
+- Stale: the cache becomes stale when any client line starting with `config-set`,
+  `config-restore` or `config-default` is written to the machine, when an upload's B0
+  path is `/sd/config.txt` (escaped or not), and on every link loss/reopen.
 
 ### Discovery (G2)
 - Every 1 s, broadcast `<name>,<ip>,2222,0` to UDP port 3333 on every IPv4 broadcast
