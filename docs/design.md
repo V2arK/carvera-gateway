@@ -269,8 +269,8 @@ Protocol details, with sources, are in [protocol.md](protocol.md). The load-bear
 Transfers are relayed while they happen; nothing is buffered beyond one client packet.
 Only one transfer runs at a time. A client sending B0 while another transfer runs, or
 while a 120 s-limit command is in flight, or while a priority line is still being re-sent
-(the re-send must not land inside the transfer; up to about 5 s after a Pause/Stop
-press), or when the link cannot be had within
+(the re-send must not land inside the transfer; until the line is confirmed or its
+third write at 5 s has waited its 2.5 s, i.e. up to 7.5 s after a Pause/Stop press), or when the link cannot be had within
 5 s, gets
 B5 and 90 `error: Machine is busy.\r\n`. Each transfer runs in its own goroutine, fed with
 the client's B-frames by the connection's read loop (which keeps routing `?` and realtime).
@@ -385,9 +385,12 @@ others. The gateway keeps one copy and shares it.
   dropped without reply (Community parses exactly one 82 per request and logs any extra,
   `Controller.py:2064-2069`). The request is answered only after every line that client
   sent before it has ended, so the reply includes the client's own switch changes. It is
-  answered from the cache if the cache is clean, otherwise with the next read's reply;
-  during a transfer session, or if no reply comes within 2 s, with the last cached frame
-  (no reply if there is none).
+  answered from the cache if the cache is clean and younger than 400 ms (the popup polls
+  every 0.5 s to watch endstops, probe, cover and e-stop inputs, which change without any
+  trigger), otherwise with the next read's reply; during a transfer session, or if no
+  reply comes within 2 s of the request (counted from the request, also when it waits
+  behind the client's own long line such as `$H`), with the last cached frame (no reply
+  if there is none).
 - With `-sync-clients` off (default) the gateway reads only for client requests. With it
   on, it also reads when dirty and on a slow refresh, and pushes:
   - Triggers: the end of any client line with an M or S word, `$H`, `G38.*`, `$X`,
@@ -408,9 +411,14 @@ The firmware's only download check is an idle motion queue (`Player.cpp:1515`), 
 true at moments inside a job (hardware: status `Idle` with `P:` during a job). An accepted
 download leaves the firmware deaf to new G-code and to halt for the whole transfer, and a
 refused one still blocks it for 1 s (`safe_delay_ms(1000)`, `Player.cpp:1515-1527`).
-So while the last 81 frame carries `P:` or its state is not `Idle`, no download (config or
-otherwise) is relayed to the machine: it is served from a stored copy if one exists,
-otherwise refused at once with B5 + `error: Machine is busy.\r\n`.
+So while a job may be active, no download (config or otherwise) is relayed to the
+machine. "Job may be active" holds when the last 81 frame carries `P:` or its state is not
+`Idle`, when there is no 81 younger than 1.5 s, and from the moment a `play` line is
+written (or a `Playing /` text is seen) until an 81 answering a `?` written after that
+moment shows `Idle` without `P:` (the first 81 after `play` can be up to 200 ms away, and
+the patched app downloads the announced file at once). In that case the download it is served from a stored copy if one exists,
+is served from a stored copy if one exists, otherwise refused at once with B5 +
+`error: Machine is busy.\r\n`.
 
 ### Files uploaded through the gateway
 An app that did not start a job has no copy of the playing file, so it cannot show the
@@ -515,6 +523,8 @@ Flags: `-serial` (default `/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A50285BI-i
   while their clocks differ by more than 10 s they may each reset the machine clock on
   connect. Harmless for machining.
 - During a transfer the machine is deaf; a halt first cancels the transfer.
+- After a gateway restart in the middle of a job the playing file is unknown, so it is not
+  announced to clients that connect later.
 
 ## Testing
 
