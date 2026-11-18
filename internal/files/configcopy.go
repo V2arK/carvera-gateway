@@ -7,6 +7,8 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -278,25 +280,30 @@ func (c *ConfigCopy) Serve(ctx context.Context, cl ClientIO) (bool, error) {
 	}
 	log := c.log.With("md5", md5)
 	log.Info("serving config download from the copy")
+	return true, serveStored(ctx, cl, log, bytes.NewReader(data), int64(len(data)), md5, configSuccessText)
+}
+
+// serveStored answers a download from stored bytes with the stored MD5. A
+// client cancel (its own copy matched) is a success.
+func serveStored(ctx context.Context, cl ClientIO, log *slog.Logger, src io.ReaderAt, size int64, md5, successText string) error {
 	t := &transfer{c: cl, log: log}
-	err := t.serveCopy(ctx, data, md5)
+	err := t.serveCopy(ctx, src, size, md5, successText)
 	switch {
 	case errors.Is(err, errClientCancelled):
-		// The client's own copy matched the MD5.
-		return true, nil
+		return nil
 	case err != nil:
 		// As the relay's finish does, so the client stops waiting at once;
 		// a client that is gone just fails the send, which is logged.
 		sendCancel(cl, log)
 	}
-	return true, err
+	return err
 }
 
-func (t *transfer) serveCopy(ctx context.Context, data []byte, md5 string) error {
+func (t *transfer) serveCopy(ctx context.Context, src io.ReaderAt, size int64, md5, successText string) error {
 	if err := t.sendClient(frame.Frame{Type: frame.TypeFileMD5, Payload: []byte(md5)}); err != nil {
 		return err
 	}
-	total := uint32((len(data) + clientPacket - 1) / clientPacket)
+	total := uint32((size + clientPacket - 1) / clientPacket)
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -317,13 +324,18 @@ func (t *transfer) serveCopy(ctx context.Context, data []byte, md5 string) error
 				t.log.Warn("ignoring client request outside the file", "seq", n, "total", total)
 				continue
 			}
-			start := int(n-1) * clientPacket
-			err = t.sendClient(seqFrame(frame.TypeFileData, n, data[start:min(start+clientPacket, len(data))]))
+			start := int64(n-1) * clientPacket
+			chunk := make([]byte, min(clientPacket, size-start))
+			// ReaderAt may report io.EOF with a full read at the end.
+			if got, err := src.ReadAt(chunk, start); got != len(chunk) {
+				return fmt.Errorf("reading stored copy at %d: %w", start, err)
+			}
+			err = t.sendClient(seqFrame(frame.TypeFileData, n, chunk))
 		case frame.TypeFileEnd:
 			if err := t.sendClient(frame.Frame{Type: frame.TypeFileEnd, Payload: fwOK}); err != nil {
 				return err
 			}
-			return t.forward(frame.Text(configSuccessText))
+			return t.forward(frame.Text(successText))
 		default:
 			t.log.Debug("ignoring unexpected client frame", "type", f.Type)
 		}

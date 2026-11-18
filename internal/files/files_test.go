@@ -118,12 +118,13 @@ func (p *loggedPort) Read(b []byte) (int, error) {
 }
 
 type harness struct {
-	t      *testing.T
-	m      *fakemachine.Machine
-	link   *machine.Link
-	relay  *Relay
-	config *ConfigCopy
-	sink   *recSink
+	t       *testing.T
+	m       *fakemachine.Machine
+	link    *machine.Link
+	relay   *Relay
+	config  *ConfigCopy
+	uploads *UploadCopies
+	sink    *recSink
 	// toMachine and fromMachine log what crossed the port, including
 	// frames the fake then discarded.
 	toMachine, fromMachine *frameLog
@@ -144,9 +145,12 @@ func newHarness(t *testing.T, opts fakemachine.Options) *harness {
 		return &loggedPort{ReadWriteCloser: h.m.Port(), out: h.toMachine, in: h.fromMachine}, nil
 	}
 	log := slog.New(slog.DiscardHandler)
-	h.link = machine.New(open, cfg, &status.Cache{}, h.sink, log)
+	cache := &status.Cache{}
+	h.link = machine.New(open, cfg, cache, h.sink, log)
 	h.config = NewConfigCopy(t.TempDir(), log)
-	h.relay = NewRelay(h.link, h.config, log)
+	h.uploads = NewUploadCopies(t.TempDir(), log)
+	h.link.SetTextObserver(h.uploads.NoteText)
+	h.relay = NewRelay(h.link, h.config, h.uploads, log)
 	ctx, cancel := context.WithCancel(context.Background())
 	runDone := make(chan error, 1)
 	go func() { runDone <- h.link.Run(ctx) }()
@@ -156,6 +160,11 @@ func newHarness(t *testing.T, opts fakemachine.Options) *harness {
 		h.m.Close()
 	})
 	h.waitFor(eventually, "link up", h.link.Up)
+	// Downloads are relayed only on a fresh status showing no job.
+	h.waitFor(eventually, "fresh status", func() bool {
+		_, ok := cache.Get(time.Now(), cfg.StatusMaxAge)
+		return ok
+	})
 	return h
 }
 

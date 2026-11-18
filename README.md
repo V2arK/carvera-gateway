@@ -33,8 +33,8 @@ Tests: `go test -race ./... && go vet ./...`
 | `-pace` | `5ms` | Gap after every frame written to the machine |
 | `-log-level` | `info` | `debug`, `info`, `warn` or `error` |
 | `-trace` | empty (off) | Append one line per frame written to or read from the machine to this file (mode 0600, rotates at 50 MiB keeping one `.1` file). Columns: time, `>` written or `<` read, origin (client id, `gateway`, `machine`), frame type, payload length in bytes, payload (escaped text; hex for B-frames); `RAW` marks bytes outside a frame and a trailing `ERR` a write that failed |
-| `-sync-clients` | `false` | Read the switch state (`diagnose`) after anything that may change it and every 10 s, and push changed state to every app; stock Community Controller only logs these frames, so it is meant for the patched controller |
-| `-state-dir` | `/var/lib/carvera-gateway` | Where the `config.txt` fallback copy is kept (the unit's `StateDirectory`); if unusable, the copy is kept in memory only |
+| `-sync-clients` | `false` | Read the switch state (`diagnose`) after anything that may change it and every 10 s, and push changed state to every app, and announce the playing file (`Playing /sd/...`) to the other apps and to apps joining mid-job; stock Community Controller only logs these frames, so it is meant for the patched controller |
+| `-state-dir` | `/var/lib/carvera-gateway` | Where the `config.txt` fallback copy and copies of files uploaded through the gateway (`files/`, at most 200 MiB) are kept (the unit's `StateDirectory`); if unusable, the config copy is kept in memory only and no uploaded files are kept |
 
 To change flags for the service, run `sudo systemctl edit carvera-gateway` and override
 `ExecStart` (an empty `ExecStart=` line first, then the new command).

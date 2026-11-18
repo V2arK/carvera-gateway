@@ -30,8 +30,9 @@ type Config struct {
 	Port int
 	// Advertise turns the UDP discovery broadcast on.
 	Advertise bool
-	// StateDir holds the config.txt fallback copy; if it cannot be used
-	// the copy is kept in memory only.
+	// StateDir holds the config.txt fallback copy and the copies of
+	// uploaded files; if it cannot be used the config copy is kept in
+	// memory only and no uploaded files are kept.
 	StateDir string
 	// TracePath is the serial trace file; empty turns the trace off.
 	TracePath string
@@ -53,8 +54,10 @@ func Run(ctx context.Context, cfg Config, open machine.Opener, ln net.Listener, 
 	// The server is the link's sink but needs the link first.
 	link := machine.New(open, cfg.Link, cache, nil, log.With("component", "link"))
 	config := files.NewConfigCopy(cfg.StateDir, log.With("component", "config"))
-	relay := files.NewRelay(link, config, log.With("component", "files"))
-	srv := server.New(link, relay, config, cache, cfg.Link, log.With("component", "server"))
+	uploads := files.NewUploadCopies(cfg.StateDir, log.With("component", "uploads"))
+	link.SetTextObserver(uploads.NoteText)
+	relay := files.NewRelay(link, config, uploads, log.With("component", "files"))
+	srv := server.New(link, relay, config, uploads, cache, cfg.Link, log.With("component", "server"))
 	link.SetSink(srv)
 
 	runCtx, cancel := context.WithCancel(ctx)

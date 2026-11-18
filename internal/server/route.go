@@ -89,6 +89,7 @@ func (s *Server) routeA2(c *client, payload []byte) {
 		return
 	}
 	done := s.link.Submit(c.id, text)
+	s.uploads.ForgetLine(text)
 	if files.ForgetsConfig(text) {
 		s.config.Forget()
 		// A config download granted the link before this line runs would
@@ -170,7 +171,7 @@ func (s *Server) runTransfer(ctx context.Context, c *client, x *transfer, b0 fra
 		if errors.Is(err, files.ErrRefused) {
 			// The firmware prints nothing more about a refused transfer, so
 			// no follow-up route either way.
-			s.serveConfigCopy(ctx, c, x)
+			s.serveCopy(ctx, c, x, path)
 			return
 		}
 	case files.IsConfigPath(path, true):
@@ -197,15 +198,21 @@ func (s *Server) runTransfer(ctx context.Context, c *client, x *transfer, b0 fra
 	}
 }
 
-// serveConfigCopy answers a refused config download from the copy, or with
-// the busy refusal the client would have got without one.
-func (s *Server) serveConfigCopy(ctx context.Context, c *client, x *transfer) {
-	served, err := s.config.Serve(ctx, x)
+// serveCopy answers a refused download from the config copy or an upload
+// copy, or with the busy refusal the client would have got without one.
+func (s *Server) serveCopy(ctx context.Context, c *client, x *transfer, path string) {
+	var served bool
+	var err error
+	if files.IsConfigPath(path, false) {
+		served, err = s.config.Serve(ctx, x)
+	} else {
+		served, err = s.uploads.Serve(ctx, x, files.NormalizePath(path, false))
+	}
 	switch {
 	case err != nil:
-		c.log.Warn("serving config copy failed", "err", err)
+		c.log.Warn("serving stored copy failed", "path", path, "err", err)
 	case !served:
-		c.log.Info("config download refused: machine busy and no copy held")
+		c.log.Info("download refused: machine busy and no copy held", "path", path)
 		files.RefuseBusy(x, c.log)
 	}
 }

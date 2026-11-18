@@ -1,0 +1,225 @@
+package server
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/V2arK/carvera-gateway/internal/fakemachine"
+	"github.com/V2arK/carvera-gateway/internal/files"
+	"github.com/V2arK/carvera-gateway/internal/frame"
+	"github.com/V2arK/carvera-gateway/internal/itest"
+	"github.com/V2arK/carvera-gateway/internal/machine"
+)
+
+const (
+	jobPath     = "/sd/gcodes/job.nc"
+	playingText = "Playing " + jobPath
+	// refusedAtOnce bounds a refusal that must not wait for the link.
+	refusedAtOnce = time.Second
+)
+
+var jobData = bytes.Repeat([]byte("G1 X10 Y10 F500\n"), 1500)
+
+func syncOn(c *machine.Config) { c.SyncClients = true }
+
+func isDownloadB0(f frame.Frame) bool {
+	return f.Type == frame.TypeFileStart && strings.HasPrefix(string(f.Payload), "download ")
+}
+
+// uploadKept uploads data to path through the gateway and waits until the
+// gateway keeps its copy.
+func (h *harness) uploadKept(c *itest.Client, path string, data []byte) {
+	h.t.Helper()
+	if err := c.Upload(path, data); err != nil {
+		h.t.Fatalf("Upload: %v", err)
+	}
+	c.Expect(h.t, textPrefix("Info: upload success"), eventually)
+	h.waitFor("upload copy kept", func() bool {
+		_, ok := h.uploads.Info(files.NormalizePath(path, true))
+		return ok
+	})
+}
+
+func (h *harness) isKept(path string) bool {
+	_, ok := h.uploads.Info(path)
+	return ok
+}
+
+// waitStatus waits until the cached status satisfies cond.
+func (h *harness) waitStatus(what string, cond func(string) bool) {
+	h.t.Helper()
+	h.waitFor(what, func() bool {
+		p, ok := h.cache.Get(time.Now(), h.srv.cfg.StatusMaxAge)
+		return ok && cond(string(p))
+	})
+}
+
+func TestPlayingTextThenImmediateDownloadNotRelayed(t *testing.T) {
+	h := newHarnessConfig(t, fakemachine.Options{}, clientWriteTimeout, syncOn)
+	b := h.dial()
+	h.m.Emit(frame.Text(playingText + "\r\n"))
+	b.Expect(t, textPrefix(playingText), eventually)
+	// Status still reads Idle without P:, as before the first poll after play.
+	if _, err := b.Download("/sd/gcodes/other.nc"); !errors.Is(err, itest.ErrCancelled) {
+		t.Fatalf("Download right after Playing = %v, want refused with B5", err)
+	}
+	b.Expect(t, textPrefix("error: Machine is busy."), eventually)
+	if n := h.received(isDownloadB0); n != 0 {
+		t.Fatalf("machine got %d download B0 while a job may be starting", n)
+	}
+}
+
+func TestDownloadNotRelayedWithoutFreshStatus(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Files: map[string][]byte{jobPath: jobData}})
+	c := h.dial()
+	h.m.DropNext(isA1('?'), 1<<20)
+	h.waitFor("status stale", func() bool {
+		_, ok := h.cache.Get(time.Now(), h.srv.cfg.StatusMaxAge)
+		return !ok
+	})
+	start := time.Now()
+	if _, err := c.Download(jobPath); !errors.Is(err, itest.ErrCancelled) {
+		t.Fatalf("Download with stale status = %v, want refused with B5", err)
+	}
+	// Not after the link's 5 s wait for the unanswered `?`.
+	if d := time.Since(start); d > refusedAtOnce {
+		t.Fatalf("refusal took %v, want at once", d)
+	}
+	c.Expect(t, textPrefix("error: Machine is busy."), eventually)
+	if n := h.received(isDownloadB0); n != 0 {
+		t.Fatalf("machine got %d download B0 without a fresh status", n)
+	}
+}
+
+func TestDownloadDuringJobNeverReachesMachine(t *testing.T) {
+	for name, setJob := range map[string]func(h *harness){
+		"Idle with P": func(h *harness) {
+			h.m.SetPlaying(true)
+			h.waitStatus("P: in status", func(s string) bool { return strings.Contains(s, "|P:") })
+		},
+		"Run": func(h *harness) {
+			h.m.SetState("Run")
+			h.waitStatus("Run status", func(s string) bool { return strings.HasPrefix(s, "<Run|") })
+		},
+		"Alarm": func(h *harness) {
+			h.m.SetState("Alarm")
+			h.waitStatus("Alarm status", func(s string) bool { return strings.HasPrefix(s, "<Alarm|") })
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, fakemachine.Options{Files: map[string][]byte{configPath: configData}})
+			c := h.dial()
+			h.uploadKept(c, jobPath, jobData)
+			h.rememberConfig(configData)
+			setJob(h)
+			before := h.received(isDownloadB0)
+
+			got, err := c.Download(jobPath)
+			if err != nil || !bytes.Equal(got, jobData) {
+				t.Fatalf("Download of the kept file = %d bytes, %v; want the %d uploaded", len(got), err, len(jobData))
+			}
+			c.Expect(t, textPrefix("Info: download success: "+jobPath+"."), eventually)
+			got, err = c.Download(configPath)
+			if err != nil || !bytes.Equal(got, configData) {
+				t.Fatalf("config Download = %d bytes, %v; want the copy", len(got), err)
+			}
+			if _, err := c.Download("/sd/gcodes/unknown.nc"); !errors.Is(err, itest.ErrCancelled) {
+				t.Fatalf("Download without a copy = %v, want refused with B5", err)
+			}
+			c.Expect(t, textPrefix("error: Machine is busy."), eventually)
+			if n := h.received(isDownloadB0) - before; n != 0 {
+				t.Fatalf("machine got %d download B0 during the job", n)
+			}
+		})
+	}
+}
+
+func TestUploadThroughGatewayKeptWithMD5AndSHA256(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	c := h.dial()
+	h.uploadKept(c, jobPath, jobData)
+	info, _ := h.uploads.Info(jobPath)
+	sha := sha256.Sum256(jobData)
+	if info.MD5 != md5Hex(jobData) || info.SHA256 != hex.EncodeToString(sha[:]) || info.Size != int64(len(jobData)) {
+		t.Fatalf("kept %+v, want the client's MD5 and the bytes' SHA-256", info)
+	}
+	// An .lz upload is kept under the name the firmware stores it as.
+	compressed := []byte("\x00\x00 not really QuickLZ")
+	h.uploadKept(c, "/sd/gcodes/my\x01job.nc.lz", compressed)
+	if info, _ := h.uploads.Info("/sd/gcodes/my job.nc"); info.Size != int64(len(compressed)) {
+		t.Fatalf("lz copy %+v, want the %d uploaded bytes", info, len(compressed))
+	}
+}
+
+func TestUploadCopyForgottenOnReuploadB0(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	c := h.dial()
+	h.uploadKept(c, jobPath, jobData)
+	c.Send(frame.Frame{Type: frame.TypeFileStart, Payload: []byte("upload " + jobPath + ".lz\n")})
+	h.waitFor("copy forgotten", func() bool { return !h.isKept(jobPath) })
+}
+
+func TestUploadCopyForgottenOnRm(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	c := h.dial()
+	h.uploadKept(c, jobPath, jobData)
+	c.Send(a2("rm job.nc"))
+	h.waitFor("copy forgotten", func() bool { return !h.isKept(jobPath) })
+}
+
+func TestUploadCopyForgottenWhenMachineMD5Differs(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	c := h.dial()
+	h.uploadKept(c, jobPath, jobData)
+	changed := append(bytes.Clone(jobData), "M30\n"...)
+	h.m.SetFile(jobPath, changed)
+	got, err := c.Download(jobPath)
+	if err != nil || !bytes.Equal(got, changed) {
+		t.Fatalf("relayed Download = %d bytes, %v; want the machine's changed file", len(got), err)
+	}
+	if h.isKept(jobPath) {
+		t.Fatal("copy kept although the machine's MD5 differs")
+	}
+}
+
+func TestPlayingAnnouncedToOtherClients(t *testing.T) {
+	h := newHarnessConfig(t, fakemachine.Options{}, clientWriteTimeout, syncOn)
+	probe := itest.Dial(t, h.addr)
+	a := h.dial()
+	b := h.dial()
+	a.Send(a2("play " + jobPath))
+	a.Expect(t, textPrefix(playingText), eventually)
+	b.Expect(t, textPrefix(playingText), eventually)
+	a.NoFrame(t, textPrefix("Playing"), silence)
+	h.waitStatus("P: in status", func(s string) bool { return strings.Contains(s, "|P:") })
+
+	late := itest.Dial(t, h.addr)
+	late.Send(a2("version"))
+	late.Expect(t, textPrefix(playingText), eventually)
+	late.Expect(t, textPrefix("version = "), eventually)
+	probe.NoFrame(t, func(frame.Frame) bool { return true }, silence)
+
+	// Once status shows the job over, joining clients hear nothing of it.
+	a.Send(a2("abort"))
+	a.Expect(t, textPrefix("Aborted"), eventually)
+	h.waitStatus("P: gone", func(s string) bool { return !strings.Contains(s, "|P:") })
+	time.Sleep(2 * h.srv.cfg.Poll)
+	after := h.dial()
+	after.NoFrame(t, textPrefix("Playing"), silence)
+}
+
+func TestPlayingNotAnnouncedWithoutSync(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	a := h.dial()
+	b := h.dial()
+	a.Send(a2("play " + jobPath))
+	a.Expect(t, textPrefix(playingText), eventually)
+	b.NoFrame(t, textPrefix("Playing"), silence)
+	late := h.dial()
+	late.NoFrame(t, textPrefix("Playing"), silence)
+}

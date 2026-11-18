@@ -37,6 +37,9 @@ const (
 	// configSize spans several 8192-byte client packets and many 128-byte
 	// machine packets.
 	configSize = 20000
+	// keepSettle covers the gateway writing its copy of an upload to disk
+	// after the machine's success text.
+	keepSettle = time.Second
 )
 
 type harness struct {
@@ -46,7 +49,7 @@ type harness struct {
 
 // newHarness runs gateway.Run against a fake machine, as the binary does
 // against the serial port, and waits until the gateway has fresh status.
-func newHarness(t *testing.T, opts fakemachine.Options) *harness {
+func newHarness(t *testing.T, opts fakemachine.Options, tune ...func(*machine.Config)) *harness {
 	t.Helper()
 	m := fakemachine.New(opts)
 	cfg := machine.DefaultConfig()
@@ -55,6 +58,9 @@ func newHarness(t *testing.T, opts fakemachine.Options) *harness {
 	// from overrunning its FIFO.
 	cfg.Pace = time.Millisecond
 	cfg.Reopen = 100 * time.Millisecond
+	for _, f := range tune {
+		f(&cfg)
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
@@ -277,6 +283,46 @@ func TestCommunityConnectDuringJob(t *testing.T) {
 	late.Send(a2("time"))
 	late.Expect(t, textPrefix("time = "), eventually)
 	late.NoFrame(t, textPrefix("error: Machine is busy."), silence)
+	if h.m.State() != "Run" {
+		t.Fatalf("machine state %s, want the job still running", h.m.State())
+	}
+}
+
+// TestOtherAppOpensJobStartedElsewhere is the laptop following a job the Pi
+// started: it hears which file plays and downloads it from the gateway's
+// copy, without the machine being asked for it during the job.
+func TestOtherAppOpensJobStartedElsewhere(t *testing.T) {
+	const jobPath = "/sd/gcodes/job.nc"
+	job := bytes.Repeat([]byte("G1 X10 Y10 F500\n"), 2000)
+	h := newHarness(t, fakemachine.Options{RealisticRx: true}, func(c *machine.Config) { c.SyncClients = true })
+	pi := dialProbed(t, h.addr)
+	laptop := dialProbed(t, h.addr)
+	laptop.Send(a2("version"))
+	laptop.Expect(t, textPrefix("version = "), eventually)
+
+	if err := pi.Upload(jobPath, job); err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	pi.Expect(t, textPrefix("Info: upload success: "+jobPath), eventually)
+	// The gateway keeps its copy just after the success text.
+	time.Sleep(keepSettle)
+	pi.Send(a2("play " + jobPath))
+	pi.Expect(t, textPrefix("Playing "+jobPath), eventually)
+	laptop.Expect(t, textPrefix("Playing "+jobPath), eventually)
+
+	got, err := laptop.Download(jobPath)
+	if err != nil {
+		t.Fatalf("download during the job: %v", err)
+	}
+	if !bytes.Equal(got, job) {
+		t.Fatalf("laptop got %d bytes, differs from the %d uploaded", len(got), len(job))
+	}
+	isDownload := func(f frame.Frame) bool {
+		return f.Type == frame.TypeFileStart && strings.HasPrefix(string(f.Payload), "download ")
+	}
+	if n := h.received(isDownload); n != 0 {
+		t.Fatalf("machine got %d download B0, want none during the job", n)
+	}
 	if h.m.State() != "Run" {
 		t.Fatalf("machine state %s, want the job still running", h.m.State())
 	}

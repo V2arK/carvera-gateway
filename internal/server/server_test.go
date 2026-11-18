@@ -39,14 +39,15 @@ const (
 )
 
 type harness struct {
-	t      *testing.T
-	m      *fakemachine.Machine
-	link   *machine.Link
-	cache  *status.Cache
-	config *files.ConfigCopy
-	srv    *Server
-	ln     *stallListener
-	addr   string
+	t       *testing.T
+	m       *fakemachine.Machine
+	link    *machine.Link
+	cache   *status.Cache
+	config  *files.ConfigCopy
+	uploads *files.UploadCopies
+	srv     *Server
+	ln      *stallListener
+	addr    string
 }
 
 func newHarness(t *testing.T, opts fakemachine.Options) *harness {
@@ -80,7 +81,9 @@ func newHarnessConfig(t *testing.T, opts fakemachine.Options, writeTimeout time.
 	// The server is the link's sink but needs the link first.
 	h.link = machine.New(open, cfg, h.cache, nil, log)
 	h.config = files.NewConfigCopy(t.TempDir(), log)
-	srv := New(h.link, files.NewRelay(h.link, h.config, log), h.config, h.cache, cfg, log)
+	h.uploads = files.NewUploadCopies(t.TempDir(), log)
+	h.link.SetTextObserver(h.uploads.NoteText)
+	srv := New(h.link, files.NewRelay(h.link, h.config, h.uploads, log), h.config, h.uploads, h.cache, cfg, log)
 	srv.writeTimeout = writeTimeout
 	h.srv = srv
 	h.link.SetSink(srv)
@@ -654,6 +657,7 @@ func TestConfigFallbackWhenMachineBusy(t *testing.T) {
 	h := newHarness(t, fakemachine.Options{Files: map[string][]byte{configPath: configData}})
 	h.rememberConfig(configData)
 	h.m.SetState("Run")
+	h.waitStatus("Run status", func(s string) bool { return strings.HasPrefix(s, "<Run|") })
 	c := h.dial()
 	got, err := c.Download(configPath)
 	if err != nil {
@@ -662,8 +666,8 @@ func TestConfigFallbackWhenMachineBusy(t *testing.T) {
 	if !bytes.Equal(got, configData) {
 		t.Fatalf("fallback served %d bytes, want the %d remembered", len(got), len(configData))
 	}
-	if n := h.received(isType(frame.TypeFileStart)); n != 1 {
-		t.Fatalf("fake got %d B0, want the download relayed first", n)
+	if n := h.received(isType(frame.TypeFileStart)); n != 0 {
+		t.Fatalf("fake got %d B0, want none while status shows a job", n)
 	}
 	c.Expect(t, textPrefix("Info: download success: /sd/config.txt."), eventually)
 	c.NoFrame(t, textPrefix("error: Machine is busy."), silence)

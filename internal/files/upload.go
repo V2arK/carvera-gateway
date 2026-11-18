@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/V2arK/carvera-gateway/internal/frame"
@@ -38,6 +39,8 @@ const (
 	seqLen        = 4
 	viewLen       = 6
 	emptyText     = "error: empty file\r\n"
+	opDownload    = "download"
+	opUpload      = "upload"
 )
 
 // fwOK and fwCancel are the firmware's payloads (protocol.md §3); the relay
@@ -65,14 +68,16 @@ type ClientIO interface {
 
 // Relay runs file transfers over the machine link, one at a time.
 type Relay struct {
-	link   *machine.Link
-	config *ConfigCopy
-	log    *slog.Logger
+	link    *machine.Link
+	config  *ConfigCopy
+	uploads *UploadCopies
+	log     *slog.Logger
 }
 
-// NewRelay builds a Relay on link; config downloads keep config up to date.
-func NewRelay(link *machine.Link, config *ConfigCopy, log *slog.Logger) *Relay {
-	return &Relay{link: link, config: config, log: log}
+// NewRelay builds a Relay on link; config downloads keep config up to date,
+// and uploads leave their copies in uploads.
+func NewRelay(link *machine.Link, config *ConfigCopy, uploads *UploadCopies, log *slog.Logger) *Relay {
+	return &Relay{link: link, config: config, uploads: uploads, log: log}
 }
 
 // transfer is one running relay between a client and a machine session.
@@ -95,9 +100,10 @@ type transfer struct {
 }
 
 // begin checks b0 and opens a session. A nil transfer with a nil error
-// means the client was already answered; with isRefusable a busy link
-// returns ErrRefused instead, having sent the client nothing.
-func (r *Relay) begin(ctx context.Context, clientID uint64, c ClientIO, b0 frame.Frame, wantOp string, isRefusable bool) (*transfer, error) {
+// means the client was already answered. A download is lent the link only
+// while no job may be active; refused, it returns ErrRefused, having sent
+// the client nothing.
+func (r *Relay) begin(ctx context.Context, clientID uint64, c ClientIO, b0 frame.Frame, wantOp string) (*transfer, error) {
 	log := r.log.With("client", clientID)
 	op, path, ok := proto.ParseB0(b0.Payload)
 	if !ok || op != wantOp {
@@ -106,9 +112,16 @@ func (r *Relay) begin(ctx context.Context, clientID uint64, c ClientIO, b0 frame
 		return nil, fmt.Errorf("%w: B0 %q", errProtocol, b0.Payload)
 	}
 	log = log.With("op", op, "path", path)
-	s, err := r.link.Open(ctx, clientID)
+	open := r.link.Open
+	if op == opDownload {
+		open = r.link.OpenIdle
+	}
+	s, err := open(ctx, clientID)
 	switch {
-	case errors.Is(err, machine.ErrBusy) && isRefusable:
+	case errors.Is(err, machine.ErrJobActive):
+		log.Info("download refused: a job may be running")
+		return nil, ErrRefused
+	case errors.Is(err, machine.ErrBusy) && op == opDownload:
 		log.Info("transfer refused: link busy")
 		return nil, ErrRefused
 	case errors.Is(err, machine.ErrBusy):
@@ -338,6 +351,11 @@ type upload struct {
 	view     frame.Frame
 	heldSeq  uint32
 	heldData []byte
+	// path is the normalised remote path; copy receives every client
+	// packet, nil when the upload is not kept.
+	path   string
+	copies *UploadCopies
+	copy   *copyWriter
 }
 
 // Upload relays a client upload that began with b0 (design.md "Files",
@@ -345,12 +363,20 @@ type upload struct {
 // was refused or cancelled by the client in protocol, and reports whether
 // the machine got the B0.
 func (r *Relay) Upload(ctx context.Context, clientID uint64, c ClientIO, b0 frame.Frame) (bool, error) {
-	t, err := r.begin(ctx, clientID, c, b0, "upload", false)
+	_, path, _ := proto.ParseB0(b0.Payload)
+	p := NormalizePath(path, true)
+	// The firmware truncates the file when the B0 reaches it.
+	r.uploads.Forget(p)
+	t, err := r.begin(ctx, clientID, c, b0, opUpload)
 	if t == nil {
 		return false, err
 	}
-	u := &upload{transfer: t}
-	err = t.finish(u.run(b0))
+	u := &upload{transfer: t, path: p, copies: r.uploads}
+	runErr := u.run(b0)
+	if runErr != nil {
+		r.uploads.discard(u.copy)
+	}
+	err = t.finish(runErr)
 	return t.isMachineStarted, err
 }
 
@@ -434,6 +460,8 @@ func (u *upload) learnSize() error {
 		return fmt.Errorf("%w: empty last packet", errProtocol)
 	}
 	u.size = int(total-1)*u.packet + len(u.heldData)
+	u.copy = u.copies.newWriter(u.path, strings.TrimSpace(string(u.md5.Payload)), u.size, u.packet, total)
+	u.copy.write(u.heldSeq, u.heldData)
 	return nil
 }
 
@@ -456,6 +484,7 @@ func (u *upload) fetch(seq uint32) error {
 			return fmt.Errorf("%w: client packet %d has %d bytes, announced %d", errProtocol, seq, len(data), u.packet)
 		}
 		u.heldSeq, u.heldData = seq, data
+		u.copy.write(seq, data)
 		return nil
 	}
 }
@@ -489,6 +518,11 @@ func (u *upload) serve(f frame.Frame, machineTotal uint32) error {
 		n := min(len(u.heldData), end-base)
 		chunk = append(chunk, u.heldData[off-base:n]...)
 		off = base + n
+	}
+	if k == machineTotal {
+		// The firmware prints its success text right after this packet, so
+		// the copy must be waiting for it before the packet goes out.
+		u.copies.arm(u.copy)
 	}
 	return u.sendMachine(seqFrame(frame.TypeFileData, k, chunk))
 }

@@ -11,10 +11,11 @@ import (
 	"github.com/V2arK/carvera-gateway/internal/proto"
 )
 
-// ErrRefused means a ConfigPath download was refused as busy, by the
-// gateway or the firmware, and the client has been sent nothing: the
-// caller answers it from the ConfigCopy or with the busy refusal.
-var ErrRefused = errors.New("files: config download refused while busy")
+// ErrRefused means a download was refused, by the gateway (busy, or a job
+// may be running) or by the firmware as busy, and the client has been sent
+// nothing: the caller answers it from a stored copy or with the busy
+// refusal.
+var ErrRefused = errors.New("files: download refused while busy")
 
 // errPullWanted ends the client's part of a config download that the
 // gateway goes on with alone (design.md "Config file").
@@ -23,7 +24,10 @@ var errPullWanted = errors.New("files: client left a config download the gateway
 // download is the state of one download; config is set only for ConfigPath.
 type download struct {
 	*transfer
-	config *ConfigCopy
+	config  *ConfigCopy
+	uploads *UploadCopies
+	// path is the normalised remote path.
+	path string
 	// gen is the forget generation from before the machine B0.
 	gen uint64
 	md5 string
@@ -36,16 +40,16 @@ type download struct {
 // machine packets it covers when the client asks for it. It returns a nil
 // error when the transfer completed or the client cancelled it in protocol
 // (its cached copy matched the MD5), and reports whether the firmware's
-// later text about the transfer is owed to the client. A ConfigPath download
-// refused as busy returns ErrRefused instead, with nothing sent to the client.
+// later text about the transfer is owed to the client. A download refused
+// returns ErrRefused instead, with nothing sent to the client.
 func (r *Relay) Download(ctx context.Context, clientID uint64, c ClientIO, b0 frame.Frame) (bool, error) {
 	_, path, _ := proto.ParseB0(b0.Payload)
 	isConfig := IsConfigPath(path, false)
-	t, err := r.begin(ctx, clientID, c, b0, "download", isConfig)
+	t, err := r.begin(ctx, clientID, c, b0, opDownload)
 	if t == nil {
 		return false, err
 	}
-	d := &download{transfer: t}
+	d := &download{transfer: t, uploads: r.uploads, path: NormalizePath(path, false)}
 	if isConfig {
 		d.config = r.config
 		d.gen = r.config.Generation()
@@ -71,12 +75,13 @@ func (d *download) run(b0 frame.Frame) error {
 		return err
 	}
 	md5, err := t.recvMachineType(frame.TypeFileMD5)
-	if errors.Is(err, errMachineCancelled) && d.config != nil {
+	if errors.Is(err, errMachineCancelled) {
 		return t.checkBusyRefusal()
 	}
 	if err != nil {
 		return err
 	}
+	d.uploads.forgetUnlessMD5(d.path, string(md5.Payload))
 	isPullCandidate := false
 	if d.config != nil {
 		d.md5 = string(md5.Payload)

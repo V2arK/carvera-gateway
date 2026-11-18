@@ -75,9 +75,9 @@ func parseFlags(args []string) (options, error) {
 	fs.StringVar(&opts.name, "name", defaultName, "machine name advertised on UDP 3333")
 	fs.DurationVar(&opts.pace, "pace", machine.DefaultConfig().Pace, "gap after every frame written to the machine")
 	fs.StringVar(&level, "log-level", defaultLevel, "log level: debug, info, warn or error")
-	fs.StringVar(&opts.stateDir, "state-dir", defaultStateDir, "directory for the config.txt fallback copy")
+	fs.StringVar(&opts.stateDir, "state-dir", defaultStateDir, "directory for the config.txt fallback copy and copies of uploaded files")
 	fs.StringVar(&opts.trace, "trace", "", "append every serial frame to this file (empty: off)")
-	fs.BoolVar(&opts.syncClients, "sync-clients", false, "read switch state on changes and push it to every app")
+	fs.BoolVar(&opts.syncClients, "sync-clients", false, "read switch state on changes and push it to every app; announce the playing file to the other apps")
 	if err := fs.Parse(args); err != nil {
 		return opts, err
 	}
