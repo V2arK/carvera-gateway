@@ -137,11 +137,23 @@ func (m *Machine) deafUntil() time.Time {
 
 func (m *Machine) rxHasWork() bool { return len(m.rx.lines) != 0 || len(m.rx.fifo) != 0 }
 
+// rxBusyAt reports whether a pass at t has something to do besides reading
+// the UART; a line held by HoldConsole does not count, because the idle loop
+// keeps polling the UART during a dwell.
+func (m *Machine) rxBusyAt(t time.Time) bool {
+	return len(m.rx.fifo) != 0 || (len(m.rx.lines) != 0 && !m.consoleHeldAt(t))
+}
+
 func (m *Machine) rxPassTime() time.Time {
-	if d := m.deafUntil(); d.After(m.rx.clock) {
-		return d
+	p := m.rx.clock
+	if d := m.deafUntil(); d.After(p) {
+		p = d
 	}
-	return m.rx.clock
+	// With only held lines queued, the next pass with work is when the hold ends.
+	if hold := m.consoleHoldEnd(); len(m.rx.fifo) == 0 && hold.After(p) {
+		p = hold
+	}
+	return p
 }
 
 // rxArrive handles bytes from the host: they reach the parser if the
@@ -152,7 +164,7 @@ func (m *Machine) rxArrive(c rxChunk) {
 		m.rx.clock = c.at
 	}
 	for _, b := range c.b {
-		if m.rxHasWork() || m.deafUntil().After(c.at) {
+		if m.rxBusyAt(c.at) || m.deafUntil().After(c.at) {
 			if len(m.rx.fifo) < uartFIFOLen {
 				m.rx.fifo = append(m.rx.fifo, b)
 			}
@@ -181,7 +193,7 @@ func (m *Machine) rxAdvance(now time.Time) {
 // the firmware is listening again, read one frame from the FIFO.
 func (m *Machine) rxPass(p time.Time) {
 	m.rx.clock = p
-	if !m.rx.isReadNext && len(m.rx.lines) != 0 {
+	if !m.rx.isReadNext && len(m.rx.lines) != 0 && !m.consoleHeldAt(p) {
 		if m.xfer != nil || m.notice != "" {
 			// A line the firmware has not run yet waits for the transfer like
 			// one that arrived during it.

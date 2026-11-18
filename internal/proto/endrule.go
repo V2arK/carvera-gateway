@@ -119,11 +119,14 @@ func isLongLine(fields []string, text string) bool {
 	return token[0] != '$' && isGCodeToken(token) && hasLongWord(text)
 }
 
-// hasLongWord scans every G-code word of line. Controllers glue words
+// hasLongWord reports whether line has a G28, G38, M6 or M490-M499 word.
+func hasLongWord(line string) bool { return anyWord(line, isLongWord) }
+
+// anyWord scans every G-code word of line. Controllers glue words
 // together ("M6T3") and may zero-pad numbers ("M06"), so a word is a letter
 // followed by its digits; a ".<subcode>" is ignored, so G38.2 is G38 while
 // M600 and M61 stay distinct from M6. Comments are skipped.
-func hasLongWord(line string) bool {
+func anyWord(line string, match func(letter byte, n int) bool) bool {
 	s := strings.ToUpper(line)
 	for i := 0; i < len(s); {
 		c := s[i]
@@ -141,7 +144,7 @@ func hasLongWord(line string) bool {
 			for j < len(s) && s[j] >= '0' && s[j] <= '9' {
 				j++
 			}
-			if n, err := strconv.Atoi(s[i+1 : j]); err == nil && isLongWord(c, n) {
+			if n, err := strconv.Atoi(s[i+1 : j]); err == nil && match(c, n) {
 				return true
 			}
 			i = j

@@ -79,6 +79,13 @@ type Machine struct {
 	drops    []dropRule
 	console  []consoleEntry
 	draining bool
+	// diag is the switch and sensor state the diagnose reply renders.
+	diag        map[string]string
+	diagnoses   int
+	ringDropped int
+	isPlaying   bool
+	// holdUntil keeps console lines from running, like a dwell.
+	holdUntil time.Time
 
 	// txEnd is when the transmitter is free again and outAt the model time
 	// output starts at while the run goroutine handles an event; both are
@@ -126,6 +133,7 @@ func New(opts Options) *Machine {
 		in:          make(chan input, inputQueueLen),
 		done:        make(chan struct{}),
 		state:       "Idle",
+		diag:        defaultDiag(),
 		files:       make(map[string][]byte, len(opts.Files)),
 		retry:       time.NewTimer(time.Hour),
 		noticeTimer: time.NewTimer(time.Hour),
@@ -374,6 +382,13 @@ func (m *Machine) accept(in input) {
 		if len(in.f.Payload)+1 > consoleRingCapacity {
 			return
 		}
+		if m.rx != nil && m.ringUsed()+len(in.f.Payload)+1 > consoleRingCapacity {
+			m.mu.Lock()
+			m.ringDropped += strings.Count(string(in.f.Payload), "\n") + 1
+			m.mu.Unlock()
+			return
+		}
+		m.countDiagnoses(in.f.Payload)
 		// B0 is queued exactly like an A2 console line (§2).
 		m.processLines(strings.Split(string(in.f.Payload), "\n"), in.at)
 	default:
@@ -403,8 +418,12 @@ func (m *Machine) realtime(b byte) {
 	state := m.state
 	switch b {
 	case '?':
+		status := fmt.Sprintf(statusFormat, state)
+		if m.isPlaying {
+			status = strings.Replace(status, "|C:", playingField+"|C:", 1)
+		}
 		m.mu.Unlock()
-		m.send(frame.Frame{Type: frame.TypeStatus, Payload: []byte(fmt.Sprintf(statusFormat, state))})
+		m.send(frame.Frame{Type: frame.TypeStatus, Payload: []byte(status)})
 		return
 	case 0x18:
 		// Halt prints in every state, but Tool/Pause/Sleep/Wait outrank
@@ -475,7 +494,7 @@ func (m *Machine) handleLine(line string, at time.Time) {
 	case cmd == "time":
 		// Setting the clock is silent (SimpleShell.cpp:762-770).
 	case line == "diagnose":
-		m.reply(0, frame.Frame{Type: frame.TypeDiag, Payload: []byte("{S:0,0|L:0,0}\n")})
+		m.reply(0, frame.Frame{Type: frame.TypeDiag, Payload: m.renderDiag()})
 	case line == "get wcs":
 		m.reply(0, frame.Text("[current WCS: G54]\n"), frame.Text("[G54:0.0000,0.0000,0.0000,0.0000,0.0000]\n"))
 	case cmd == "ls":
@@ -488,6 +507,7 @@ func (m *Machine) handleLine(line string, at time.Time) {
 			m.reply(0, frame.Text("[Caution: Unlocked]\nok\n"))
 		}
 	case line == "$H" || strings.ContainsRune("GMTS", rune(line[0])):
+		m.applySwitches(line)
 		m.reply(0, frame.Text("ok\r\n"))
 	case cmd == "config-set":
 		m.configSet(arg)
@@ -503,6 +523,7 @@ func (m *Machine) handleLine(line string, at time.Time) {
 		m.reply(0, frame.Text("Playing file resumed\n"))
 	case cmd == "play":
 		m.setState("Run")
+		m.SetPlaying(true)
 		m.reply(0, frame.Text("Playing "+unescapePath(arg)+"\r\n"))
 	case strings.HasPrefix(line, "ok"):
 		// SimpleShell ignores lines starting with "ok" (:396-402).
@@ -524,6 +545,7 @@ func (m *Machine) abort(state string) {
 		return
 	}
 	m.setState("Idle")
+	m.SetPlaying(false)
 	m.reply(0, frame.Text("Aborted playing or paused file. \r\n"))
 }
 
