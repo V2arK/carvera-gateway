@@ -205,6 +205,9 @@ Only one transfer runs at a time. A client sending B0 while another transfer run
 while a 120 s-limit command is in flight, or when the link cannot be had within 5 s, gets
 B5 and 90 `error: Machine is busy.\r\n`. Each transfer runs in its own goroutine, fed with
 the client's B-frames by the connection's read loop (which keeps routing `?` and realtime).
+The follow-up route (below) is set only for a transfer whose B0 reached the machine; a
+refused transfer, or one that failed before its machine B0, leaves later text broadcast,
+because the firmware prints nothing about it.
 
 Upload (client → machine):
 1. Client B0 `upload <path>` + B1 md5. Gateway opens a transfer session, sends machine
@@ -233,7 +236,7 @@ Download (machine → client):
    concatenates, sends client B3 n.
 6. After the last machine packet the gateway sends machine B4; machine B4 `ok\r\n` and the
    client's B4 → client B4 `ok\r\n`; release. Following `Info: download success` text goes
-   to the downloader.
+   to the downloader until 5 s pass with no such text (the link's follow-up route).
 7. Client B6 → resend the last client frame. Machine B6 → resend the last frame sent to
    the machine. Machine or client B5 / disconnect → B5 to the other side; release.
 

@@ -10,15 +10,17 @@ import (
 
 // Download relays a machine file to the client that sent b0 (design.md
 // "Files", download steps 1-7). Each client packet is assembled from the
-// machine packets it covers when the client asks for it. It returns nil when
-// the transfer completed or the client cancelled it in protocol (its cached
-// copy matched the MD5).
-func (r *Relay) Download(ctx context.Context, clientID uint64, c ClientIO, b0 frame.Frame) error {
+// machine packets it covers when the client asks for it. It returns a nil
+// error when the transfer completed or the client cancelled it in protocol
+// (its cached copy matched the MD5), and reports whether the machine got the
+// B0.
+func (r *Relay) Download(ctx context.Context, clientID uint64, c ClientIO, b0 frame.Frame) (bool, error) {
 	t, err := r.begin(ctx, clientID, c, b0, "download")
 	if t == nil {
-		return err
+		return false, err
 	}
-	return t.finish(t.download(b0))
+	err = t.finish(t.download(b0))
+	return t.isMachineStarted, err
 }
 
 func (t *transfer) download(b0 frame.Frame) error {

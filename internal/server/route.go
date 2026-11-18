@@ -11,12 +11,12 @@ import (
 )
 
 const (
-	// uploadFollowQuiet keeps routing the firmware's post-upload text
-	// (decompression progress, upload success) to the uploader until it
-	// has been quiet this long.
-	uploadFollowQuiet = 5 * time.Second
-	statusQuery       = '?'
-	opDownload        = "download"
+	// transferFollowQuiet keeps routing the firmware's post-transfer text
+	// (decompression progress, upload or download success) to the
+	// transfer's client until it has been quiet this long.
+	transferFollowQuiet = 5 * time.Second
+	statusQuery         = '?'
+	opDownload          = "download"
 )
 
 // lineTooLong is shared by every rejection; the write loop only reads it.
@@ -144,19 +144,25 @@ func (s *Server) routeTransfer(ctx context.Context, c *client, f frame.Frame, wg
 }
 
 func (s *Server) runTransfer(ctx context.Context, c *client, x *transfer, b0 frame.Frame) {
-	if op, _, _ := proto.ParseB0(b0.Payload); op == opDownload {
-		if err := s.relay.Download(ctx, c.id, x, b0); err != nil {
-			c.log.Warn("download failed", "err", err)
-		}
-		return
-	}
+	var isStarted bool
+	var err error
 	// Upload also refuses a malformed B0 to the client.
-	if err := s.relay.Upload(ctx, c.id, x, b0); err != nil {
-		c.log.Warn("upload failed", "err", err)
+	if op, _, _ := proto.ParseB0(b0.Payload); op == opDownload {
+		isStarted, err = s.relay.Download(ctx, c.id, x, b0)
+	} else {
+		isStarted, err = s.relay.Upload(ctx, c.id, x, b0)
+	}
+	if err != nil {
+		c.log.Warn("transfer failed", "err", err)
+	}
+	// Without a machine B0 the firmware prints nothing about this transfer,
+	// so a follow-up route would only take other clients' broadcasts.
+	if !isStarted {
+		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.isClosed {
-		s.link.FollowUp(c.id, uploadFollowQuiet)
+		s.link.FollowUp(c.id, transferFollowQuiet)
 	}
 }

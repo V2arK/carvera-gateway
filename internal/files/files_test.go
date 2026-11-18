@@ -463,7 +463,10 @@ func wait(t *testing.T, done <-chan error, within time.Duration, what string) er
 
 func (h *harness) upload(c *testClient, client uint64) error {
 	h.t.Helper()
-	done := start(func() error { return h.relay.Upload(context.Background(), client, c, uploadB0(uploadPath)) })
+	done := start(func() error {
+		_, err := h.relay.Upload(context.Background(), client, c, uploadB0(uploadPath))
+		return err
+	})
 	return wait(h.t, done, transferLimit, "Upload")
 }
 
@@ -615,7 +618,10 @@ func TestUploadClientDisconnect(t *testing.T) {
 
 func (h *harness) download(c *testClient, client uint64) error {
 	h.t.Helper()
-	done := start(func() error { return h.relay.Download(context.Background(), client, c, downloadB0(downloadPath)) })
+	done := start(func() error {
+		_, err := h.relay.Download(context.Background(), client, c, downloadB0(downloadPath))
+		return err
+	})
 	return wait(h.t, done, transferLimit, "Download")
 }
 
@@ -697,13 +703,19 @@ func TestBusySecondTransfer(t *testing.T) {
 	h := newHarness(t, fakemachine.Options{PacketDelay: 2 * time.Millisecond})
 	data := testData(bigFile)
 	first := newUploadClient(data, 8192)
-	firstDone := start(func() error { return h.relay.Upload(context.Background(), 1, first, uploadB0(uploadPath)) })
+	firstDone := start(func() error {
+		_, err := h.relay.Upload(context.Background(), 1, first, uploadB0(uploadPath))
+		return err
+	})
 	h.waitFor(eventually, "first transfer under way", func() bool {
 		return h.received(isType(frame.TypeFileData)) > 0
 	})
 
 	second := newUploadClient(testData(100), 8192)
-	secondDone := start(func() error { return h.relay.Upload(context.Background(), 2, second, uploadB0("/sd/gcodes/c.nc")) })
+	secondDone := start(func() error {
+		_, err := h.relay.Upload(context.Background(), 2, second, uploadB0("/sd/gcodes/c.nc"))
+		return err
+	})
 	if err := wait(t, secondDone, eventually, "second Upload"); err != nil {
 		t.Fatalf("second Upload: %v", err)
 	}
@@ -721,7 +733,10 @@ func TestBusySecondTransfer(t *testing.T) {
 func TestHaltDuringUpload(t *testing.T) {
 	h := newHarness(t, fakemachine.Options{PacketDelay: 2 * time.Millisecond})
 	c := newUploadClient(testData(bigFile), 8192)
-	done := start(func() error { return h.relay.Upload(context.Background(), 1, c, uploadB0(uploadPath)) })
+	done := start(func() error {
+		_, err := h.relay.Upload(context.Background(), 1, c, uploadB0(uploadPath))
+		return err
+	})
 	h.waitFor(eventually, "upload under way", func() bool { return h.received(isType(frame.TypeFileData)) >= 10 })
 	mark := len(h.m.Received())
 	h.link.Realtime(0x18)
@@ -742,7 +757,10 @@ func TestHaltWhileClientStalls(t *testing.T) {
 	h := newHarness(t, fakemachine.Options{})
 	c := newUploadClient(testData(bigFile), 8192)
 	c.stallFrom = 2
-	done := start(func() error { return h.relay.Upload(context.Background(), 1, c, uploadB0(uploadPath)) })
+	done := start(func() error {
+		_, err := h.relay.Upload(context.Background(), 1, c, uploadB0(uploadPath))
+		return err
+	})
 	h.waitFor(eventually, "client stalled", c.stalled)
 	mark := len(h.m.Received())
 	h.link.Realtime(0x18)
@@ -762,7 +780,10 @@ func TestAbortDuringDownload(t *testing.T) {
 	data := testData(bigFile)
 	h := newHarness(t, fakemachine.Options{Files: map[string][]byte{downloadPath: data}, PacketDelay: 2 * time.Millisecond})
 	c := newDownloadClient()
-	done := start(func() error { return h.relay.Download(context.Background(), 1, c, downloadB0(downloadPath)) })
+	done := start(func() error {
+		_, err := h.relay.Download(context.Background(), 1, c, downloadB0(downloadPath))
+		return err
+	})
 	h.waitFor(eventually, "download under way", func() bool { return h.received(isType(frame.TypeFileData)) >= 10 })
 	mark := len(h.m.Received())
 	h.link.Priority(1, "abort")

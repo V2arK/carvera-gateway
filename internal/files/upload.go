@@ -83,6 +83,9 @@ type transfer struct {
 	// re-sent when that side answers B6.
 	toMachine frame.Frame
 	toClient  frame.Frame
+	// isMachineStarted is set once the machine got the B0; from then on the
+	// firmware prints the transfer's result text, even after the session.
+	isMachineStarted bool
 }
 
 // begin checks b0 and opens a session. A nil transfer with a nil error
@@ -176,7 +179,13 @@ func (t *transfer) forwardTrailingText() {
 
 func (t *transfer) sendMachine(f frame.Frame) error {
 	t.toMachine = f
-	return t.s.Send(f)
+	if err := t.s.Send(f); err != nil {
+		return err
+	}
+	if f.Type == frame.TypeFileStart {
+		t.isMachineStarted = true
+	}
+	return nil
 }
 
 func (t *transfer) sendClient(f frame.Frame) error {
@@ -296,15 +305,17 @@ type upload struct {
 }
 
 // Upload relays a client upload that began with b0 (design.md "Files",
-// upload steps 1-7). It returns nil when the transfer completed or was
-// refused or cancelled by the client in protocol.
-func (r *Relay) Upload(ctx context.Context, clientID uint64, c ClientIO, b0 frame.Frame) error {
+// upload steps 1-7). It returns a nil error when the transfer completed or
+// was refused or cancelled by the client in protocol, and reports whether
+// the machine got the B0.
+func (r *Relay) Upload(ctx context.Context, clientID uint64, c ClientIO, b0 frame.Frame) (bool, error) {
 	t, err := r.begin(ctx, clientID, c, b0, "upload")
 	if t == nil {
-		return err
+		return false, err
 	}
 	u := &upload{transfer: t}
-	return t.finish(u.run(b0))
+	err = t.finish(u.run(b0))
+	return t.isMachineStarted, err
 }
 
 func (u *upload) run(b0 frame.Frame) error {

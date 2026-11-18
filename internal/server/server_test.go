@@ -532,3 +532,43 @@ func TestQueueOverflowKeepsConnection(t *testing.T) {
 	// NoFrame also fails if the gateway closed the connection.
 	c.NoFrame(t, textPrefix("never sent"), silence)
 }
+
+// followUpSettle lets the server set (or not set) the follow-up route after
+// the client saw its transfer end; the route itself lasts 5 s.
+const followUpSettle = 300 * time.Millisecond
+
+func TestDownloadFollowUpGoesToDownloader(t *testing.T) {
+	const path = "/sd/gcodes/f.nc"
+	h := newHarness(t, fakemachine.Options{Files: map[string][]byte{path: []byte("G0X0\n")}})
+	a := h.dial()
+	b := h.dial()
+	if _, err := a.Download(path); err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	h.waitFor("session released", func() bool { return !h.link.SessionActive() })
+	time.Sleep(followUpSettle)
+	h.m.Emit(frame.Text("Info: after download\r\n"))
+	a.Expect(t, textPrefix("Info: after download"), eventually)
+	b.NoFrame(t, textPrefix("Info: after download"), silence)
+}
+
+func TestRefusedUploadGetsNoFollowUp(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	a := h.dial()
+	b := h.dial()
+	// Another transfer holds the link, so A's upload is refused before the
+	// machine sees its B0.
+	s, err := h.link.Open(context.Background(), 999)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := a.Upload("/sd/gcodes/r.nc", []byte("G0X0\n")); err == nil {
+		t.Fatal("Upload during another transfer succeeded")
+	}
+	a.Expect(t, textPrefix("error: Machine is busy."), eventually)
+	s.Close(false)
+	time.Sleep(followUpSettle)
+	h.m.Emit(frame.Text("Info: unrelated\r\n"))
+	a.Expect(t, textPrefix("Info: unrelated"), eventually)
+	b.Expect(t, textPrefix("Info: unrelated"), eventually)
+}
