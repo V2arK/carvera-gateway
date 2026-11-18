@@ -65,13 +65,14 @@ type ClientIO interface {
 
 // Relay runs file transfers over the machine link, one at a time.
 type Relay struct {
-	link *machine.Link
-	log  *slog.Logger
+	link   *machine.Link
+	config *ConfigCopy
+	log    *slog.Logger
 }
 
-// NewRelay builds a Relay on link.
-func NewRelay(link *machine.Link, log *slog.Logger) *Relay {
-	return &Relay{link: link, log: log}
+// NewRelay builds a Relay on link; config downloads keep config up to date.
+func NewRelay(link *machine.Link, config *ConfigCopy, log *slog.Logger) *Relay {
+	return &Relay{link: link, config: config, log: log}
 }
 
 // transfer is one running relay between a client and a machine session.
@@ -86,11 +87,17 @@ type transfer struct {
 	// isMachineStarted is set once the machine got the B0; from then on the
 	// firmware prints the transfer's result text, even after the session.
 	isMachineStarted bool
+	// isDetached is set when the client has left the transfer but the
+	// gateway goes on with the machine: nothing more is sent to the client.
+	isDetached bool
+	// held is machine text read ahead of the client's B5, relayed after it.
+	held *frame.Frame
 }
 
 // begin checks b0 and opens a session. A nil transfer with a nil error
-// means the client was already answered.
-func (r *Relay) begin(ctx context.Context, clientID uint64, c ClientIO, b0 frame.Frame, wantOp string) (*transfer, error) {
+// means the client was already answered; with isRefusable a busy link
+// returns ErrRefused instead, having sent the client nothing.
+func (r *Relay) begin(ctx context.Context, clientID uint64, c ClientIO, b0 frame.Frame, wantOp string, isRefusable bool) (*transfer, error) {
 	log := r.log.With("client", clientID)
 	op, path, ok := proto.ParseB0(b0.Payload)
 	if !ok || op != wantOp {
@@ -101,13 +108,12 @@ func (r *Relay) begin(ctx context.Context, clientID uint64, c ClientIO, b0 frame
 	log = log.With("op", op, "path", path)
 	s, err := r.link.Open(ctx, clientID)
 	switch {
+	case errors.Is(err, machine.ErrBusy) && isRefusable:
+		log.Info("transfer refused: link busy")
+		return nil, ErrRefused
 	case errors.Is(err, machine.ErrBusy):
 		log.Info("transfer refused: machine busy")
-		if sendCancel(c, log) {
-			if err := c.Send(frame.Text(machine.BusyText)); err != nil {
-				log.Warn("cannot tell client the machine is busy", "err", err)
-			}
-		}
+		RefuseBusy(c, log)
 		return nil, nil
 	case err != nil:
 		return nil, err
@@ -116,12 +122,30 @@ func (r *Relay) begin(ctx context.Context, clientID uint64, c ClientIO, b0 frame
 	return &transfer{c: c, s: s, log: log}, nil
 }
 
+// RefuseBusy answers a transfer start with B5 and the firmware's own busy
+// text, as the firmware does when it cannot start one.
+func RefuseBusy(c ClientIO, log *slog.Logger) {
+	if !sendCancel(c, log) {
+		return
+	}
+	if err := c.Send(frame.Text(machine.BusyText)); err != nil {
+		log.Warn("cannot tell client the machine is busy", "err", err)
+	}
+}
+
 func sendCancel(c ClientIO, log *slog.Logger) bool {
 	if err := c.Send(frame.Frame{Type: frame.TypeFileCancel, Payload: fwCancel}); err != nil {
 		log.Warn("cannot send B5 to client", "err", err)
 		return false
 	}
 	return true
+}
+
+// cancelClient sends the client B5 unless it has already left the transfer.
+func (t *transfer) cancelClient() {
+	if !t.isDetached {
+		sendCancel(t.c, t.log)
+	}
 }
 
 // finish releases the session the way err requires: B5 goes to whichever
@@ -144,14 +168,14 @@ func (t *transfer) finish(err error) error {
 	case errors.Is(err, errClientFailed):
 		t.s.Close(true)
 	case errors.Is(err, errMachineCancelled):
-		sendCancel(t.c, t.log)
+		t.cancelClient()
 		t.forwardTrailingText()
 		t.s.Close(false)
 	case errors.Is(err, machine.ErrCancelled):
-		sendCancel(t.c, t.log)
+		t.cancelClient()
 		t.s.Close(false)
 	default:
-		sendCancel(t.c, t.log)
+		t.cancelClient()
 		t.s.Close(true)
 	}
 	t.log.Warn("transfer ended", "err", err)
@@ -161,6 +185,14 @@ func (t *transfer) finish(err error) error {
 // forwardTrailingText relays the text the firmware prints as it leaves a
 // transfer; later text reaches the client through the link's follow-up route.
 func (t *transfer) forwardTrailingText() {
+	if t.held != nil {
+		f := *t.held
+		t.held = nil
+		if err := t.forward(f); err != nil {
+			t.log.Warn("cannot relay machine text to client", "err", err)
+			return
+		}
+	}
 	for {
 		f, err := t.s.Recv(trailingQuiet)
 		if err != nil {
@@ -170,7 +202,7 @@ func (t *transfer) forwardTrailingText() {
 			t.log.Debug("ignoring machine frame after transfer end", "type", f.Type)
 			continue
 		}
-		if err := t.c.Send(f); err != nil {
+		if err := t.forward(f); err != nil {
 			t.log.Warn("cannot relay machine text to client", "err", err)
 			return
 		}
@@ -194,8 +226,12 @@ func (t *transfer) sendClient(f frame.Frame) error {
 }
 
 // forward sends f to the client without making it the frame a client B6
-// asks for.
+// asks for. A detached client gets nothing.
 func (t *transfer) forward(f frame.Frame) error {
+	if t.isDetached {
+		t.log.Debug("dropping frame for a client that left the transfer", "type", f.Type)
+		return nil
+	}
 	if err := t.c.Send(f); err != nil {
 		return fmt.Errorf("%w: %w", errClientFailed, err)
 	}
@@ -309,7 +345,7 @@ type upload struct {
 // was refused or cancelled by the client in protocol, and reports whether
 // the machine got the B0.
 func (r *Relay) Upload(ctx context.Context, clientID uint64, c ClientIO, b0 frame.Frame) (bool, error) {
-	t, err := r.begin(ctx, clientID, c, b0, "upload")
+	t, err := r.begin(ctx, clientID, c, b0, "upload", false)
 	if t == nil {
 		return false, err
 	}

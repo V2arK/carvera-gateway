@@ -29,7 +29,10 @@ type Config struct {
 	Port int
 	// Advertise turns the UDP discovery broadcast on.
 	Advertise bool
-	Link      machine.Config
+	// StateDir holds the config.txt fallback copy; if it cannot be used
+	// the copy is kept in memory only.
+	StateDir string
+	Link     machine.Config
 }
 
 // Run serves clients on ln through the serial port from open until ctx
@@ -39,8 +42,9 @@ func Run(ctx context.Context, cfg Config, open machine.Opener, ln net.Listener, 
 	cache := &status.Cache{}
 	// The server is the link's sink but needs the link first.
 	link := machine.New(open, cfg.Link, cache, nil, log.With("component", "link"))
-	relay := files.NewRelay(link, log.With("component", "files"))
-	srv := server.New(link, relay, cache, cfg.Link, log.With("component", "server"))
+	config := files.NewConfigCopy(cfg.StateDir, log.With("component", "config"))
+	relay := files.NewRelay(link, config, log.With("component", "files"))
+	srv := server.New(link, relay, config, cache, cfg.Link, log.With("component", "server"))
 	link.SetSink(srv)
 
 	runCtx, cancel := context.WithCancel(ctx)

@@ -62,13 +62,14 @@ func (l *Link) Submit(clientID uint64, text string) <-chan struct{} {
 }
 
 func (l *Link) enqueue(t *txn) {
-	if l.session != nil && !l.session.isMachineDone {
+	if l.session != nil && !l.session.isMachineDone && !l.session.isQueueAllowed {
 		// A transfer can hold the link for minutes; a jog or play that ran
 		// when it ends would move the machine long after the operator asked.
 		// The stock firmware drops lines during a transfer the same way.
 		// Once the machine has ended the transfer, the session only relays
 		// its closing text, and the transfer's own client may already send
-		// its next line, so lines queue again.
+		// its next line, so lines queue again; likewise behind a short
+		// session the gateway runs on its own (AllowQueue).
 		l.refuseBusy(t, "transfer running")
 		return
 	}

@@ -8,6 +8,9 @@ After=network.target
 [Service]
 User=carvera-gw
 SupplementaryGroups=dialout
+# /var/lib/carvera-gateway, owned by the service user, for the config.txt
+# fallback copy (-state-dir).
+StateDirectory=carvera-gateway
 ExecStart=/usr/local/bin/carvera-gateway
 # on-failure, not always: whether opening the port resets the machine is
 # checked in the hardware gate before this unit is enabled.

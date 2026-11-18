@@ -3,6 +3,7 @@
 package fakemachine
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net"
@@ -196,6 +197,14 @@ func (m *Machine) File(path string) ([]byte, bool) {
 	defer m.mu.Unlock()
 	b, ok := m.files[path]
 	return append([]byte(nil), b...), ok
+}
+
+// SetFile stores data at path, replacing any file there, as an edit on the
+// machine would.
+func (m *Machine) SetFile(path string, data []byte) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.files[path] = bytes.Clone(data)
 }
 
 // Emit sends unsolicited output, such as an ALARM line.

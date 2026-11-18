@@ -27,17 +27,20 @@ const (
 	defaultListen = ":2222"
 	defaultName   = "Carvera Air (Pi)"
 	defaultLevel  = "info"
+	// defaultStateDir is the unit's StateDirectory.
+	defaultStateDir = "/var/lib/carvera-gateway"
 	// exitUsage is the conventional exit status for bad command-line input.
 	exitUsage = 2
 )
 
 type options struct {
-	serial string
-	baud   int
-	listen string
-	name   string
-	pace   time.Duration
-	level  slog.Level
+	serial   string
+	baud     int
+	listen   string
+	name     string
+	pace     time.Duration
+	level    slog.Level
+	stateDir string
 }
 
 func main() {
@@ -69,6 +72,7 @@ func parseFlags(args []string) (options, error) {
 	fs.StringVar(&opts.name, "name", defaultName, "machine name advertised on UDP 3333")
 	fs.DurationVar(&opts.pace, "pace", machine.DefaultConfig().Pace, "gap after every frame written to the machine")
 	fs.StringVar(&level, "log-level", defaultLevel, "log level: debug, info, warn or error")
+	fs.StringVar(&opts.stateDir, "state-dir", defaultStateDir, "directory for the config.txt fallback copy")
 	if err := fs.Parse(args); err != nil {
 		return opts, err
 	}
@@ -117,6 +121,6 @@ func run(opts options, log *slog.Logger) error {
 		}
 		return port, nil
 	}
-	log.Info("gateway starting", "serial", opts.serial, "baud", opts.baud, "listen", ln.Addr().String(), "name", opts.name, "pace", opts.pace)
-	return gateway.Run(ctx, gateway.Config{Name: opts.name, Port: port, Advertise: true, Link: cfg}, open, ln, log)
+	log.Info("gateway starting", "serial", opts.serial, "baud", opts.baud, "listen", ln.Addr().String(), "name", opts.name, "pace", opts.pace, "state_dir", opts.stateDir)
+	return gateway.Run(ctx, gateway.Config{Name: opts.name, Port: port, Advertise: true, StateDir: opts.stateDir, Link: cfg}, open, ln, log)
 }

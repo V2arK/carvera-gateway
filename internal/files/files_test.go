@@ -3,9 +3,7 @@ package files
 import (
 	"bytes"
 	"context"
-	"crypto/md5"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"io"
 	"log/slog"
@@ -120,11 +118,12 @@ func (p *loggedPort) Read(b []byte) (int, error) {
 }
 
 type harness struct {
-	t     *testing.T
-	m     *fakemachine.Machine
-	link  *machine.Link
-	relay *Relay
-	sink  *recSink
+	t      *testing.T
+	m      *fakemachine.Machine
+	link   *machine.Link
+	relay  *Relay
+	config *ConfigCopy
+	sink   *recSink
 	// toMachine and fromMachine log what crossed the port, including
 	// frames the fake then discarded.
 	toMachine, fromMachine *frameLog
@@ -146,7 +145,8 @@ func newHarness(t *testing.T, opts fakemachine.Options) *harness {
 	}
 	log := slog.New(slog.DiscardHandler)
 	h.link = machine.New(open, cfg, &status.Cache{}, h.sink, log)
-	h.relay = NewRelay(h.link, log)
+	h.config = NewConfigCopy(t.TempDir(), log)
+	h.relay = NewRelay(h.link, h.config, log)
 	ctx, cancel := context.WithCancel(context.Background())
 	runDone := make(chan error, 1)
 	go func() { runDone <- h.link.Run(ctx) }()
@@ -226,11 +226,6 @@ func testData(n int) []byte {
 	return b
 }
 
-func md5Hex(b []byte) string {
-	sum := md5.Sum(b)
-	return hex.EncodeToString(sum[:])
-}
-
 func seqOf(f frame.Frame) uint32 {
 	if len(f.Payload) < 4 {
 		return 0
@@ -273,6 +268,9 @@ type testClient struct {
 	next      uint32
 	file      []byte
 	onMD5     func()
+	// afterCancel is pushed right after the client's B5, as frames a
+	// client sends late.
+	afterCancel []frame.Frame
 }
 
 func newUploadClient(data []byte, packet int) *testClient {
@@ -373,6 +371,9 @@ func (c *testClient) answerDownload(f frame.Frame) {
 		}
 		if c.cachedMD5 != "" && string(f.Payload) == c.cachedMD5 {
 			c.push(frame.Frame{Type: frame.TypeFileCancel})
+			for _, f := range c.afterCancel {
+				c.push(f)
+			}
 			c.end()
 			return
 		}
@@ -799,5 +800,156 @@ func TestAbortDuringDownload(t *testing.T) {
 	}
 	if c.gotType(frame.TypeFileCancel) != 1 {
 		t.Fatal("client got no B5")
+	}
+}
+
+func (h *harness) downloadConfig(c *testClient, client uint64) (bool, error) {
+	h.t.Helper()
+	var isStarted bool
+	done := start(func() error {
+		var err error
+		isStarted, err = h.relay.Download(context.Background(), client, c, downloadB0(ConfigPath))
+		return err
+	})
+	err := wait(h.t, done, transferLimit, "Download")
+	return isStarted, err
+}
+
+func TestConfigRememberedOnCompletedDownload(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Files: map[string][]byte{ConfigPath: configData}})
+	c := newDownloadClient()
+	if _, err := h.downloadConfig(c, 1); err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	if !bytes.Equal(c.file, configData) {
+		t.Fatalf("client got %d bytes, want the %d config bytes", len(c.file), len(configData))
+	}
+	checkCopy(t, h.config, configData)
+}
+
+func TestConfigForgottenWhenMachineMD5Differs(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Files: map[string][]byte{ConfigPath: configData}})
+	remember(h.config, []byte("old config\n"))
+	c := newDownloadClient()
+	isHeldAtB1 := true
+	c.onMD5 = func() { _, isHeldAtB1 = h.config.MD5() }
+	if _, err := h.downloadConfig(c, 1); err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	if isHeldAtB1 {
+		t.Fatal("the old copy was still held when the client saw the machine's different B1")
+	}
+	checkCopy(t, h.config, configData)
+}
+
+func TestConfigNoPullWhenCopyMatches(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Files: map[string][]byte{ConfigPath: configData}})
+	remember(h.config, configData)
+	c := newDownloadClient()
+	c.cachedMD5 = md5Hex(configData)
+	if _, err := h.downloadConfig(c, 1); err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	if n := h.received(isType(frame.TypeFileData)); n != 0 {
+		t.Fatalf("machine got %d B3 although the copy matched", n)
+	}
+	checkCopy(t, h.config, configData)
+}
+
+func TestConfigPulledAfterClientMD5Cancel(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Files: map[string][]byte{ConfigPath: configData}})
+	c := newDownloadClient()
+	c.cachedMD5 = md5Hex(configData)
+	isStarted, err := h.downloadConfig(c, 1)
+	if err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	if isStarted {
+		t.Fatal("Download asked for a follow-up route after the pull")
+	}
+	checkCopy(t, h.config, configData)
+	if got := c.frames(); len(got) != 1 || got[0].f.Type != frame.TypeFileMD5 {
+		t.Fatalf("client got %v, want only B1", got)
+	}
+	if h.link.SessionActive() {
+		t.Fatal("session still held after the pull")
+	}
+	time.Sleep(trailingQuiet)
+	if h.sink.deliveredText(1, "Info: download success") {
+		t.Fatal("the pull's success text reached the client")
+	}
+	h.versionWorks(2)
+}
+
+func TestConfigPullIgnoresClientFrames(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Files: map[string][]byte{ConfigPath: configData}})
+	c := newDownloadClient()
+	c.cachedMD5 = md5Hex(configData)
+	c.afterCancel = []frame.Frame{{Type: frame.TypeFileView}, seqFrame(frame.TypeFileData, 1, nil), {Type: frame.TypeFileEnd}}
+	if _, err := h.downloadConfig(c, 1); err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	if n := len(c.in); n != len(c.afterCancel) {
+		t.Fatalf("%d of the client's %d late frames are left unread", n, len(c.afterCancel))
+	}
+	checkCopy(t, h.config, configData)
+	if got := c.frames(); len(got) != 1 {
+		t.Fatalf("client got %v, want only B1", got)
+	}
+}
+
+func TestConfigPullCancelledRemembersNothing(t *testing.T) {
+	for name, interrupt := range map[string]func(*harness){
+		"halt":          func(h *harness) { h.link.Realtime(0x18) },
+		"priority line": func(h *harness) { h.link.Priority(2, "abort") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, fakemachine.Options{Files: map[string][]byte{ConfigPath: configData}, PacketDelay: 5 * time.Millisecond})
+			c := newDownloadClient()
+			c.cachedMD5 = md5Hex(configData)
+			done := start(func() error {
+				_, err := h.relay.Download(context.Background(), 1, c, downloadB0(ConfigPath))
+				return err
+			})
+			h.waitFor(eventually, "pull under way", func() bool { return h.received(isType(frame.TypeFileData)) >= 10 })
+			interrupt(h)
+			if err := wait(t, done, eventually, "Download"); err != nil {
+				t.Fatalf("Download: %v", err)
+			}
+			checkCopy(t, h.config, nil)
+			if got := c.frames(); len(got) != 1 {
+				t.Fatalf("client got %v, want only B1", got)
+			}
+			if h.link.SessionActive() {
+				t.Fatal("session still held after the interruption")
+			}
+		})
+	}
+}
+
+func TestConfigDownloadRefusedSilently(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Files: map[string][]byte{ConfigPath: configData}})
+	h.m.SetState("Run")
+	c := newDownloadClient()
+	if _, err := h.downloadConfig(c, 1); !errors.Is(err, ErrRefused) {
+		t.Fatalf("Download while running = %v, want ErrRefused", err)
+	}
+	if got := c.frames(); len(got) != 0 {
+		t.Fatalf("client got %v, want nothing", got)
+	}
+	h.m.SetState("Idle")
+	s, err := h.link.Open(context.Background(), 999)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close(false)
+	if _, err := h.downloadConfig(c, 1); !errors.Is(err, ErrRefused) {
+		t.Fatalf("Download during another transfer = %v, want ErrRefused", err)
+	}
+	if got := c.frames(); len(got) != 0 {
+		t.Fatalf("client got %v, want nothing", got)
+	}
+	if h.sink.deliveredText(1, "error: Machine is busy.") {
+		t.Fatal("the machine's busy text reached the client")
 	}
 }

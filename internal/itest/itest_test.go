@@ -59,10 +59,11 @@ func newHarness(t *testing.T, opts fakemachine.Options) *harness {
 		t.Fatalf("listen: %v", err)
 	}
 	open := func() (io.ReadWriteCloser, error) { return m.Port(), nil }
+	stateDir := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- gateway.Run(ctx, gateway.Config{Name: "test", Port: 2222, Link: cfg}, open, ln, slog.New(slog.DiscardHandler))
+		done <- gateway.Run(ctx, gateway.Config{Name: "test", Port: 2222, StateDir: stateDir, Link: cfg}, open, ln, slog.New(slog.DiscardHandler))
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -244,5 +245,38 @@ func TestCommunityConnectSequence(t *testing.T) {
 	// No reply leaked to the other client.
 	for _, c := range clients {
 		c.NoFrame(t, textPrefix("version = "), silence)
+	}
+}
+
+// TestCommunityConnectDuringJob is the owner's report: a controller that
+// connects while a job runs gets config.txt from the gateway's copy instead
+// of the firmware's busy refusal.
+func TestCommunityConnectDuringJob(t *testing.T) {
+	config := bytes.Repeat([]byte("sd.config_line 1\n"), configSize/len("sd.config_line 1\n"))
+	h := newHarness(t, fakemachine.Options{Files: map[string][]byte{configPath: config}})
+	first := dialProbed(t, h.addr)
+	if _, err := first.Download(configPath); err != nil {
+		t.Fatalf("download while idle: %v", err)
+	}
+	first.Send(a2("play /sd/gcodes/job.nc"))
+	first.Expect(t, textPrefix("Playing /sd/gcodes/job.nc"), eventually)
+
+	late := dialProbed(t, h.addr)
+	for _, line := range []string{"model", "version"} {
+		late.Send(a2(line))
+		late.Expect(t, textPrefix(line+" = "), eventually)
+	}
+	got, err := late.Download(configPath)
+	if err != nil {
+		t.Fatalf("download during the job: %v", err)
+	}
+	if !bytes.Equal(got, config) {
+		t.Fatalf("config during the job is %d bytes, differs from the machine's %d", len(got), len(config))
+	}
+	late.Send(a2("time"))
+	late.Expect(t, textPrefix("time = "), eventually)
+	late.NoFrame(t, textPrefix("error: Machine is busy."), silence)
+	if h.m.State() != "Run" {
+		t.Fatalf("machine state %s, want the job still running", h.m.State())
 	}
 }

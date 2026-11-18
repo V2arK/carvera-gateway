@@ -19,7 +19,13 @@ const (
 	// cancelNoticeDelay is the firmware's safe_delay_ms after a host B5,
 	// before it prints the cancel notice (Player.cpp:1636-1639,1675-1678).
 	cancelNoticeDelay = time.Second
-	lzSuffix          = ".lz"
+	// openFailDelay is the firmware's safe_delay_ms before it prints why a
+	// download could not start (Player.cpp:1676-1678).
+	openFailDelay = time.Second
+	// openFailPathMax is how much of the path the open-failure text quotes
+	// (filename.substr(0, 30), Player.cpp:1545).
+	openFailPathMax = 30
+	lzSuffix        = ".lz"
 	// lsFlushBytes is where the firmware flushes an 83 listing chunk
 	// (SimpleShell.cpp:455-465).
 	lsFlushBytes = 4000
@@ -79,9 +85,10 @@ func (m *Machine) startDownload(path string) {
 	data, ok := m.files[path]
 	m.mu.Unlock()
 	if !ok {
-		// protocol.md does not record the firmware's open-failure text, so
-		// the fake only refuses the transfer.
+		// Player.cpp:1544-1545,1676-1678: B5 at once, the text after the
+		// firmware's 1 s safe_delay_ms, with the path cut to 30 bytes.
 		m.reply(0, frame.Frame{Type: frame.TypeFileCancel, Payload: fwCancel})
+		m.reply(openFailDelay, frame.Text("Error: failed to open file ["+path[:min(len(path), openFailPathMax)]+"]!\r\n"))
 		return
 	}
 	// The B6-on-silence timer is never armed for downloads: protocol.md §3

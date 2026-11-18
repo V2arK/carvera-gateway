@@ -3,6 +3,9 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
+	"encoding/hex"
+	"errors"
 	"io"
 	"log/slog"
 	"math/rand/v2"
@@ -36,13 +39,14 @@ const (
 )
 
 type harness struct {
-	t     *testing.T
-	m     *fakemachine.Machine
-	link  *machine.Link
-	cache *status.Cache
-	srv   *Server
-	ln    *stallListener
-	addr  string
+	t      *testing.T
+	m      *fakemachine.Machine
+	link   *machine.Link
+	cache  *status.Cache
+	config *files.ConfigCopy
+	srv    *Server
+	ln     *stallListener
+	addr   string
 }
 
 func newHarness(t *testing.T, opts fakemachine.Options) *harness {
@@ -66,7 +70,8 @@ func newHarnessTimeout(t *testing.T, opts fakemachine.Options, writeTimeout time
 	open := func() (io.ReadWriteCloser, error) { return h.m.Port(), nil }
 	// The server is the link's sink but needs the link first.
 	h.link = machine.New(open, cfg, h.cache, nil, log)
-	srv := New(h.link, files.NewRelay(h.link, log), h.cache, cfg, log)
+	h.config = files.NewConfigCopy(t.TempDir(), log)
+	srv := New(h.link, files.NewRelay(h.link, h.config, log), h.config, h.cache, cfg, log)
 	srv.writeTimeout = writeTimeout
 	h.srv = srv
 	h.link.SetSink(srv)
@@ -571,4 +576,209 @@ func TestRefusedUploadGetsNoFollowUp(t *testing.T) {
 	h.m.Emit(frame.Text("Info: unrelated\r\n"))
 	a.Expect(t, textPrefix("Info: unrelated"), eventually)
 	b.Expect(t, textPrefix("Info: unrelated"), eventually)
+}
+
+const configPath = files.ConfigPath
+
+// configData spans several client packets and many machine packets.
+var configData = bytes.Repeat([]byte("sd.config_line 1\n"), 20000/len("sd.config_line 1\n"))
+
+func md5Hex(b []byte) string {
+	sum := md5.Sum(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func (h *harness) rememberConfig(data []byte) {
+	h.config.Remember(data, md5Hex(data), h.config.Generation())
+	if got, ok := h.config.MD5(); !ok || got != md5Hex(data) {
+		h.t.Fatal("config copy not remembered")
+	}
+}
+
+func (h *harness) hasConfigCopy() bool {
+	_, ok := h.config.MD5()
+	return ok
+}
+
+func configB0() frame.Frame {
+	return frame.Frame{Type: frame.TypeFileStart, Payload: []byte("download " + configPath + "\n")}
+}
+
+func TestConfigPullDoesNotRefuseFollowingLines(t *testing.T) {
+	// Each machine packet takes this long, so the pull lasts over a second.
+	h := newHarness(t, fakemachine.Options{Files: map[string][]byte{configPath: configData}, PacketDelay: 10 * time.Millisecond})
+	c := h.dial()
+	c.Send(configB0())
+	c.Expect(t, isType(frame.TypeFileMD5), eventually)
+	// Community sends its next lines right behind the B5.
+	c.Send(frame.Frame{Type: frame.TypeFileCancel})
+	c.Send(a2("time"))
+	c.Expect(t, textPrefix("time = "), eventually)
+	if !h.hasConfigCopy() {
+		t.Fatal("the pull remembered nothing")
+	}
+	if i, j := h.index(isA2("time")), h.index(isType(frame.TypeFileEnd)); i < j {
+		t.Fatalf("time reached the fake at %d, before the pull's B4 at %d", i, j)
+	}
+	c.NoFrame(t, textPrefix("error: Machine is busy."), silence)
+	c.NoFrame(t, textPrefix("Info: download success"), silence)
+}
+
+func TestConfigFallbackWhenMachineBusy(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Files: map[string][]byte{configPath: configData}})
+	h.rememberConfig(configData)
+	h.m.SetState("Run")
+	c := h.dial()
+	got, err := c.Download(configPath)
+	if err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	if !bytes.Equal(got, configData) {
+		t.Fatalf("fallback served %d bytes, want the %d remembered", len(got), len(configData))
+	}
+	if n := h.received(isType(frame.TypeFileStart)); n != 1 {
+		t.Fatalf("fake got %d B0, want the download relayed first", n)
+	}
+	c.Expect(t, textPrefix("Info: download success: /sd/config.txt."), eventually)
+	c.NoFrame(t, textPrefix("error: Machine is busy."), silence)
+}
+
+func TestConfigFallbackDuringOtherTransfer(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Files: map[string][]byte{configPath: configData}})
+	h.rememberConfig(configData)
+	c := h.dial()
+	s, err := h.link.Open(context.Background(), 999)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close(false)
+	got, err := c.Download(configPath)
+	if err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	if !bytes.Equal(got, configData) {
+		t.Fatalf("fallback served %d bytes, want the %d remembered", len(got), len(configData))
+	}
+	c.NoFrame(t, textPrefix("error: Machine is busy."), silence)
+}
+
+func TestConfigMissingFileNotMasked(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	h.rememberConfig(configData)
+	c := h.dial()
+	if _, err := c.Download(configPath); !errors.Is(err, itest.ErrCancelled) {
+		t.Fatalf("Download of a missing file = %v, want B5 before any B1", err)
+	}
+	c.Expect(t, textPrefix("Error: failed to open file [/sd/config.txt]!"), eventually)
+}
+
+func TestConfigNoCopyStillRefused(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Files: map[string][]byte{configPath: configData}})
+	h.m.SetState("Run")
+	c := h.dial()
+	if _, err := c.Download(configPath); !errors.Is(err, itest.ErrCancelled) {
+		t.Fatalf("Download while running = %v, want B5", err)
+	}
+	c.Expect(t, textPrefix("error: Machine is busy."), eventually)
+	c.NoFrame(t, textPrefix("error: Machine is busy."), silence)
+}
+
+func TestConfigRefusalSetsNoFollowUp(t *testing.T) {
+	for name, isCopyHeld := range map[string]bool{"refused": false, "served from copy": true} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, fakemachine.Options{Files: map[string][]byte{configPath: configData}})
+			if isCopyHeld {
+				h.rememberConfig(configData)
+			}
+			h.m.SetState("Run")
+			a := h.dial()
+			b := h.dial()
+			_, err := a.Download(configPath)
+			if isCopyHeld != (err == nil) {
+				t.Fatalf("Download = %v", err)
+			}
+			time.Sleep(followUpSettle)
+			h.m.Emit(frame.Text("Info: unrelated\r\n"))
+			a.Expect(t, textPrefix("Info: unrelated"), eventually)
+			b.Expect(t, textPrefix("Info: unrelated"), eventually)
+		})
+	}
+}
+
+func TestConfigCopyFollowsChangedFile(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Files: map[string][]byte{configPath: configData}})
+	c := h.dial()
+	if _, err := c.Download(configPath); err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	changed := append(bytes.Clone(configData), "sd.extra 1\n"...)
+	h.m.SetFile(configPath, changed)
+	got, err := c.Download(configPath)
+	if err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	if !bytes.Equal(got, changed) {
+		t.Fatal("second download did not return the changed file")
+	}
+	if md5, _ := h.config.MD5(); md5 != md5Hex(changed) {
+		t.Fatalf("copy MD5 %s, want the changed file's %s", md5, md5Hex(changed))
+	}
+}
+
+func TestConfigForgetOnConfigSet(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	h.rememberConfig(configData)
+	c := h.dial()
+	c.Send(a2("config-set sd a b"))
+	c.Expect(t, textPrefix("sd: a has been set to b"), eventually)
+	if h.hasConfigCopy() {
+		t.Fatal("copy kept after config-set")
+	}
+}
+
+func TestConfigForgottenAfterQueuedConfigSetRuns(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Files: map[string][]byte{configPath: configData}})
+	a := h.dial()
+	b := h.dial()
+	a.Send(a2(slowLine))
+	h.waitFor("slow line at the fake", func() bool { return h.received(isA2(slowLine)) == 1 })
+	b.Send(a2("config-set sd a b"))
+	// Lets the server queue B's line before A's download asks for the link.
+	time.Sleep(100 * time.Millisecond)
+	// The link goes to the waiting download before the queued line, so the
+	// download sees the file as it was before config-set.
+	if _, err := a.Download(configPath); err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	b.Expect(t, textPrefix("sd: a has been set to b"), eventually)
+	isConfigSet := func(f frame.Frame) bool {
+		return f.Type == frame.TypeCtrlMulti && strings.HasPrefix(string(f.Payload), "config-set sd a b\n")
+	}
+	if i, j := h.index(isType(frame.TypeFileStart)), h.index(isConfigSet); i < 0 || j < 0 || i > j {
+		t.Fatalf("download B0 reached the fake at %d, after config-set at %d", i, j)
+	}
+	h.waitFor("copy forgotten", func() bool { return !h.hasConfigCopy() })
+}
+
+func TestConfigKeptOnOtherLines(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	h.rememberConfig(configData)
+	c := h.dial()
+	c.Send(a2("G0 X1"))
+	c.Expect(t, textPrefix("ok"), eventually)
+	if !h.hasConfigCopy() {
+		t.Fatal("copy forgotten after an unrelated line")
+	}
+}
+
+func TestConfigForgetOnLzUpload(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	h.rememberConfig(configData)
+	c := h.dial()
+	if err := c.Upload(configPath+".lz", []byte("sd.new 1\n")); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	if h.hasConfigCopy() {
+		t.Fatal("copy kept after a config.txt.lz upload")
+	}
 }

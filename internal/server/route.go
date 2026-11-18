@@ -2,10 +2,12 @@ package server
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/V2arK/carvera-gateway/internal/files"
 	"github.com/V2arK/carvera-gateway/internal/frame"
 	"github.com/V2arK/carvera-gateway/internal/proto"
 )
@@ -81,7 +83,17 @@ func (s *Server) routeA2(c *client, payload []byte) {
 		s.link.Priority(c.id, text)
 		return
 	}
-	s.link.Submit(c.id, text)
+	done := s.link.Submit(c.id, text)
+	if files.ForgetsConfig(text) {
+		s.config.Forget()
+		// A config download granted the link before this line runs would
+		// remember the old file under the new generation; forgetting again
+		// once the line has ended drops it.
+		go func() {
+			<-done
+			s.config.Forget()
+		}()
+	}
 }
 
 // routeTransfer feeds c's current transfer, or starts one on B0. B-frames
@@ -147,9 +159,22 @@ func (s *Server) runTransfer(ctx context.Context, c *client, x *transfer, b0 fra
 	var isStarted bool
 	var err error
 	// Upload also refuses a malformed B0 to the client.
-	if op, _, _ := proto.ParseB0(b0.Payload); op == opDownload {
+	switch op, path, _ := proto.ParseB0(b0.Payload); {
+	case op == opDownload:
 		isStarted, err = s.relay.Download(ctx, c.id, x, b0)
-	} else {
+		if errors.Is(err, files.ErrRefused) {
+			// The firmware prints nothing more about a refused transfer, so
+			// no follow-up route either way.
+			s.serveConfigCopy(ctx, c, x)
+			return
+		}
+	case files.IsConfigPath(path, true):
+		// Dropped again when the upload ends: the firmware writes
+		// config.txt only as it decompresses, after its B4.
+		s.config.Forget()
+		isStarted, err = s.relay.Upload(ctx, c.id, x, b0)
+		s.config.Forget()
+	default:
 		isStarted, err = s.relay.Upload(ctx, c.id, x, b0)
 	}
 	if err != nil {
@@ -164,5 +189,18 @@ func (s *Server) runTransfer(ctx context.Context, c *client, x *transfer, b0 fra
 	defer c.mu.Unlock()
 	if !c.isClosed {
 		s.link.FollowUp(c.id, transferFollowQuiet)
+	}
+}
+
+// serveConfigCopy answers a refused config download from the copy, or with
+// the busy refusal the client would have got without one.
+func (s *Server) serveConfigCopy(ctx context.Context, c *client, x *transfer) {
+	served, err := s.config.Serve(ctx, x)
+	switch {
+	case err != nil:
+		c.log.Warn("serving config copy failed", "err", err)
+	case !served:
+		c.log.Info("config download refused: machine busy and no copy held")
+		files.RefuseBusy(x, c.log)
 	}
 }

@@ -32,6 +32,7 @@ Tests: `go test -race ./... && go vet ./...`
 | `-name` | `Carvera Air (Pi)` | Name advertised on UDP 3333 |
 | `-pace` | `5ms` | Gap after every frame written to the machine |
 | `-log-level` | `info` | `debug`, `info`, `warn` or `error` |
+| `-state-dir` | `/var/lib/carvera-gateway` | Where the `config.txt` fallback copy is kept (the unit's `StateDirectory`); if unusable, the copy is kept in memory only |
 
 To change flags for the service, run `sudo systemctl edit carvera-gateway` and override
 `ExecStart` (an empty `ExecStart=` line first, then the new command).
@@ -84,3 +85,10 @@ Before enabling the service, in order:
 - During a transfer the machine is deaf; a halt first cancels the transfer. Other lines
   sent while a transfer runs are refused with `error: Machine is busy.`; send them again
   when it ends.
+- Every controller downloads `/sd/config.txt` when it connects, and the firmware refuses
+  downloads while the machine moves. The gateway remembers the file from the last download
+  it relayed and serves that copy only when a config download would otherwise be refused
+  (during a job, or while another transfer runs). The copy is dropped on `config-set`,
+  `config-restore`, `enable_4th_hd`, `disable_4th_hd`, an `mv`/`rm` of `config.txt` and a
+  `config.txt` upload sent through the gateway; an edit made any other way (e.g. directly
+  on the SD card) is noticed at the next relayed download.

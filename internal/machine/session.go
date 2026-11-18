@@ -40,6 +40,10 @@ type Session struct {
 	// or B5: the firmware has left the transfer and only closing text is
 	// still relayed, so lines may queue again.
 	isMachineDone bool
+	// isQueueAllowed is set, on the Run goroutine, for a session that is
+	// known to end within seconds (a config.txt download the gateway may
+	// finish on its own), so lines queue behind it instead of being refused.
+	isQueueAllowed bool
 }
 
 type openReq struct {
@@ -205,6 +209,12 @@ func (s *Session) Recv(timeout time.Duration) (frame.Frame, error) {
 
 // Done closes when the session ends, including when the link takes it back.
 func (s *Session) Done() <-chan struct{} { return s.done }
+
+// AllowQueue lets lines queue while the session runs, as they do once the
+// machine has ended a transfer.
+func (s *Session) AllowQueue() {
+	s.l.do(func() { s.isQueueAllowed = true })
+}
 
 // Close releases the link. With cancelMachine the link first writes B5 and
 // waits for the firmware to leave the transfer. After the link has

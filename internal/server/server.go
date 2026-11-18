@@ -19,11 +19,12 @@ import (
 
 // Server implements machine.Sink for the connected clients.
 type Server struct {
-	link  *machine.Link
-	relay *files.Relay
-	cache *status.Cache
-	cfg   machine.Config
-	log   *slog.Logger
+	link   *machine.Link
+	relay  *files.Relay
+	config *files.ConfigCopy
+	cache  *status.Cache
+	cfg    machine.Config
+	log    *slog.Logger
 	// writeTimeout is clientWriteTimeout; tests shorten it.
 	writeTimeout time.Duration
 
@@ -34,10 +35,11 @@ type Server struct {
 }
 
 // New builds a Server. Pass it to link.SetSink before the link runs.
-func New(link *machine.Link, relay *files.Relay, cache *status.Cache, cfg machine.Config, log *slog.Logger) *Server {
+func New(link *machine.Link, relay *files.Relay, config *files.ConfigCopy, cache *status.Cache, cfg machine.Config, log *slog.Logger) *Server {
 	return &Server{
 		link:         link,
 		relay:        relay,
+		config:       config,
 		cache:        cache,
 		cfg:          cfg,
 		log:          log,
