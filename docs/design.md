@@ -416,9 +416,11 @@ machine. "Job may be active" holds when the last 81 frame carries `P:` or its st
 `Idle`, when there is no 81 younger than 1.5 s, and from the moment a `play` line is
 written (or a `Playing /` text is seen) until an 81 answering a `?` written after that
 moment shows `Idle` without `P:` (the first 81 after `play` can be up to 200 ms away, and
-the patched app downloads the announced file at once). In that case the download it is served from a stored copy if one exists,
+the patched app downloads the announced file at once). In that case the download
 is served from a stored copy if one exists, otherwise refused at once with B5 +
-`error: Machine is busy.\r\n`.
+`error: Machine is busy.\r\n`. Status polls stop during a transfer session, so a
+download that arrives straight after a long transfer is refused as busy until the next
+81 arrives (about 200 ms later); the client's retry then goes through.
 
 ### Files uploaded through the gateway
 An app that did not start a job has no copy of the playing file, so it cannot show the
