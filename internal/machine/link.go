@@ -99,7 +99,8 @@ type Sink interface {
 
 // Link is the single owner of the serial port. All mutable state below the
 // marker is touched only by the Run goroutine; public methods hand closures
-// to it, so no locks are needed and the write order is the execution order.
+// to it, so no locks are needed. Closures run in the order they are taken;
+// the frames they queue are written when the gate (gate.go) allows.
 type Link struct {
 	open  Opener
 	cfg   Config
@@ -135,6 +136,10 @@ type Link struct {
 	// lineHold is when the line or B0 that an out-of-band frame held may go;
 	// zero until a line is otherwise ready to be written.
 	lineHold time.Time
+	// isStatusLost is set when an unanswered `?` expired, and statusResync
+	// is when lines may go again after the next status reply.
+	isStatusLost bool
+	statusResync time.Time
 	// quietUntil holds every write after a B5 while the firmware leaves its
 	// transfer; sessionEnded starts the after-session gap.
 	quietUntil   time.Time
@@ -369,6 +374,7 @@ func (l *Link) closeConn() {
 	// Nothing written to the old port is still owed an answer, and nothing
 	// waiting for the gate can go out on it.
 	l.unanswered = nil
+	l.isStatusLost = false
 	l.poll = pollState{}
 	l.oob = nil
 	l.failSessionWrites()
@@ -459,12 +465,15 @@ func (l *Link) route(it frame.Item) {
 	f := *it.Frame
 	if f.Type == frame.TypeStatus {
 		l.cache.Set(f.Payload, now)
+		l.noteStatusAfterLoss(now)
 		l.checkHaltStatus(now)
 		return
 	}
 	if f.Type == frame.TypeText {
 		l.confirmPriority(f.Payload)
-		if proto.IsHaltConfirmation(f.Payload) {
+		// Halt text before this halt's 0x18 went out (another client's
+		// earlier halt, or a late one) says nothing about it.
+		if proto.IsHaltConfirmation(f.Payload) && l.halt != nil && l.halt.isSent {
 			l.confirmHalt("halt text")
 		}
 	}

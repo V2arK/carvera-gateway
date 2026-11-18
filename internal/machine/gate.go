@@ -74,11 +74,29 @@ func (l *Link) pollTick() {
 	}
 }
 
+// statusResyncGap is how long lines wait after the first status reply that
+// follows a lost one: the firmware's parser waits up to 100 ms for the tail
+// of a truncated frame and swallows whatever arrives meanwhile.
+const statusResyncGap = 100 * time.Millisecond
+
 // expireStatus forgets a `?` unanswered for StatusAnswerExpiry: the query or
-// its reply was lost, and waiting longer would hold every write.
+// its reply was lost, and waiting longer would hold polls and out-of-band
+// frames. Lines stay held until a reply shows the firmware reads again.
 func (l *Link) expireStatus(now time.Time) {
 	if l.unanswered != nil && now.Sub(l.unanswered.at) >= l.cfg.StatusAnswerExpiry {
 		l.unanswered = nil
+		l.isStatusLost = true
+	}
+}
+
+// noteStatusAfterLoss lets lines go again statusResyncGap after the first
+// reply that follows an expired `?`. A firmware deaf for longer than the
+// expiry (a long handler) may hold the expired `?` and the next one in its
+// FIFO, the second truncated, and its parser then swallows the next frame.
+func (l *Link) noteStatusAfterLoss(now time.Time) {
+	if l.isStatusLost {
+		l.isStatusLost = false
+		l.statusResync = now.Add(statusResyncGap)
 	}
 }
 
@@ -121,17 +139,25 @@ func (l *Link) writeNext(now time.Time) bool {
 	// A line or a B0 makes the firmware print, so it waits for the pending
 	// status reply, the transaction before it, and the text the firmware
 	// prints after a transfer.
-	isOpenWaiting := l.pendingOpen != nil && l.halt == nil
+	// A grant also waits out a pending priority re-send, which must not land
+	// inside the transfer.
+	isOpenWaiting := l.pendingOpen != nil && l.halt == nil && l.pendingPriority == nil
 	if !isOpenWaiting && len(l.queue) == 0 {
-		l.lineHold = time.Time{}
+		// A priority line's hold outlives an empty queue: the line queued
+		// next still meets its handler.
+		if !l.lineHold.After(now) {
+			l.lineHold = time.Time{}
+		}
 		return false
 	}
-	if l.cur != nil || l.unanswered != nil || now.Before(l.sessionEnded.Add(l.cfg.AfterSessionGap)) {
+	if l.cur != nil || l.unanswered != nil || now.Before(l.sessionEnded.Add(l.cfg.AfterSessionGap)) ||
+		l.isStatusLost || now.Before(l.statusResync) {
 		return false
 	}
 	// It also waits for an out-of-band frame's handler, which may still be
 	// busy or printing (abort's reply). The hold counts from the first such
-	// frame, like a poll's deferral, so a keepalive stream cannot starve it.
+	// frame, like a poll's deferral, so a keepalive stream cannot starve it;
+	// a priority line restarts it when written (queuePriority).
 	if l.lineHold.IsZero() {
 		l.lineHold = l.lastOOB.Add(l.cfg.PollAfterOutOfBand)
 	}
@@ -207,7 +233,8 @@ func (l *Link) failSessionWrites() {
 
 // armGate wakes Run when a deferred write may become allowed without any
 // other event: a status expiry, an out-of-band wait ending, a poll
-// deferral, the post-cancel gap or the after-session gap.
+// deferral, the post-cancel gap, the after-session gap, the line hold or
+// the resync after a lost status reply.
 func (l *Link) armGate(now time.Time) {
 	var next time.Time
 	consider := func(t time.Time) {
@@ -229,6 +256,7 @@ func (l *Link) armGate(now time.Time) {
 		if len(l.queue) != 0 || l.pendingOpen != nil {
 			consider(l.sessionEnded.Add(l.cfg.AfterSessionGap))
 			consider(l.lineHold)
+			consider(l.statusResync)
 		}
 	}
 	if next.IsZero() {

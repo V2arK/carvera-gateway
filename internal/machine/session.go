@@ -65,8 +65,9 @@ func (r *openReq) finish(s *Session, err error) {
 }
 
 // Open lends the link to clientID for a transfer. It returns ErrBusy at once
-// if another session exists, a halt is being confirmed, or a blocking
-// (120 s) command is in flight, and after 5 s if the link stays busy.
+// if another session exists, a halt is being confirmed, a priority line is
+// still being re-sent, or a blocking (120 s) command is in flight, and after
+// 5 s if the link stays busy.
 func (l *Link) Open(ctx context.Context, clientID uint64) (*Session, error) {
 	req := &openReq{client: clientID, reply: make(chan openResult, 1)}
 	if !l.post(l.reqs, func() { l.requestOpen(req) }) {
@@ -84,7 +85,8 @@ func (l *Link) Open(ctx context.Context, clientID uint64) (*Session, error) {
 }
 
 func (l *Link) requestOpen(req *openReq) {
-	if l.session != nil || l.pendingOpen != nil || l.halt != nil ||
+	// A pending priority re-send would land inside the transfer.
+	if l.session != nil || l.pendingOpen != nil || l.halt != nil || l.pendingPriority != nil ||
 		(l.cur != nil && l.cur.rule.Limit == proto.LongLimit) {
 		req.finish(nil, ErrBusy)
 		return

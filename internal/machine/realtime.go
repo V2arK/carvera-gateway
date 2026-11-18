@@ -224,13 +224,22 @@ func (l *Link) priority(clientID uint64, text string) {
 
 // queuePriority hands one write of p to the gate. A re-send no longer
 // wanted when the gate opens (confirmed, superseded, or dropped by play) is
-// not written; the first write always is.
+// not written; the first write always is. Every write restarts the line
+// hold, counted from the later of the write and the hold so far: the
+// firmware runs back-to-back priority lines one after another, each busy
+// with its handler and reply, so a line or B0 written 40 ms after only the
+// last write still lands while the firmware is deaf.
 func (l *Link) queuePriority(p *priorityLine) {
 	l.queueOOB(&oobFrame{
 		f:       frame.Frame{Type: frame.TypeCtrlMulti, Payload: []byte(p.text)},
 		isStale: func() bool { return p.writes > 0 && l.pendingPriority != p },
 		sent: func() {
 			p.writes++
+			from := time.Now()
+			if l.lineHold.After(from) {
+				from = l.lineHold
+			}
+			l.lineHold = from.Add(l.cfg.PollAfterOutOfBand)
 			l.armPriority(p)
 		},
 	})
