@@ -41,6 +41,7 @@ type options struct {
 	pace     time.Duration
 	level    slog.Level
 	stateDir string
+	trace    string
 }
 
 func main() {
@@ -73,6 +74,7 @@ func parseFlags(args []string) (options, error) {
 	fs.DurationVar(&opts.pace, "pace", machine.DefaultConfig().Pace, "gap after every frame written to the machine")
 	fs.StringVar(&level, "log-level", defaultLevel, "log level: debug, info, warn or error")
 	fs.StringVar(&opts.stateDir, "state-dir", defaultStateDir, "directory for the config.txt fallback copy")
+	fs.StringVar(&opts.trace, "trace", "", "append every serial frame to this file (empty: off)")
 	if err := fs.Parse(args); err != nil {
 		return opts, err
 	}
@@ -121,6 +123,6 @@ func run(opts options, log *slog.Logger) error {
 		}
 		return port, nil
 	}
-	log.Info("gateway starting", "serial", opts.serial, "baud", opts.baud, "listen", ln.Addr().String(), "name", opts.name, "pace", opts.pace, "state_dir", opts.stateDir)
-	return gateway.Run(ctx, gateway.Config{Name: opts.name, Port: port, Advertise: true, StateDir: opts.stateDir, Link: cfg}, open, ln, log)
+	log.Info("gateway starting", "serial", opts.serial, "baud", opts.baud, "listen", ln.Addr().String(), "name", opts.name, "pace", opts.pace, "state_dir", opts.stateDir, "trace", opts.trace)
+	return gateway.Run(ctx, gateway.Config{Name: opts.name, Port: port, Advertise: true, StateDir: opts.stateDir, TracePath: opts.trace, Link: cfg}, open, ln, log)
 }

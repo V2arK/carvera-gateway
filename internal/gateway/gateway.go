@@ -15,6 +15,7 @@ import (
 	"github.com/V2arK/carvera-gateway/internal/machine"
 	"github.com/V2arK/carvera-gateway/internal/server"
 	"github.com/V2arK/carvera-gateway/internal/status"
+	"github.com/V2arK/carvera-gateway/internal/trace"
 )
 
 // advertiseEvery matches the machine's own broadcast interval, so the apps'
@@ -32,13 +33,22 @@ type Config struct {
 	// StateDir holds the config.txt fallback copy; if it cannot be used
 	// the copy is kept in memory only.
 	StateDir string
-	Link     machine.Config
+	// TracePath is the serial trace file; empty turns the trace off.
+	TracePath string
+	Link      machine.Config
 }
 
 // Run serves clients on ln through the serial port from open until ctx
 // ends, and returns once every component has stopped. If a component fails
 // or stops on its own, the others are stopped and its error is returned.
 func Run(ctx context.Context, cfg Config, open machine.Opener, ln net.Listener, log *slog.Logger) error {
+	tracer, err := trace.Open(cfg.TracePath, log.With("component", "trace"))
+	if err != nil {
+		return err
+	}
+	// Closed after wg.Wait, once the link has written its last frame.
+	defer tracer.Close()
+	cfg.Link.Tracer = tracer
 	cache := &status.Cache{}
 	// The server is the link's sink but needs the link first.
 	link := machine.New(open, cfg.Link, cache, nil, log.With("component", "link"))

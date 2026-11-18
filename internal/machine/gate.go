@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/V2arK/carvera-gateway/internal/frame"
+	"github.com/V2arK/carvera-gateway/internal/trace"
 )
 
 // The write gate keeps at most one unconsumed frame at the machine
@@ -197,7 +198,7 @@ func (l *Link) writeOOB(i int) bool {
 		l.log.Debug("out-of-band frame written before the pending status reply",
 			"type", o.f.Type, "waited", time.Since(o.queued))
 	}
-	if l.write(o.f) {
+	if l.write(o.f, oobOrigin(o.origin)) {
 		l.lastOOB = time.Now()
 		if o.sent != nil {
 			o.sent()
@@ -232,7 +233,7 @@ func (l *Link) logOrigin(o *oobFrame) {
 
 func (l *Link) writePoll() bool {
 	l.poll = pollState{}
-	if l.write(frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{'?'}}) {
+	if l.write(frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{'?'}}, trace.OriginGateway) {
 		l.unanswered = &pollRecord{seq: l.wseq, at: time.Now()}
 	}
 	return true
@@ -247,7 +248,7 @@ func (l *Link) writeSession() bool {
 	w := l.sessionOut[0]
 	l.sessionOut[0] = nil
 	l.sessionOut = l.sessionOut[1:]
-	if w.s != l.session || !l.write(w.f) {
+	if w.s != l.session || !l.write(w.f, clientOrigin(w.s.owner)) {
 		w.result <- ErrCancelled
 		return true
 	}

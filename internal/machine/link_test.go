@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -17,6 +19,7 @@ import (
 	"github.com/V2arK/carvera-gateway/internal/fakemachine"
 	"github.com/V2arK/carvera-gateway/internal/frame"
 	"github.com/V2arK/carvera-gateway/internal/status"
+	"github.com/V2arK/carvera-gateway/internal/trace"
 )
 
 const (
@@ -1544,4 +1547,46 @@ func TestClientCancelledTransferB5LogsItsClient(t *testing.T) {
 	h.waitFor(eventually, "B5 origin log", func() bool {
 		return slices.ContainsFunc(h.originLog(), func(r originRecord) bool { return r.kind == kindB5 && r.client == 4 && r.origin == "" })
 	})
+}
+
+func TestTraceRecordsSubmitAndReplyInOrderWithClientID(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "trace.log")
+	tr, err := trace.Open(path, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness(t, fakemachine.Options{}, func(c *Config) { c.Tracer = tr; c.Poll = 10 * time.Millisecond })
+	h.waitClosed(h.link.Submit(7, "version"), eventually, "version")
+	h.waitFor(eventually, "a poll", func() bool {
+		_, ok := h.cache.Last()
+		return ok
+	})
+	h.stop()
+	tr.Close()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sent, reply, polls int
+	for i, l := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		f := strings.Fields(l)
+		if len(f) < 4 {
+			t.Fatalf("line %d malformed: %q", i, l)
+		}
+		switch {
+		case f[1] == ">" && f[2] == "7" && f[3] == "A2" && strings.Contains(l, `version`):
+			if reply != 0 {
+				t.Fatalf("reply traced before the request: %q", l)
+			}
+			sent++
+		case f[1] == "<" && f[2] == "machine" && f[3] == "90" && sent == 1:
+			reply++
+		case f[1] == ">" && f[2] == "gateway" && f[3] == "A1":
+			polls++
+		}
+	}
+	if sent != 1 || reply == 0 || polls == 0 {
+		t.Fatalf("sent=%d reply=%d polls=%d in trace:\n%s", sent, reply, polls, data)
+	}
 }

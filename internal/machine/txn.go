@@ -245,7 +245,7 @@ func (l *Link) start(t *txn) {
 		payload += "\n" + proto.MarkerLine(t.marker)
 	}
 	l.cur = t
-	if !l.writeLine(payload) {
+	if !l.writeLine(payload, clientOrigin(t.client)) {
 		return
 	}
 	t.seq = l.wseq

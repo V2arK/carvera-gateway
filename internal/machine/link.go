@@ -8,6 +8,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/V2arK/carvera-gateway/internal/frame"
 	"github.com/V2arK/carvera-gateway/internal/proto"
 	"github.com/V2arK/carvera-gateway/internal/status"
+	"github.com/V2arK/carvera-gateway/internal/trace"
 )
 
 const (
@@ -70,6 +72,9 @@ type Config struct {
 	// QueueMaxWait is how long a line may wait in the queue before it is
 	// refused; time behind a blocking (120 s) command does not count.
 	QueueMaxWait time.Duration
+	// Tracer records every frame written to or read from the port; nil
+	// turns the serial trace off.
+	Tracer *trace.Tracer
 }
 
 // DefaultConfig returns the timings from the design.
@@ -300,7 +305,7 @@ func (l *Link) tryOpen() {
 	// ignored otherwise; write holds the next frame for the gap the firmware
 	// needs to leave it. Nothing is unanswered on a fresh port, so the gate
 	// lets the B5 out at once. A failed write has already lost the port again.
-	if !l.write(frame.Frame{Type: frame.TypeFileCancel}) {
+	if !l.write(frame.Frame{Type: frame.TypeFileCancel}, trace.OriginGateway) {
 		return
 	}
 	l.lastOOB = time.Now()
@@ -333,6 +338,7 @@ func (c *conn) read() {
 
 func (l *Link) handleRead(ev readEvent) {
 	for _, it := range ev.items {
+		l.traceRead(it)
 		l.route(it)
 	}
 	if ev.err != nil {
@@ -364,7 +370,9 @@ func (l *Link) abandonTransfer() {
 	if d := time.Until(l.nextWrite); d > 0 {
 		time.Sleep(d)
 	}
-	if _, err := l.conn.port.Write(frame.Encode(frame.Frame{Type: frame.TypeFileCancel})); err != nil {
+	cancel := frame.Frame{Type: frame.TypeFileCancel}
+	l.cfg.Tracer.Frame(trace.DirWrite, trace.OriginGateway, cancel)
+	if _, err := l.conn.port.Write(frame.Encode(cancel)); err != nil {
 		l.log.Debug("cannot cancel the transfer on a closing port", "err", err)
 	}
 }
@@ -428,9 +436,10 @@ func (l *Link) shutdown() {
 }
 
 // write sends one frame, keeping the pacing gap after the previous one. It
-// reports false when the port is down or the write failed. Only pump and
-// tryOpen call it: everything else waits for the gate.
-func (l *Link) write(f frame.Frame) bool {
+// reports false when the port is down or the write failed. origin names who
+// caused the frame in the serial trace. Only pump and tryOpen call it:
+// everything else waits for the gate.
+func (l *Link) write(f frame.Frame, origin string) bool {
 	if l.conn == nil {
 		return false
 	}
@@ -439,6 +448,7 @@ func (l *Link) write(f frame.Frame) bool {
 	}
 	_, err := l.conn.port.Write(frame.Encode(f))
 	now := time.Now()
+	l.cfg.Tracer.Frame(trace.DirWrite, origin, f)
 	l.nextWrite = now.Add(l.cfg.Pace)
 	if f.Type == frame.TypeFileCancel {
 		// The firmware needs this long to leave a transfer before it can act
@@ -453,8 +463,27 @@ func (l *Link) write(f frame.Frame) bool {
 	return true
 }
 
-func (l *Link) writeLine(text string) bool {
-	return l.write(frame.Frame{Type: frame.TypeCtrlMulti, Payload: []byte(text)})
+func (l *Link) writeLine(text, origin string) bool {
+	return l.write(frame.Frame{Type: frame.TypeCtrlMulti, Payload: []byte(text)}, origin)
+}
+
+func (l *Link) traceRead(it frame.Item) {
+	if it.Frame == nil {
+		l.cfg.Tracer.Raw(trace.DirRead, trace.OriginMachine, it.Raw)
+		return
+	}
+	l.cfg.Tracer.Frame(trace.DirRead, trace.OriginMachine, *it.Frame)
+}
+
+// clientOrigin names a client in the serial trace.
+func clientOrigin(id uint64) string { return strconv.FormatUint(id, 10) }
+
+// oobOrigin names who caused an out-of-band frame in the serial trace.
+func oobOrigin(o *Origin) string {
+	if o == nil {
+		return trace.OriginGateway
+	}
+	return clientOrigin(o.Client)
 }
 
 // route sends one machine item to wherever it belongs.

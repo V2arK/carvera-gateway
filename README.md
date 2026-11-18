@@ -32,6 +32,7 @@ Tests: `go test -race ./... && go vet ./...`
 | `-name` | `Carvera Air (Pi)` | Name advertised on UDP 3333 |
 | `-pace` | `5ms` | Gap after every frame written to the machine |
 | `-log-level` | `info` | `debug`, `info`, `warn` or `error` |
+| `-trace` | empty (off) | Append one line per frame written to or read from the machine to this file (mode 0600, rotates at 50 MiB keeping one `.1` file) |
 | `-state-dir` | `/var/lib/carvera-gateway` | Where the `config.txt` fallback copy is kept (the unit's `StateDirectory`); if unusable, the copy is kept in memory only |
 
 To change flags for the service, run `sudo systemctl edit carvera-gateway` and override
