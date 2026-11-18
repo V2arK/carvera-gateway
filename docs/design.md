@@ -124,7 +124,7 @@ Protocol details, with sources, are in [protocol.md](protocol.md). The load-bear
     keepalive bytes cannot starve lines. A priority line restarts the hold each time it
     is written, counted from the later of the write and the hold still running: the
     firmware runs back-to-back priority lines one after another, each busy with its
-    handler and reply (they are re-sent at most every 500 ms, so they cannot starve
+    handler and reply (they are re-sent at most every 2.5 s, so they cannot starve
     lines). After an unanswered `?`
     expires, lines and B0 also wait until the next 81 arrives plus 100 ms: a firmware
     deaf for longer than the expiry may hold that `?` and a truncated next one in its
@@ -269,7 +269,8 @@ Protocol details, with sources, are in [protocol.md](protocol.md). The load-bear
 Transfers are relayed while they happen; nothing is buffered beyond one client packet.
 Only one transfer runs at a time. A client sending B0 while another transfer runs, or
 while a 120 s-limit command is in flight, or while a priority line is still being re-sent
-(the re-send must not land inside the transfer), or when the link cannot be had within
+(the re-send must not land inside the transfer; up to about 5 s after a Pause/Stop
+press), or when the link cannot be had within
 5 s, gets
 B5 and 90 `error: Machine is busy.\r\n`. Each transfer runs in its own goroutine, fed with
 the client's B-frames by the connection's read loop (which keeps routing `?` and realtime).
@@ -367,56 +368,100 @@ reply, an 82 frame `{S:..|L:..|V:..|F:..|G:..|T:..|C:..|E:..|P:..|I:..}`
 its diagnose popup is open, so a switch changed from one device stays stale on the
 others. The gateway keeps one copy and shares it.
 
-- Cache: the last 82 wire frame, its arrival time and a "dirty" flag. A machine 82 frame
-  never goes to clients directly; it updates the cache and answers waiting clients.
-- One read at a time: the gateway sends `diagnose` itself as an internal transaction
-  (client id 0, never refused as busy, not counted toward any client's queue limit), only
-  when the queue is empty and no session, halt loop or pending priority re-send exists,
-  with a 500 ms limit. A late 82 (after that limit) still updates the cache.
-- Client `diagnose`: answered at once from the cache if it is clean and younger than
-  400 ms; otherwise the client waits for the next gateway read (started as soon as allowed)
-  and gets that reply. Several clients waiting share one read. During a transfer session
-  or with no reply within 2 s, the client gets the last cached frame if one exists.
-- Dirty triggers (each schedules a read after a 150 ms debounce, at most one read per
-  500 ms):
-  - the end of any client line whose G-code words or command (scanned like the blocking
-    words) include M3, M4, M5, M7, M9, M321–M325, M331, M332, M490–M499, M6, M801–M862,
-    `$X`, `M999`, `play`, `abort`, `suspend`, `resume`;
-  - a halt or priority-line confirmation, a session end, a link reopen;
-  - a change between consecutive 81 status frames in: state name, `H:` present or not,
-    spindle target zero or not, tool number, `L:` fields, vacuum/ext-out mode flags.
-- Slow refresh: a read every 10 s while at least one client is connected and no session
-  runs, to catch changes without a command (temperature-driven fan, physical inputs).
-- Push (flag `-sync-clients`, default off): after each read, a client whose last received
-  82 differs from the new one in any field except `RSSI` gets the new frame unsolicited.
-  Stock Community Controller logs unsolicited diagnose lines to its MDI instead of parsing
-  them, so the flag is meant for the patched app (see Controller patch); the official app
-  parses every diagnose line.
+- Cache: the last 82 wire frame, its arrival time, and a dirty flag set at the moment of
+  any trigger below. A read clears it only if the read was written after the latest
+  trigger. A machine 82 frame never goes to clients directly; it updates the cache (also
+  when it arrives late, or during a session) and answers waiting clients.
+- One outstanding read: the gateway writes `diagnose` itself as an internal transaction
+  (client id 0, never refused as busy, outside every client's queue limits), only when no
+  client line is queued, no session, halt loop or pending priority re-send exists, and no
+  earlier gateway `diagnose` is still unanswered. A read that gets no 82 within 500 ms ends
+  as a transaction (the queue moves on) but stays outstanding: no further `diagnose` is
+  written until its 82 arrives, the link reopens, a halt is confirmed, or 60 s pass. The
+  firmware keeps unrun console lines in a 255-byte ring and drops new ones when it is full
+  (`SerialConsole.cpp:196-202`), and it runs no console lines during a G4 dwell, `$H`, a
+  tool change or probing, so stacked reads would push out `abort`/`suspend`.
+- Client `diagnose`: one pending request per client; a duplicate while one is pending is
+  dropped without reply (Community parses exactly one 82 per request and logs any extra,
+  `Controller.py:2064-2069`). The request is answered only after every line that client
+  sent before it has ended, so the reply includes the client's own switch changes. It is
+  answered from the cache if the cache is clean, otherwise with the next read's reply;
+  during a transfer session, or if no reply comes within 2 s, with the last cached frame
+  (no reply if there is none).
+- With `-sync-clients` off (default) the gateway reads only for client requests. With it
+  on, it also reads when dirty and on a slow refresh, and pushes:
+  - Triggers: the end of any client line with an M or S word, `$H`, `G38.*`, `$X`,
+    `M999`, `play`, `abort`, `suspend`, `resume`; a halt or priority-line confirmation;
+    a session end; a link reopen; a change between consecutive 81 frames in state name,
+    `H:` present or not, spindle target zero or not, tool number, `L:` fields,
+    vacuum/ext-out mode flags. A triggered read waits 150 ms after the trigger.
+  - Slow refresh: every 10 s while at least one client is connected and no session runs.
+  - While the last 81 frame carries `P:` (a job is playing) only the slow refresh and
+    client requests read.
+  - Push: after each read, a client whose last received 82 differs from the new one in any
+    field except `RSSI` gets the new frame unsolicited. Stock Community Controller logs
+    unsolicited diagnose lines instead of parsing them, so the flag is meant for the
+    patched app (see "Controller patch"); the official app parses every diagnose line.
+
+### Downloads while a job runs
+The firmware's only download check is an idle motion queue (`Player.cpp:1515`), which is
+true at moments inside a job (hardware: status `Idle` with `P:` during a job). An accepted
+download leaves the firmware deaf to new G-code and to halt for the whole transfer, and a
+refused one still blocks it for 1 s (`safe_delay_ms(1000)`, `Player.cpp:1515-1527`).
+So while the last 81 frame carries `P:` or its state is not `Idle`, no download (config or
+otherwise) is relayed to the machine: it is served from a stored copy if one exists,
+otherwise refused at once with B5 + `error: Machine is busy.\r\n`.
 
 ### Files uploaded through the gateway
-The firmware refuses downloads while it moves, and an app that did not start a job has no
-copy of the playing file, so it cannot show the job's G-code or follow its progress.
+An app that did not start a job has no copy of the playing file, so it cannot show the
+job's G-code or follow its progress, and the machine cannot be asked for it while it runs.
 
-- Keep: every upload that completes through the gateway (machine B4) is stored under
-  `<state dir>/files/` with its remote path, the client's B1 MD5 and the bytes exactly as
-  uploaded (the `.lz` form when the client compressed it, which is also what the firmware
-  serves for that path). Total size is capped at 200 MiB, oldest evicted first; a file
-  larger than the cap is not kept. Writes are atomic like the config copy.
-- Serve: a client `download` of a path whose stored upload path is the same path or the
-  same path plus `.lz` is relayed normally first; on a refusal (gateway busy, or machine
-  B5 + `error: Machine is busy.` before B1) it is served from the stored copy with the
-  stored MD5, like the config fallback.
-- Forget: an `mv`/`rm` line naming the path drops its copy; a new upload of the same path
-  replaces it.
-- Playing announcement (flag `-sync-clients`): when a `play <path>` line's output contains
-  the firmware's `Playing <path>` text, that 90 frame is also sent to every other client.
-  The patched app uses it to open that file (downloading it, which the gateway serves from
-  its copy while the machine moves).
+- Keep: while an upload is relayed, its bytes are written by offset (clients seek) into a
+  temp file under `<state dir>/files/`. When the machine confirms with
+  `Info: upload success` (decompression of `.lz` runs after B4 and can fail,
+  `Player.cpp:1446-1455`), the temp file is renamed into place with an index record:
+  normalised remote path, the client's B1 MD5 (the MD5 of the uncompressed file, which the
+  firmware also stores and serves, `Player.cpp:1186-1190,1531-1541`), and a SHA-256 of the
+  stored bytes for integrity. The stored bytes are what was uploaded (the `.lz` form when
+  the client compressed it, which is what the firmware serves for that path). Total size
+  is capped at 200 MiB, oldest evicted first; a larger file is not kept. Files are served
+  from disk, not memory. An entry whose bytes fail the SHA-256 check on load is dropped.
+- Paths: remote paths are normalised (client escapes `\x01` space, `\x02` `?`, `\x04` `!`,
+  `\x05` `~` decoded; `.lz` suffix of an upload removed) before matching.
+- Serve: a download of a stored path is relayed normally when allowed (see "Downloads
+  while a job runs"); on a refusal, or when relaying is not allowed, it is served from the
+  copy with the stored MD5, like the config fallback.
+- Forget: an upload B0 for the same path (the firmware truncates the file then); an
+  `mv`/`rm` line naming the path, or a parent directory, or any relative path with the
+  same base name; a relayed download whose machine B1 differs from the stored MD5.
+- Playing announcement (flag `-sync-clients`): when a line's output contains the
+  firmware's `Playing /<path>` text (`Player.cpp:375`; not `Playing file resumed`), the
+  gateway remembers that path while 81 frames carry `P:` and sends that 90 frame to every
+  other client, and to any client that sends its first valid frame while the job plays.
+  The patched app opens that file (its download is served from the copy).
+
+### Controller patch
+Stock Community Controller cannot follow another device (it parses a diagnose line only
+right after its own request; it never learns which file another device is playing). A
+small patch set, kept on branch `gateway-sync` of a fork of Carvera_Controller, adds two
+settings, both off by default:
+- accept unsolicited diagnose frames (`{X:` lines) and apply them through the existing
+  `updateDiagnose` path, which already ignores a switch for 2–3 s after the user's own
+  toggle;
+- follow a job started elsewhere: on `Playing /<path>` that is not the app's own selected
+  file, select that remote file and download it in the background (served by the
+  gateway's copy during the job); a failed background download writes an MDI line instead
+  of a popup.
+The patched app runs from source in a Python venv (the AppImage and macOS bundle are
+PyInstaller builds whose code cannot be patched in place).
 
 ### Serial trace
 - Flag `-trace <file>` (off by default) appends one line per frame written to or read from
   the machine: RFC 3339 nanosecond time, direction, origin (client id, `gateway` or
-  `machine`), frame type, length, and the payload as escaped text (hex for B-frame data).
+  `machine`), frame type, length, and the payload as escaped text (hex for every B-frame
+  payload). The file is created mode 0600 (it can contain config values). A slow disk never
+  blocks the link: lines go through a bounded channel and are dropped and counted when it
+  is full.
   Unframed bytes are logged as `RAW`. The file rotates at 50 MiB, keeping one old file.
   It replaces the external `socat` tap used to find the frame-loss bug.
 

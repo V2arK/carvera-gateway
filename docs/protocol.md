@@ -310,3 +310,11 @@ Captured with `socat -x -v` between the gateway and the FTDI port (gateway build
 ```
 
 The same `get wcs\necho gw0` and `version\necho gw1` payloads sent alone are answered in full, so the payload is fine and the second frame is lost. Mechanism: the firmware polls the UART only from its idle loop, one frame per pass (§1), and after reading `?` it transmits the 216-byte status reply (about 19 ms at 115200) before reading again; bytes that arrive meanwhile overflow the UART receive FIFO (I: 16 bytes on the LPC1768) and the frame is dropped silently. Rule for any host: after writing `?`, write nothing until its 81 reply has been received in full (or a short timeout passes); more generally, do not write while the machine is transmitting.
+
+### Firmware behaviour observed on hardware (2026-11-17, through the gateway with a socat trace)
+
+- During a `G4 S<n>` dwell the firmware runs no console lines: `model` sent 5 s into a 20 s dwell was answered when the dwell ended (inferred from source: the dwell loops on `ON_IDLE`, `Robot.cpp:539-556`, which receives frames into the console ring but runs none).
+- While a job plays, status can read `Idle` with a `P:` field (e.g. `<Idle|...|P:0,75,1>` during a dwell): `Idle` only means an empty motion queue with the spindle off (`Kernel.cpp:229-253`). Community Controller treats `Idle` with `playedlines <= 0` as not playing (`main.py:6367`) and then tries to download `config.txt`, which the firmware refuses: the owner's original "Download config file error".
+- `suspend` and `abort` sent while the machine moves printed `Suspending …` / `Aborted …` about 2 s later; `suspend` then waits for the motion queue to empty (state `Wait`, here ~16 s) before `Pause`.
+- `0x18` written during motion: `Aborted by halt` / `ALARM: Abort during cycle` arrived 16 ms later (including the FTDI latency), state `Alarm` with `H:1`.
+- The `Playing %s\r\n` text after `play` carries the absolute path (`Player.cpp:375`); the firmware prints nothing when not homed (`Player.cpp:345-347`).
