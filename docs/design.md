@@ -121,7 +121,14 @@ Protocol details, with sources, are in [protocol.md](protocol.md). The load-bear
     prints its download/upload text then), and at least 40 ms have passed since the first
     out-of-band frame that held it (its handler may be busy or still printing, e.g.
     `abort`'s reply); later out-of-band frames do not extend that hold, so a stream of
-    keepalive bytes cannot starve lines.
+    keepalive bytes cannot starve lines. A priority line restarts the hold each time it
+    is written, counted from the later of the write and the hold still running: the
+    firmware runs back-to-back priority lines one after another, each busy with its
+    handler and reply (they are re-sent at most every 500 ms, so they cannot starve
+    lines). After an unanswered `?`
+    expires, lines and B0 also wait until the next 81 arrives plus 100 ms: a firmware
+    deaf for longer than the expiry may hold that `?` and a truncated next one in its
+    FIFO, and its parser swallows whatever arrives in the following 100 ms.
     After a halt-loop B5 the 50 ms gap before its 0x18 also holds polls back, so that
     deferral lasts 50 ms rather than 40 ms.
   - An out-of-band frame (A1 byte, priority line, B5) is written at once if no `?` is
@@ -152,9 +159,10 @@ Protocol details, with sources, are in [protocol.md](protocol.md). The load-bear
   it writes B5 to the machine, marks the session cancelled (the session owner's pending and
   later `Send`/`Recv` return `ErrCancelled` at once), waits 50 ms, then writes the byte.
   The client of the cancelled transfer receives B5.
-- Halt confirmation: after `0x18` the link watches for the firmware's halt text
-  (`ALARM: Abort during cycle` or `HALTED`) or a status whose state is `Alarm` from a `?`
-  written after the `0x18`. While the confirmation loop runs, `Open` returns `ErrBusy`.
+- Halt confirmation: after `0x18` has been written the link watches for the firmware's
+  halt text (`ALARM: Abort during cycle` or `HALTED`) or a status whose state is `Alarm`
+  from a `?` written after the `0x18`; halt text that arrives before the `0x18` went out
+  says nothing about it. While the confirmation loop runs, `Open` returns `ErrBusy`.
   The loop also stops when any client sends `$X` or `M999` (the operator has seen the halt
   and is unlocking), and concurrent halts share one loop. Until one
   arrives it writes `0x18` again every 200 ms, for at most 30 s, and every 1 s it writes B5
@@ -253,7 +261,9 @@ Protocol details, with sources, are in [protocol.md](protocol.md). The load-bear
 ### Files (G6)
 Transfers are relayed while they happen; nothing is buffered beyond one client packet.
 Only one transfer runs at a time. A client sending B0 while another transfer runs, or
-while a 120 s-limit command is in flight, or when the link cannot be had within 5 s, gets
+while a 120 s-limit command is in flight, or while a priority line is still being re-sent
+(the re-send must not land inside the transfer), or when the link cannot be had within
+5 s, gets
 B5 and 90 `error: Machine is busy.\r\n`. Each transfer runs in its own goroutine, fed with
 the client's B-frames by the connection's read loop (which keeps routing `?` and realtime).
 The follow-up route (below) is set only for a transfer whose B0 reached the machine; a
@@ -383,7 +393,7 @@ fallback copy and uses it only when a config download would otherwise be refused
 
 Flags: `-serial` (default `/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A50285BI-if00-port0`),
 `-baud` (115200), `-listen` (`:2222`), `-name` (`Carvera Air (Pi)`), `-pace` (5ms),
-`-log-level` (info).
+`-log-level` (info), `-state-dir` (`/var/lib/carvera-gateway`).
 
 ## Known limitations
 
@@ -401,8 +411,9 @@ Flags: `-serial` (default `/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A50285BI-i
   three times with the machine idle and confirm it does not reset; (2) two real Community
   Controllers (Pi + laptop) plus the Android app see live status; (3) jog, MDI, upload,
   download, halt during an upload; spindle off, no tool, Z raised; (4) run `config-set`,
-  `play` and `cat` and check the gateway log for 5 s transaction timeouts; tune `-pace` if
-  commands are lost.
+  `play` and `cat` and watch the journal for `transaction timed out` and `machine stopped
+  answering` (a lost frame); (5) a config download during a job is served from the copy;
+  (6) two controllers connecting at once lose no line.
 
 ## Deployment
 

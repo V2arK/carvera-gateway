@@ -74,8 +74,13 @@ Before enabling the service, in order:
    reset. If it does, the unit must not use `Restart=always`.
 2. Two real Community Controllers (Pi and laptop) plus the Android app see live status.
 3. Jog, MDI, upload, download, halt during an upload; spindle off, no tool, Z raised.
-4. Run `config-set`, `play` and `cat`, and check the gateway log for 5 s transaction
-   timeouts; tune `-pace` if commands are lost.
+4. Run `config-set`, `play` and `cat`, and watch `journalctl -u carvera-gateway` for
+   `transaction timed out` or `machine stopped answering`; either means a frame was lost.
+5. Start a job, then connect a second controller: its `config.txt` download is served
+   from the gateway's copy, with no "config download failed" error.
+6. Connect two controllers at the same moment (for example the Pi and the laptop): both
+   finish their connect sequence (model, version, config download, time, ftype,
+   diagnose) and the journal shows no `transaction timed out`.
 
 ## Known limitations
 
