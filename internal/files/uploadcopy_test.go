@@ -120,7 +120,7 @@ func TestUploadCopyIncompleteNotKept(t *testing.T) {
 	if w.complete() {
 		t.Fatal("writer complete with packet 2 missing")
 	}
-	w.discard()
+	c.discard(w)
 	if names := dataFiles(t, c); len(names) != 0 {
 		t.Fatalf("files dir holds %v after discard", names)
 	}
@@ -260,6 +260,9 @@ func TestUploadCopyForgetLine(t *testing.T) {
 		{"rm job\x01one.nc", []string{target}},
 		{"mv deep.nc x.nc", []string{nested}},
 		{"time\nrm /sd/gcodes/keep.nc", []string{other}},
+		{"rm /SD/GCODES/JOB\x01ONE.NC", []string{target}},
+		{"rm /sd/GCodes/Sub", []string{nested}},
+		{"rm KEEP.NC", []string{other}},
 		{"rm /sd/gcodes/job", nil},
 		{"ls /sd/gcodes/job\x01one.nc", nil},
 		{"echo rm /sd/gcodes/keep.nc", nil},
@@ -322,7 +325,7 @@ func TestUploadCopyCapEvictsOldestFirst(t *testing.T) {
 		}
 	}
 	if w := c.newWriter("/sd/gcodes/huge.nc", md5Hex(nil), 10001, 8192, 2); w != nil {
-		w.discard()
+		c.discard(w)
 		t.Fatal("writer made for a file larger than the cap")
 	}
 	if names := dataFiles(t, c); len(names) != 2 {
@@ -333,7 +336,7 @@ func TestUploadCopyCapEvictsOldestFirst(t *testing.T) {
 func TestUploadCopyConfigPathNotKept(t *testing.T) {
 	c := newTestUploads(t, t.TempDir())
 	if w := c.newWriter(ConfigPath, md5Hex(configData), len(configData), 8192, 3); w != nil {
-		w.discard()
+		c.discard(w)
 		t.Fatal("writer made for config.txt, which the config copy covers")
 	}
 }
@@ -350,5 +353,42 @@ func TestUploadCopyUnusableDirKeepsNothing(t *testing.T) {
 	cl := newDownloadClient()
 	if served, err := c.Serve(context.Background(), cl, "/sd/gcodes/a.nc"); served || err != nil {
 		t.Fatalf("Serve = %v, %v; want not served", served, err)
+	}
+}
+
+func TestUploadCopyLookupIgnoresCase(t *testing.T) {
+	c := newTestUploads(t, t.TempDir())
+	keepAll(t, c, "/sd/gcodes/Job.nc")
+	if _, ok := c.Info("/SD/gcodes/job.NC"); !ok {
+		t.Fatal("copy not found under another case; the SD card ignores case")
+	}
+	serveCopy(t, c, "/sd/gcodes/JOB.nc")
+}
+
+func TestUploadCopyAmbiguousEscapeNotKept(t *testing.T) {
+	c := newTestUploads(t, t.TempDir())
+	// 0x03 is & for Community and * for the official controller.
+	if w := c.newWriter(NormalizePath("/sd/gcodes/a\x03b.nc", true), md5Hex(nil), 10, 8192, 1); w != nil {
+		c.discard(w)
+		t.Fatal("writer made for a path whose name the controllers disagree on")
+	}
+}
+
+func TestUploadCopyWriteFailureRemovesTempFile(t *testing.T) {
+	c := newTestUploads(t, t.TempDir())
+	data := testData(20000)
+	w := c.newWriter("/sd/gcodes/a.nc", md5Hex(data), len(data), 8192, 3)
+	w.write(1, data[:8192])
+	// The disk goes away mid-upload.
+	if err := w.f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	w.write(2, data[8192:16384])
+	if names := dataFiles(t, c); len(names) != 0 {
+		t.Fatalf("files dir holds %v after a failed write, want the temp file gone", names)
+	}
+	w.write(3, data[16384:])
+	if w.complete() {
+		t.Fatal("writer complete after a failed write")
 	}
 }

@@ -44,6 +44,9 @@ const (
 	uploadSuccessPrefix = "Info: upload success: "
 	decompartPrefix     = "#Info: decompart"
 	successPathEnd      = ".\r\n"
+	// ambiguousEscape is a path byte Community decodes as & and the official
+	// controller as *, so the remote name it stands for is unknown.
+	ambiguousEscape = '\x03'
 )
 
 // pathEscapes decodes the bytes clients put in place of characters the
@@ -231,7 +234,7 @@ func (c *UploadCopies) persist() error {
 
 // find returns the index of path's record, or -1; c.mu must be held.
 func (c *UploadCopies) find(p string) int {
-	return slices.IndexFunc(c.entries, func(r copyRecord) bool { return r.Path == p })
+	return slices.IndexFunc(c.entries, func(r copyRecord) bool { return samePath(r.Path, p) })
 }
 
 // Info describes the copy kept for a normalised path.
@@ -249,7 +252,7 @@ func (c *UploadCopies) Info(p string) (CopyInfo, bool) {
 // Forget drops the copy of a normalised path and an upload of it still
 // waiting for the success text.
 func (c *UploadCopies) Forget(p string) {
-	c.forgetMatching("forgotten", func(q string) bool { return q == p })
+	c.forgetMatching("forgotten", func(q string) bool { return samePath(q, p) })
 }
 
 // forgetUnlessMD5 drops path's copy when the machine's B1 for it differs:
@@ -260,30 +263,47 @@ func (c *UploadCopies) forgetUnlessMD5(p, md5 string) {
 	isStale := i >= 0 && !strings.EqualFold(c.entries[i].MD5, md5)
 	c.mu.Unlock()
 	if isStale {
-		c.forgetMatching("changed on the machine", func(q string) bool { return q == p })
+		c.forgetMatching("changed on the machine", func(q string) bool { return samePath(q, p) })
 	}
 }
 
-// ForgetLine drops the copies an mv or rm line may move or delete: the path
-// named, any file under a directory named, or, for a relative name, every
-// copy with that base name (the firmware resolves it against a current
-// directory the gateway does not track). Every `\n` line is checked.
-func (c *UploadCopies) ForgetLine(text string) {
+// samePath compares remote paths as the SD card's FAT file system does,
+// ignoring case; a false match only forgets more.
+func samePath(a, b string) bool { return strings.EqualFold(a, b) }
+
+// fileLines returns the fields of each `\n` line of text that is an mv or
+// rm; the firmware runs every line.
+func fileLines(text string) [][]string {
+	var out [][]string
 	for line := range strings.SplitSeq(text, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 2 {
 			continue
 		}
-		if cmd := strings.ToLower(fields[0]); cmd != "mv" && cmd != "rm" {
-			continue
+		if cmd := strings.ToLower(fields[0]); cmd == "mv" || cmd == "rm" {
+			out = append(out, fields)
 		}
+	}
+	return out
+}
+
+// MovesOrRemoves reports whether text has an mv or rm line.
+func MovesOrRemoves(text string) bool { return len(fileLines(text)) != 0 }
+
+// ForgetLine drops the copies an mv or rm line may move or delete: the path
+// named, any file under a directory named, or, for a relative name, every
+// copy with that file base name (the firmware resolves it against a current
+// directory the gateway does not track).
+func (c *UploadCopies) ForgetLine(text string) {
+	for _, fields := range fileLines(text) {
 		for _, arg := range fields[1:] {
 			p := NormalizePath(arg, false)
 			c.forgetMatching("named by "+fields[0], func(q string) bool {
 				if !strings.HasPrefix(p, "/") {
-					return path.Base(q) == path.Base(p)
+					return samePath(path.Base(q), path.Base(p))
 				}
-				return q == p || strings.HasPrefix(q, strings.TrimSuffix(p, "/")+"/")
+				dir := strings.ToLower(strings.TrimSuffix(p, "/")) + "/"
+				return samePath(q, p) || strings.HasPrefix(strings.ToLower(q), dir)
 			})
 		}
 	}
@@ -374,7 +394,7 @@ func (c *UploadCopies) keep(p string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	w := c.pending
-	if w == nil || w.path != p {
+	if w == nil || !samePath(w.path, p) {
 		return
 	}
 	c.dropPending()
@@ -479,16 +499,17 @@ type copyWriter struct {
 	f       *os.File
 	written []bool
 	missing int
-	// isFailed is set by a write error; isDone once kept or removed.
-	isFailed bool
-	isDone   bool
+	// isDone is set once the copy is kept or its temp file removed.
+	isDone bool
 }
 
 // newWriter starts a copy of an upload of size bytes in total packets of
 // packet bytes, or returns nil when it will not be kept: no usable dir, a
-// file over the limit, or config.txt, which the config copy covers.
+// file over the limit, config.txt, which the config copy covers, or a path
+// with 0x03, which the two controllers decode differently (protocol.md §2).
 func (c *UploadCopies) newWriter(p, md5 string, size, packet int, total uint32) *copyWriter {
-	if c.dir == "" || size <= 0 || packet <= 0 || total == 0 || p == ConfigPath {
+	if c.dir == "" || size <= 0 || packet <= 0 || total == 0 || samePath(p, ConfigPath) ||
+		strings.ContainsRune(p, ambiguousEscape) {
 		return nil
 	}
 	if int64(size) > c.limit {
@@ -511,12 +532,14 @@ func (w *copyWriter) write(seq uint32, data []byte) {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.isDone || w.isFailed || seq < 1 || int(seq) > len(w.written) {
+	if w.isDone || seq < 1 || int(seq) > len(w.written) {
 		return
 	}
 	if _, err := w.f.WriteAt(data, int64(seq-1)*int64(w.packet)); err != nil {
 		w.c.log.Warn("cannot write upload copy; not kept", "path", w.path, "err", err)
-		w.isFailed = true
+		// Removed now: the copy can no longer be kept, and the relay goes on
+		// with the upload for minutes.
+		w.removeLocked()
 		return
 	}
 	if !w.written[seq-1] {
@@ -532,14 +555,14 @@ func (w *copyWriter) complete() bool {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return !w.isDone && !w.isFailed && w.missing == 0
+	return !w.isDone && w.missing == 0
 }
 
 // commit makes the temp file copy number n and returns its record.
 func (w *copyWriter) commit(n uint64) (copyRecord, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.isDone || w.isFailed || w.missing != 0 {
+	if w.isDone || w.missing != 0 {
 		return copyRecord{}, errors.New("upload copy incomplete")
 	}
 	if err := w.f.Sync(); err != nil {
@@ -570,6 +593,11 @@ func (w *copyWriter) commit(n uint64) (copyRecord, error) {
 func (w *copyWriter) remove() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.removeLocked()
+}
+
+// removeLocked is remove with w.mu held.
+func (w *copyWriter) removeLocked() {
 	if w.isDone {
 		return
 	}
@@ -579,12 +607,5 @@ func (w *copyWriter) remove() {
 	}
 	if err := os.Remove(w.f.Name()); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		w.c.log.Warn("cannot delete upload copy temp file", "file", w.f.Name(), "err", err)
-	}
-}
-
-// discard drops w unless it was kept.
-func (w *copyWriter) discard() {
-	if w != nil {
-		w.c.discard(w)
 	}
 }

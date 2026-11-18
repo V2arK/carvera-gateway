@@ -223,3 +223,27 @@ func TestPlayingNotAnnouncedWithoutSync(t *testing.T) {
 	late := h.dial()
 	late.NoFrame(t, textPrefix("Playing"), silence)
 }
+
+func TestUploadCopyForgottenWhenQueuedRmRunsAfterUpload(t *testing.T) {
+	const rmLine = "rm " + jobPath
+	h := newHarness(t, fakemachine.Options{Script: map[string]fakemachine.Reply{
+		rmLine: {Frames: []frame.Frame{{Type: frame.TypeLoadFinish, Payload: []byte("ok\r\n")}}},
+	}})
+	a := h.dial()
+	b := h.dial()
+	up := h.dial()
+	a.Send(a2(slowLine))
+	h.waitFor("slow line at the fake", func() bool { return h.received(isA2(slowLine)) == 1 })
+	b.Send(a2(rmLine))
+	time.Sleep(50 * time.Millisecond)
+	// The link goes to the waiting upload before the queued rm.
+	if err := up.Upload(jobPath, jobData); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	up.Expect(t, textPrefix("Info: upload success"), eventually)
+	h.waitFor("rm at the fake", func() bool { return h.received(isA2(rmLine)) == 1 })
+	if i, j := h.index(isType(frame.TypeFileStart)), h.index(isA2(rmLine)); i < 0 || i > j {
+		t.Fatalf("upload B0 reached the fake at %d, after rm at %d; the test proves nothing", i, j)
+	}
+	h.waitFor("copy forgotten once rm ran", func() bool { return !h.isKept(jobPath) })
+}

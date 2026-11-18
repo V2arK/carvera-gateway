@@ -89,7 +89,15 @@ func (s *Server) routeA2(c *client, payload []byte) {
 		return
 	}
 	done := s.link.Submit(c.id, text)
-	s.uploads.ForgetLine(text)
+	if files.MovesOrRemoves(text) {
+		s.uploads.ForgetLine(text)
+		// An upload granted the link ahead of this queued line is kept
+		// after the forget above, of a file the line then moves or deletes.
+		go func() {
+			<-done
+			s.uploads.ForgetLine(text)
+		}()
+	}
 	if files.ForgetsConfig(text) {
 		s.config.Forget()
 		// A config download granted the link before this line runs would

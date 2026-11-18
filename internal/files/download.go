@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/V2arK/carvera-gateway/internal/frame"
 	"github.com/V2arK/carvera-gateway/internal/machine"
@@ -81,7 +82,7 @@ func (d *download) run(b0 frame.Frame) error {
 	if err != nil {
 		return err
 	}
-	d.uploads.forgetUnlessMD5(d.path, string(md5.Payload))
+	d.uploads.forgetUnlessMD5(d.path, strings.TrimSpace(string(md5.Payload)))
 	isPullCandidate := false
 	if d.config != nil {
 		d.md5 = string(md5.Payload)

@@ -416,7 +416,9 @@ machine. "Job may be active" holds when the last 81 frame carries `P:` or its st
 `Idle`, when there is no 81 younger than 1.5 s, and from the moment a `play` line is
 written (or a `Playing /` text is seen) until an 81 answering a `?` written after that
 moment shows `Idle` without `P:` (the first 81 after `play` can be up to 200 ms away, and
-the patched app downloads the announced file at once). In that case the download
+the patched app downloads the announced file at once). Only `play` and `Playing /` mark a
+job at once; a job started otherwise (e.g. `M32`) is caught by the next 81 with `P:`.
+While a job may be active, the download
 is served from a stored copy if one exists, otherwise refused at once with B5 +
 `error: Machine is busy.\r\n`. Status polls stop during a transfer session, so a
 download that arrives straight after a long transfer is refused as busy until the next
@@ -437,13 +439,20 @@ job's G-code or follow its progress, and the machine cannot be asked for it whil
   is capped at 200 MiB, oldest evicted first; a larger file is not kept. Files are served
   from disk, not memory. An entry whose bytes fail the SHA-256 check on load is dropped.
 - Paths: remote paths are normalised (client escapes `\x01` space, `\x02` `?`, `\x04` `!`,
-  `\x05` `~` decoded; `.lz` suffix of an upload removed) before matching.
+  `\x05` `~` decoded; `.lz` suffix of an upload removed) before matching, and matched
+  ignoring case, as the SD card's FAT file system does (a false match only forgets more).
+  A path containing `\x03` is never kept: Community means `&` by it and the official
+  controller `*`.
 - Serve: a download of a stored path is relayed normally when allowed (see "Downloads
   while a job runs"); on a refusal, or when relaying is not allowed, it is served from the
   copy with the stored MD5, like the config fallback.
 - Forget: an upload B0 for the same path (the firmware truncates the file then); an
   `mv`/`rm` line naming the path, or a parent directory, or any relative path with the
-  same base name; a relayed download whose machine B1 differs from the stored MD5.
+  same base name (a relative name is matched as a file base name only, never as a
+  directory), when the line is accepted and again when its transaction ends (an upload
+  granted the link ahead of the queued line is kept after the first forget); a relayed
+  download whose machine B1 differs from the stored MD5. The link losing the port drops
+  the playing announcement (no status says when that job ends) but not the job mark.
 - Playing announcement (flag `-sync-clients`): when a line's output contains the
   firmware's `Playing /<path>` text (`Player.cpp:375`; not `Playing file resumed`), the
   gateway remembers that path while 81 frames carry `P:` and sends that 90 frame to every
