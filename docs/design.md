@@ -113,8 +113,8 @@ Protocol details, with sources, are in [protocol.md](protocol.md). The load-bear
     (the next tick retries); if an out-of-band frame was written less than 40 ms ago the
     `?` is deferred until 40 ms after it, not dropped, so a 200 ms halt re-send can never
     starve polling. A deferred `?` is written no later than 40 ms after the first
-    out-of-band frame that deferred it, and goes out before any later out-of-band frame
-    except a halt byte, so a client streaming the 0x1A jog keepalive cannot postpone it. Polling continues during transactions (one `?` fits in the FIFO and
+    out-of-band frame that deferred it, and, when that 40 ms deferral ends, goes out before
+    any later out-of-band frame except a halt or feed-hold byte (`0x18`, `!`), so a client streaming the 0x1A jog keepalive cannot postpone it. Polling continues during transactions (one `?` fits in the FIFO and
     long waits answer it).
   - An A2 line or a B0 is written only when no `?` is unanswered, no transaction is in
     flight, and at least 50 ms have passed since a transfer session ended (the firmware
@@ -123,7 +123,8 @@ Protocol details, with sources, are in [protocol.md](protocol.md). The load-bear
     unanswered; otherwise as soon as that 81 arrives, but never later than 100 ms after it
     was queued (a moving machine answers in about 35 ms; a `?` that is never answered, e.g.
     while the firmware is stuck in an untracked transfer, must not hold a halt). Whenever
-    the gate opens, pending out-of-band frames are written before any `?`. The halt loop's B5 and its 0x18 50 ms later
+    the unanswered-`?` gate opens (its 81 arrives or it expires), pending out-of-band
+    frames are written before any `?`. The halt loop's B5 and its 0x18 50 ms later
     each follow this rule.
   - Inside a transfer session the protocol is lock-step and polls are paused, as before.
 - The host sees machine output in chunks about 16 ms apart (observed; inferred to be the
