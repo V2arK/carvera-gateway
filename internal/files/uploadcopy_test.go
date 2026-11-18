@@ -3,14 +3,14 @@ package files
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/V2arK/carvera-gateway/internal/frame"
 )
 
 // keepWait bounds the asynchronous keep after the success text.
@@ -21,11 +21,6 @@ func newTestUploads(t *testing.T, dir string) *UploadCopies {
 	c := NewUploadCopies(dir, slog.New(slog.DiscardHandler))
 	c.quiet = 200 * time.Millisecond
 	return c
-}
-
-func sha256Hex(b []byte) string {
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
 }
 
 // stage writes data through a copy writer as the relay does, in packets of
@@ -45,13 +40,42 @@ func stage(t *testing.T, c *UploadCopies, path string, data []byte, md5 string, 
 	return w
 }
 
-func waitKept(t *testing.T, c *UploadCopies, path string) CopyInfo {
+// md5Probe cancels a download at its B1, so Serve tells whether a copy is
+// kept, and with which MD5, without sending the file.
+type md5Probe struct{ md5 string }
+
+func (p *md5Probe) Send(f frame.Frame) error {
+	if f.Type == frame.TypeFileMD5 {
+		p.md5 = string(f.Payload)
+	}
+	return nil
+}
+
+func (p *md5Probe) Recv(time.Duration) (frame.Frame, error) {
+	return frame.Frame{Type: frame.TypeFileCancel}, nil
+}
+
+// keptMD5 returns the MD5 a download of path is served with from its copy.
+func keptMD5(t *testing.T, c *UploadCopies, path string) (string, bool) {
+	t.Helper()
+	p := &md5Probe{}
+	served, err := c.Serve(context.Background(), p, path)
+	if err != nil {
+		t.Fatalf("Serve(%s): %v", path, err)
+	}
+	return p.md5, served
+}
+
+func isKept(t *testing.T, c *UploadCopies, path string) bool {
+	t.Helper()
+	_, ok := keptMD5(t, c, path)
+	return ok
+}
+
+func waitKept(t *testing.T, c *UploadCopies, path string) {
 	t.Helper()
 	deadline := time.Now().Add(keepWait)
-	for {
-		if info, ok := c.Info(path); ok {
-			return info
-		}
+	for !isKept(t, c, path) {
 		if time.Now().After(deadline) {
 			t.Fatalf("%s not kept", path)
 		}
@@ -74,15 +98,15 @@ func TestUploadCopyKeptOnlyAfterSuccessText(t *testing.T) {
 	const path = "/sd/gcodes/a.nc"
 	stage(t, c, path, data, md5Hex(data), 8192)
 	time.Sleep(50 * time.Millisecond)
-	if _, ok := c.Info(path); ok {
+	if isKept(t, c, path) {
 		t.Fatal("kept before the machine confirmed the upload")
 	}
 	c.NoteText([]byte("Info: upload success: " + path + ".\r\n"))
-	info := waitKept(t, c, path)
-	if info.MD5 != md5Hex(data) || info.SHA256 != sha256Hex(data) || info.Size != int64(len(data)) {
-		t.Fatalf("kept %+v, want client MD5, SHA-256 and size of the bytes", info)
-	}
+	waitKept(t, c, path)
 	cl := serveCopy(t, c, path)
+	if got := cl.frames()[0].f; string(got.Payload) != md5Hex(data) {
+		t.Fatalf("served B1 %q, want the client's MD5 %s", got.Payload, md5Hex(data))
+	}
 	if !bytes.Equal(cl.file, data) {
 		t.Fatalf("served %d bytes, want the %d uploaded", len(cl.file), len(data))
 	}
@@ -103,7 +127,7 @@ func TestUploadCopyNotKeptWithoutSuccess(t *testing.T) {
 	time.Sleep(3 * c.quiet)
 	c.NoteText([]byte("Info: upload success: " + path + ".\r\n"))
 	time.Sleep(100 * time.Millisecond)
-	if _, ok := c.Info(path); ok {
+	if isKept(t, c, path) {
 		t.Fatal("kept an upload the machine never confirmed in time")
 	}
 	if names := dataFiles(t, c); len(names) != 0 {
@@ -155,10 +179,6 @@ func TestUploadCopyLzReloadedAfterRestart(t *testing.T) {
 	waitKept(t, c, "/sd/gcodes/x y.nc")
 
 	again := newTestUploads(t, dir)
-	info, ok := again.Info("/sd/gcodes/x y.nc")
-	if !ok || info.MD5 != plainMD5 || info.SHA256 != sha256Hex(compressed) {
-		t.Fatalf("after restart Info = %+v, %v; want stored MD5 and the bytes' SHA-256", info, ok)
-	}
 	cl := serveCopy(t, again, NormalizePath("/sd/gcodes/x\x01y.nc", false))
 	if !bytes.Equal(cl.file, compressed) {
 		t.Fatal("restarted copy served other bytes than uploaded")
@@ -186,10 +206,10 @@ func TestUploadCopyCorruptedFileDroppedAtLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	again := newTestUploads(t, dir)
-	if _, ok := again.Info("/sd/gcodes/bad.nc"); ok {
+	if isKept(t, again, "/sd/gcodes/bad.nc") {
 		t.Fatal("corrupted copy kept after load")
 	}
-	if _, ok := again.Info("/sd/gcodes/good.nc"); !ok {
+	if !isKept(t, again, "/sd/gcodes/good.nc") {
 		t.Fatal("intact copy dropped at load")
 	}
 	if names := dataFiles(t, again); len(names) != 1 {
@@ -272,7 +292,7 @@ func TestUploadCopyForgetLine(t *testing.T) {
 			keepAll(t, c, target, other, nested)
 			c.ForgetLine(tc.line)
 			for _, p := range []string{target, other, nested} {
-				_, ok := c.Info(p)
+				ok := isKept(t, c, p)
 				if want := !strings.Contains(strings.Join(tc.forget, "|"), p); ok != want {
 					t.Errorf("after %q, %s kept = %v, want %v", tc.line, p, ok, want)
 				}
@@ -288,7 +308,7 @@ func TestUploadCopyForgetRemovesFile(t *testing.T) {
 	if names := dataFiles(t, c); len(names) != 0 {
 		t.Fatalf("files dir holds %v after forget", names)
 	}
-	if _, ok := newTestUploads(t, filepath.Dir(c.dir)).Info("/sd/gcodes/a.nc"); ok {
+	if isKept(t, newTestUploads(t, filepath.Dir(c.dir)), "/sd/gcodes/a.nc") {
 		t.Fatal("forgotten copy back after restart")
 	}
 }
@@ -296,13 +316,13 @@ func TestUploadCopyForgetRemovesFile(t *testing.T) {
 func TestUploadCopyForgetUnlessMD5(t *testing.T) {
 	c := newTestUploads(t, t.TempDir())
 	keepAll(t, c, "/sd/gcodes/a.nc")
-	info, _ := c.Info("/sd/gcodes/a.nc")
-	c.forgetUnlessMD5("/sd/gcodes/a.nc", strings.ToUpper(info.MD5))
-	if _, ok := c.Info("/sd/gcodes/a.nc"); !ok {
+	md5, _ := keptMD5(t, c, "/sd/gcodes/a.nc")
+	c.forgetUnlessMD5("/sd/gcodes/a.nc", strings.ToUpper(md5))
+	if !isKept(t, c, "/sd/gcodes/a.nc") {
 		t.Fatal("forgotten although the machine's MD5 matches")
 	}
 	c.forgetUnlessMD5("/sd/gcodes/a.nc", md5Hex([]byte("changed elsewhere")))
-	if _, ok := c.Info("/sd/gcodes/a.nc"); ok {
+	if isKept(t, c, "/sd/gcodes/a.nc") {
 		t.Fatal("kept although the machine's MD5 differs")
 	}
 }
@@ -316,11 +336,11 @@ func TestUploadCopyCapEvictsOldestFirst(t *testing.T) {
 		c.NoteText([]byte("Info: upload success: " + p + ".\r\n"))
 		waitKept(t, c, p)
 	}
-	if _, ok := c.Info("/sd/gcodes/1.nc"); ok {
+	if isKept(t, c, "/sd/gcodes/1.nc") {
 		t.Fatal("oldest copy kept beyond the cap")
 	}
 	for _, p := range []string{"/sd/gcodes/2.nc", "/sd/gcodes/3.nc"} {
-		if _, ok := c.Info(p); !ok {
+		if !isKept(t, c, p) {
 			t.Fatalf("%s evicted, want only the oldest gone", p)
 		}
 	}
@@ -359,7 +379,7 @@ func TestUploadCopyUnusableDirKeepsNothing(t *testing.T) {
 func TestUploadCopyLookupIgnoresCase(t *testing.T) {
 	c := newTestUploads(t, t.TempDir())
 	keepAll(t, c, "/sd/gcodes/Job.nc")
-	if _, ok := c.Info("/SD/gcodes/job.NC"); !ok {
+	if !isKept(t, c, "/SD/gcodes/job.NC") {
 		t.Fatal("copy not found under another case; the SD card ignores case")
 	}
 	serveCopy(t, c, "/sd/gcodes/JOB.nc")

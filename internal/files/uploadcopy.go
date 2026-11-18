@@ -63,13 +63,6 @@ func NormalizePath(escaped string, isUpload bool) string {
 	return p
 }
 
-// CopyInfo describes a kept copy.
-type CopyInfo struct {
-	MD5    string
-	SHA256 string
-	Size   int64
-}
-
 // copyRecord is one index entry; File is the copy's name in the dir.
 type copyRecord struct {
 	Path   string `json:"path"`
@@ -235,18 +228,6 @@ func (c *UploadCopies) persist() error {
 // find returns the index of path's record, or -1; c.mu must be held.
 func (c *UploadCopies) find(p string) int {
 	return slices.IndexFunc(c.entries, func(r copyRecord) bool { return samePath(r.Path, p) })
-}
-
-// Info describes the copy kept for a normalised path.
-func (c *UploadCopies) Info(p string) (CopyInfo, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	i := c.find(p)
-	if i < 0 {
-		return CopyInfo{}, false
-	}
-	r := c.entries[i]
-	return CopyInfo{MD5: r.MD5, SHA256: r.SHA256, Size: r.Size}, true
 }
 
 // Forget drops the copy of a normalised path and an upload of it still

@@ -105,20 +105,16 @@ func (l *Link) enqueue(t *txn) {
 		l.refuseBusy(t, "client queue full")
 		return
 	}
-	if len(fields) != 0 {
-		switch strings.ToUpper(fields[0]) {
-		case "$X", "M999":
-			// The operator has seen the halt and is unlocking; the unlock
-			// must not wait behind a command the halt cut short.
-			if l.halt != nil {
-				l.log.Info("halt loop ended by unlock", "client", t.client)
-				l.endHaltedTxn()
-				l.halt = nil
-			}
-		case "PLAY":
-			// A new job makes any pending abort/suspend/resume re-send wrong.
-			l.pendingPriority = nil
-		}
+	if isUnlock(fields) && l.halt != nil {
+		// The operator has seen the halt and is unlocking; the unlock must
+		// not wait behind a command the halt cut short.
+		l.log.Info("halt loop ended by unlock", "client", t.client)
+		l.endHaltedTxn()
+		l.halt = nil
+	}
+	if proto.IsPlayLine(t.text) {
+		// A new job makes any pending abort/suspend/resume re-send wrong.
+		l.pendingPriority = nil
 	}
 	if l.conn == nil {
 		l.log.Warn("dropping line while the machine link is down", "client", t.client, "line", t.text)
@@ -185,7 +181,7 @@ func isIdempotentQuery(fields []string) bool {
 		return false
 	}
 	switch strings.ToLower(fields[0]) {
-	case "version", "model", "ftype", "time", "diagnose":
+	case "version", "model", "ftype", "time":
 		return true
 	default:
 		return false
@@ -207,8 +203,9 @@ func isUnlock(fields []string) bool {
 }
 
 // Forget drops a disconnected client's queued lines, silences its in-flight
-// transaction, cancels its transfer and ends its follow-up route. Nothing is
-// delivered to clientID after Forget returns.
+// transaction, cancels its transfer, ends its follow-up route and drops its
+// diagnose view and pending diagnose request. Nothing is delivered to
+// clientID after Forget returns.
 func (l *Link) Forget(clientID uint64) {
 	l.do(func() {
 		kept := l.queue[:0]

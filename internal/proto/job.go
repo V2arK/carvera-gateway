@@ -2,6 +2,7 @@ package proto
 
 import (
 	"bytes"
+	"iter"
 	"strings"
 )
 
@@ -12,12 +13,24 @@ const (
 	playingPrefix = "Playing /"
 )
 
-// IsPlayLine reports whether any line of a normalised A2 starts a job; the
-// firmware runs every `\n`-separated line.
+// lineFields yields the fields of each non-blank line of a normalised A2:
+// the firmware runs every `\n`-separated line, so a command anywhere in it
+// counts.
+func lineFields(text string) iter.Seq[[]string] {
+	return func(yield func([]string) bool) {
+		for line := range strings.SplitSeq(text, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) != 0 && !yield(fields) {
+				return
+			}
+		}
+	}
+}
+
+// IsPlayLine reports whether any line of a normalised A2 starts a job.
 func IsPlayLine(text string) bool {
-	for line := range strings.SplitSeq(text, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) != 0 && strings.ToLower(fields[0]) == playCommand {
+	for fields := range lineFields(text) {
+		if strings.ToLower(fields[0]) == playCommand {
 			return true
 		}
 	}

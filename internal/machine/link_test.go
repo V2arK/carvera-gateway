@@ -620,15 +620,23 @@ func TestLinkPriorityResend(t *testing.T) {
 }
 
 func TestPlayDropsPriorityResends(t *testing.T) {
-	h := newHarness(t, fakemachine.Options{})
-	isSuspend := isA2("suspend")
-	h.m.DropNext(isSuspend, 10)
-	h.link.Priority(Origin{Client: 1}, "suspend")
-	h.waitFor(eventually, "first suspend", func() bool { return h.wire.count(isSuspend) == 1 })
-	h.waitClosed(h.link.Submit(1, "play /sd/gcodes/a.nc"), eventually, "play")
-	time.Sleep(1200 * time.Millisecond)
-	if n := h.wire.count(isSuspend); n != 1 {
-		t.Fatalf("link wrote suspend %d times after play, want 1", n)
+	for name, line := range map[string]string{
+		"play line": "play /sd/gcodes/a.nc",
+		// The firmware runs every line of an A2, not just the first.
+		"play after another line": "time 1763400000\nplay /sd/gcodes/a.nc",
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, fakemachine.Options{})
+			isSuspend := isA2("suspend")
+			h.m.DropNext(isSuspend, 10)
+			h.link.Priority(Origin{Client: 1}, "suspend")
+			h.waitFor(eventually, "first suspend", func() bool { return h.wire.count(isSuspend) == 1 })
+			h.waitClosed(h.link.Submit(1, line), eventually, "play")
+			time.Sleep(1200 * time.Millisecond)
+			if n := h.wire.count(isSuspend); n != 1 {
+				t.Fatalf("link wrote suspend %d times after play, want 1", n)
+			}
+		})
 	}
 }
 

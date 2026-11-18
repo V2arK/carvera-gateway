@@ -11,7 +11,7 @@ User=carvera-gw
 # FTDI 0403:6001 adapter in group plugdev instead of dialout.
 SupplementaryGroups=dialout plugdev
 # /var/lib/carvera-gateway, owned by the service user, for the config.txt
-# fallback copy (-state-dir).
+# fallback copy and up to 200 MiB of copies of uploaded files (-state-dir).
 StateDirectory=carvera-gateway
 ExecStart=/usr/local/bin/carvera-gateway
 # on-failure, not always: whether opening the port resets the machine is

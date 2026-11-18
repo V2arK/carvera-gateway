@@ -19,12 +19,19 @@ func IsDiagnose(text string) bool {
 }
 
 // IsDiagTrigger reports whether the end of a client line may have changed a
-// switch: a G-code line with an M or S word or G38.*, $H, $X, or a job line.
+// switch: any of its lines is a G-code line with an M or S word or G38.*,
+// $H, $X, or a job line. Only a first line of abort, suspend or resume goes
+// the priority path instead; a later one is queued with the rest.
 func IsDiagTrigger(text string) bool {
-	fields := strings.Fields(text)
-	if len(fields) == 0 {
-		return false
+	for fields := range lineFields(text) {
+		if isLineDiagTrigger(fields) {
+			return true
+		}
 	}
+	return false
+}
+
+func isLineDiagTrigger(fields []string) bool {
 	switch strings.ToLower(fields[0]) {
 	case "$h", "$x", "play", "abort", "suspend", "resume":
 		return true
@@ -33,7 +40,7 @@ func IsDiagTrigger(text string) bool {
 		rest := fields[1:]
 		return isGCodeTrigger(rest, strings.Join(rest, " "))
 	}
-	return isGCodeTrigger(fields, text)
+	return isGCodeTrigger(fields, strings.Join(fields, " "))
 }
 
 func isGCodeTrigger(fields []string, text string) bool {

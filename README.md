@@ -7,10 +7,15 @@ is designed so that every client sees live status and can command, halt and tran
 files, and it advertises itself on UDP 3333 like a machine so the apps can find it in
 their device lists.
 
-Status: so far this is tested only against a fake firmware built from
-[docs/protocol.md](docs/protocol.md) (`internal/fakemachine`), not against the machine or
-the real controller apps. Treat the behaviour above as intended until the hardware gate
-below has passed.
+Status: the gateway has run against a Carvera Air (firmware 1.0.8); the frame format, the
+frame loss its write gate prevents and the firmware behaviour seen through it are recorded
+under "Verified on hardware" in [docs/protocol.md](docs/protocol.md) and
+[docs/design.md](docs/design.md). The rest is tested against a fake firmware built from
+docs/protocol.md (`internal/fakemachine`). The features added since (plan Tasks 11-15:
+origin logging and the priority re-send wait, the serial trace, shared diagnose reads,
+downloads during a job with copies of uploaded files, and the Community Controller patch)
+are not yet verified on hardware or with the real controller apps. Treat the behaviour
+above as intended until the hardware gate below has passed.
 
 Design: [docs/design.md](docs/design.md). Protocol reference: [docs/protocol.md](docs/protocol.md).
 
@@ -32,7 +37,7 @@ Tests: `go test -race ./... && go vet ./...`
 | `-name` | `Carvera Air (Pi)` | Name advertised on UDP 3333 |
 | `-pace` | `5ms` | Gap after every frame written to the machine |
 | `-log-level` | `info` | `debug`, `info`, `warn` or `error` |
-| `-trace` | empty (off) | Append one line per frame written to or read from the machine to this file (mode 0600, rotates at 50 MiB keeping one `.1` file). Columns: time, `>` written or `<` read, origin (client id, `gateway`, `machine`), frame type, payload length in bytes, payload (escaped text; hex for B-frames); `RAW` marks bytes outside a frame and a trailing `ERR` a write that failed |
+| `-trace` | empty (off) | Append one line per frame written to or read from the machine to this file (mode 0600, rotates at 50 MiB keeping one `.1` file). Columns: time, `>` written or `<` read, origin (client id, `gateway`, `machine`), frame type, payload length in bytes, payload (escaped text; hex for B-frames); `RAW` marks bytes outside a frame and a trailing `ERR` a write that failed. For the service use `/var/lib/carvera-gateway/serial.trace` (the state dir, writable by the service user); a path the gateway cannot create makes it exit at start, before it opens the serial port |
 | `-sync-clients` | `false` | Read the switch state (`diagnose`) after anything that may change it and every 10 s, and push changed state to every app, and announce the playing file (`Playing /sd/...`) to the other apps and to apps joining mid-job; stock Community Controller only logs these frames, so it is meant for the patched controller |
 | `-state-dir` | `/var/lib/carvera-gateway` | Where the `config.txt` fallback copy and copies of files uploaded through the gateway (`files/`, at most 200 MiB) are kept (the unit's `StateDirectory`); if unusable, the config copy is kept in memory only and no uploaded files are kept |
 
@@ -99,3 +104,8 @@ Before enabling the service, in order:
   `config-restore`, `enable_4th_hd`, `disable_4th_hd`, an `mv`/`rm` of `config.txt` and a
   `config.txt` upload sent through the gateway; an edit made any other way (e.g. directly
   on the SD card) is noticed at the next relayed download.
+- After a gateway restart in the middle of a job the playing file is unknown, so it is not
+  announced to apps that connect later.
+- Status polls stop during a transfer, so a download sent straight after a long transfer
+  is refused with `error: Machine is busy.` until the next status reply (about 200 ms);
+  retrying then works.

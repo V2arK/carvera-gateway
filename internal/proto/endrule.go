@@ -26,7 +26,7 @@ const (
 	endMarker   endKind = iota // output has no recognisable end; the link appends an echo marker
 	endOKLine                  // a complete line "ok" / "ok ..." / "error..."
 	endFile                    // an 84 or 85 frame
-	endDiag                    // an 82 frame
+	endDiag                    // the gateway's diagnose read; the link ends it on the 82 frame
 	endTextLine                // a line starting with a fixed prefix
 )
 
@@ -171,13 +171,12 @@ func (r EndRule) NeedsMarker() bool { return r.kind == endMarker }
 
 // Done feeds one machine frame of the transaction and reports whether the
 // transaction has ended. Marker-class rules never end here: the link matches
-// the marker reply itself because it knows the counter value.
+// the marker reply itself because it knows the counter value. Nor does the
+// diagnose read, which the link ends when it stores the 82 frame.
 func (r EndRule) Done(acc *Accum, f frame.Frame) bool {
 	switch r.kind {
 	case endFile:
 		return f.Type == frame.TypeLoadFinish || f.Type == frame.TypeLoadError
-	case endDiag:
-		return f.Type == frame.TypeDiag
 	case endTextLine, endOKLine:
 		return f.Type == frame.TypeText && r.appendAndScan(acc, f.Payload)
 	default:

@@ -210,7 +210,7 @@ Protocol details, with sources, are in [protocol.md](protocol.md). The load-bear
   - when its client already has 32 lines queued, except `$X` and `M999` (the operator
     clearing a halt), which are still refused during a transfer.
 - A query identical to one its client already has queued (`version`, `model`, `ftype`,
-  `diagnose`, `time` without an argument; repeated polls while the machine is slow) is
+  `time` without an argument; repeated polls while the machine is slow) is
   dropped without a reply. No other line is ever deduplicated: a macro arrives as one
   frame per line, and its repeated motion lines must all run.
 - A queued line that waited more than 10 s is removed and refused with the same busy
@@ -393,11 +393,11 @@ others. The gateway keeps one copy and shares it.
   if there is none).
 - With `-sync-clients` off (default) the gateway reads only for client requests. With it
   on, it also reads when dirty and on a slow refresh, and pushes:
-  - Triggers: the end of any client line with an M or S word, `$H`, `G38.*`, `$X`,
-    `M999`, `play`, `abort`, `suspend`, `resume`; a halt or priority-line confirmation;
-    a session end; a link reopen; a change between consecutive 81 frames in state name,
-    `H:` present or not, spindle target zero or not, tool number, `L:` fields,
-    vacuum/ext-out mode flags. A triggered read waits 150 ms after the trigger.
+  - Triggers: the end of any client line with, on any of its `\n` lines, an M or S word,
+    `$H`, `G38.*`, `$X`, `M999`, `play`, `abort`, `suspend`, `resume`; a halt or
+    priority-line confirmation; a session end; a link reopen; a change between
+    consecutive 81 frames in state name, `H:` present or not, spindle target zero or
+    not, tool number, `L:` fields, vacuum/ext-out mode flags. A triggered read waits 150 ms after the trigger.
   - Slow refresh: every 10 s while at least one client is connected and no session runs.
   - While the last 81 frame carries `P:` (a job is playing) only the slow refresh and
     client requests read.
@@ -453,6 +453,9 @@ job's G-code or follow its progress, and the machine cannot be asked for it whil
   granted the link ahead of the queued line is kept after the first forget); a relayed
   download whose machine B1 differs from the stored MD5. The link losing the port drops
   the playing announcement (no status says when that job ends) but not the job mark.
+- Shutdown does not wait for keeping a confirmed upload (it runs off the link goroutine),
+  so an upload confirmed at the last instant may lose its copy; the index is replaced
+  atomically and the next load deletes every file it does not list.
 - Playing announcement (flag `-sync-clients`): when a line's output contains the
   firmware's `Playing /<path>` text (`Player.cpp:375`; not `Playing file resumed`), the
   gateway remembers that path while 81 frames carry `P:` and sends that 90 frame to every

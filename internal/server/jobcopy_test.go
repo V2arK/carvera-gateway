@@ -2,8 +2,7 @@ package server
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -39,14 +38,38 @@ func (h *harness) uploadKept(c *itest.Client, path string, data []byte) {
 		h.t.Fatalf("Upload: %v", err)
 	}
 	c.Expect(h.t, textPrefix("Info: upload success"), eventually)
-	h.waitFor("upload copy kept", func() bool {
-		_, ok := h.uploads.Info(files.NormalizePath(path, true))
-		return ok
-	})
+	h.waitFor("upload copy kept", func() bool { return h.isKept(files.NormalizePath(path, true)) })
+}
+
+// md5Probe cancels a download at its B1, so Serve tells whether a copy is
+// kept, and with which MD5, without sending the file.
+type md5Probe struct{ md5 string }
+
+func (p *md5Probe) Send(f frame.Frame) error {
+	if f.Type == frame.TypeFileMD5 {
+		p.md5 = string(f.Payload)
+	}
+	return nil
+}
+
+func (p *md5Probe) Recv(time.Duration) (frame.Frame, error) {
+	return frame.Frame{Type: frame.TypeFileCancel}, nil
+}
+
+// keptMD5 returns the MD5 a download of path is served with from its copy.
+func (h *harness) keptMD5(path string) (string, bool) {
+	h.t.Helper()
+	p := &md5Probe{}
+	served, err := h.uploads.Serve(context.Background(), p, path)
+	if err != nil {
+		h.t.Fatalf("Serve(%s): %v", path, err)
+	}
+	return p.md5, served
 }
 
 func (h *harness) isKept(path string) bool {
-	_, ok := h.uploads.Info(path)
+	h.t.Helper()
+	_, ok := h.keptMD5(path)
 	return ok
 }
 
@@ -139,20 +162,22 @@ func TestDownloadDuringJobNeverReachesMachine(t *testing.T) {
 	}
 }
 
-func TestUploadThroughGatewayKeptWithMD5AndSHA256(t *testing.T) {
+func TestUploadThroughGatewayKeptWithClientMD5(t *testing.T) {
 	h := newHarness(t, fakemachine.Options{})
 	c := h.dial()
 	h.uploadKept(c, jobPath, jobData)
-	info, _ := h.uploads.Info(jobPath)
-	sha := sha256.Sum256(jobData)
-	if info.MD5 != md5Hex(jobData) || info.SHA256 != hex.EncodeToString(sha[:]) || info.Size != int64(len(jobData)) {
-		t.Fatalf("kept %+v, want the client's MD5 and the bytes' SHA-256", info)
+	if md5, _ := h.keptMD5(jobPath); md5 != md5Hex(jobData) {
+		t.Fatalf("copy served with MD5 %q, want the client's %s", md5, md5Hex(jobData))
 	}
 	// An .lz upload is kept under the name the firmware stores it as.
 	compressed := []byte("\x00\x00 not really QuickLZ")
 	h.uploadKept(c, "/sd/gcodes/my\x01job.nc.lz", compressed)
-	if info, _ := h.uploads.Info("/sd/gcodes/my job.nc"); info.Size != int64(len(compressed)) {
-		t.Fatalf("lz copy %+v, want the %d uploaded bytes", info, len(compressed))
+	// During a job a download is served only from the copy.
+	h.m.SetState("Run")
+	h.waitStatus("Run status", func(s string) bool { return strings.HasPrefix(s, "<Run|") })
+	got, err := c.Download("/sd/gcodes/my\x01job.nc")
+	if err != nil || !bytes.Equal(got, compressed) {
+		t.Fatalf("Download of the lz copy = %q, %v; want the %d uploaded bytes", got, err, len(compressed))
 	}
 }
 

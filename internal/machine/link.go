@@ -113,9 +113,9 @@ func DefaultConfig() Config {
 //
 // Deliver and Broadcast run on the Run goroutine and must not block: hand
 // the bytes to a client queue and return. They must not call Forget,
-// FollowUp, Open or any Session method (each waits for the Run goroutine,
-// so it would deadlock), nor Submit, Realtime or Priority, which block once
-// the request buffer is full.
+// FollowUp, Open, OpenIdle or any Session method (each waits for the Run
+// goroutine, so it would deadlock), nor Submit, Join, Diagnose, Realtime or
+// Priority, which block once the request buffer is full.
 type Sink interface {
 	Deliver(clientID uint64, wire []byte)
 	Broadcast(wire []byte)

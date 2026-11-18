@@ -49,7 +49,7 @@ func TestEndRules(t *testing.T) {
 		{"model", "model", short, []frame.Frame{text("model = C1\n")}, 0},
 		{"ftype", "ftype", short, []frame.Frame{text("ftype = 1\n")}, 0},
 		{"time query", "time", short, []frame.Frame{text("time = 1\n")}, 0},
-		{"diagnose", "diagnose", short, []frame.Frame{text("x\n"), {Type: frame.TypeDiag}}, 1},
+		{"diagnose", "diagnose", short, []frame.Frame{text("x\n"), {Type: frame.TypeDiag}}, -1},
 		{"rm", "rm /sd/a", short, []frame.Frame{{Type: frame.TypeLoadFinish}}, 0},
 		{"$J", "$J X1 F100", short, []frame.Frame{text("ok\n")}, -1},
 		{"$X", "$X", short, []frame.Frame{text("ok\n")}, -1},
