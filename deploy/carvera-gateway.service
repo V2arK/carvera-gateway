@@ -1,7 +1,9 @@
 [Unit]
 Description=Carvera serial gateway for controller apps
-Wants=network-online.target
-After=network-online.target
+# network.target, not network-online.target: discovery re-reads the
+# interfaces every second, and the local Controller must not wait for the
+# network at boot.
+After=network.target
 
 [Service]
 User=carvera-gw

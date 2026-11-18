@@ -305,6 +305,8 @@ Flags: `-serial` (default `/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A50285BI-i
 ## Deployment
 
 Static `linux/arm64` binary at `/usr/local/bin/carvera-gateway`, systemd unit running as
-system user `carvera-gw` with `SupplementaryGroups=dialout`. The Pi's Controller connects to
+system user `carvera-gw` with `SupplementaryGroups=dialout`. The unit is ordered only
+`After=network.target`, not on `network-online.target`: discovery re-reads the interfaces
+every second, and the Pi's own Controller must not wait for the network at boot. The Pi's Controller connects to
 `127.0.0.1`. ufw already allows 2222/tcp from the LAN and tailscale0; UDP 3333 broadcast is
 outbound.
