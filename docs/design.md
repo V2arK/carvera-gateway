@@ -174,7 +174,10 @@ Protocol details, with sources, are in [protocol.md](protocol.md). The load-bear
 - A2 lines `abort`, `suspend`, `resume` are priority lines: written ahead of the queue
   (cancelling a transfer session first, like realtime bytes), without waiting for the
   in-flight transaction to end. Their output is broadcast. Each is confirmed by its reply
-  text and re-sent every 500 ms, at most 5 times, until confirmed:
+  text and re-sent every 2.5 s, at most 3 writes in total, until confirmed (on hardware the
+  firmware printed `Suspending …` and `Aborted …` about 2 s after the line while the
+  machine moved, because it runs console lines between queued moves; a 500 ms re-send only
+  produced repeated `Already suspended!` / `Not currently playing` replies):
 
 | Line | Confirmed by 90 text starting with |
 |---|---|
@@ -190,6 +193,10 @@ Protocol details, with sources, are in [protocol.md](protocol.md). The load-bear
   and `resume` only after a blocking command in progress (`$H`, `G28`, `G38.*`) finishes.
 - Other A1 bytes (e.g. the 0x1A jog keepalive) are forwarded when no transfer session runs,
   dropped otherwise.
+- Every realtime byte (except the 0x1A keepalive), priority line and B5 written to the
+  machine is logged at Info with its origin: the client id and remote address, or
+  `gateway` for halt-loop and session-cancel frames. (On hardware a feed hold `!` appeared
+  whose sender could not be identified.)
 
 ### Command queue and reply routing (G4)
 - All other A2 lines from all clients go into one FIFO and are sent one at a time. A
@@ -352,6 +359,67 @@ fallback copy and uses it only when a config download would otherwise be refused
   B4). `config-default` writes only `config.default` and does not forget. The gateway never
   starts a transfer on its own except the pull above, inside a session a client opened.
 
+### Switch state (diagnose)
+Switch and sensor state (light, vacuum/power fan, spindle fan, tool-sensor power, probe
+charger, external output, endstops, e-stop) exists only in the firmware's `diagnose`
+reply, an 82 frame `{S:..|L:..|V:..|F:..|G:..|T:..|C:..|E:..|P:..|I:..}`
+(`SimpleShell.cpp:931-1074`). Each app asks for it once at connect and every 0.5 s while
+its diagnose popup is open, so a switch changed from one device stays stale on the
+others. The gateway keeps one copy and shares it.
+
+- Cache: the last 82 wire frame, its arrival time and a "dirty" flag. A machine 82 frame
+  never goes to clients directly; it updates the cache and answers waiting clients.
+- One read at a time: the gateway sends `diagnose` itself as an internal transaction
+  (client id 0, never refused as busy, not counted toward any client's queue limit), only
+  when the queue is empty and no session, halt loop or pending priority re-send exists,
+  with a 500 ms limit. A late 82 (after that limit) still updates the cache.
+- Client `diagnose`: answered at once from the cache if it is clean and younger than
+  400 ms; otherwise the client waits for the next gateway read (started as soon as allowed)
+  and gets that reply. Several clients waiting share one read. During a transfer session
+  or with no reply within 2 s, the client gets the last cached frame if one exists.
+- Dirty triggers (each schedules a read after a 150 ms debounce, at most one read per
+  500 ms):
+  - the end of any client line whose G-code words or command (scanned like the blocking
+    words) include M3, M4, M5, M7, M9, M321–M325, M331, M332, M490–M499, M6, M801–M862,
+    `$X`, `M999`, `play`, `abort`, `suspend`, `resume`;
+  - a halt or priority-line confirmation, a session end, a link reopen;
+  - a change between consecutive 81 status frames in: state name, `H:` present or not,
+    spindle target zero or not, tool number, `L:` fields, vacuum/ext-out mode flags.
+- Slow refresh: a read every 10 s while at least one client is connected and no session
+  runs, to catch changes without a command (temperature-driven fan, physical inputs).
+- Push (flag `-sync-clients`, default off): after each read, a client whose last received
+  82 differs from the new one in any field except `RSSI` gets the new frame unsolicited.
+  Stock Community Controller logs unsolicited diagnose lines to its MDI instead of parsing
+  them, so the flag is meant for the patched app (see Controller patch); the official app
+  parses every diagnose line.
+
+### Files uploaded through the gateway
+The firmware refuses downloads while it moves, and an app that did not start a job has no
+copy of the playing file, so it cannot show the job's G-code or follow its progress.
+
+- Keep: every upload that completes through the gateway (machine B4) is stored under
+  `<state dir>/files/` with its remote path, the client's B1 MD5 and the bytes exactly as
+  uploaded (the `.lz` form when the client compressed it, which is also what the firmware
+  serves for that path). Total size is capped at 200 MiB, oldest evicted first; a file
+  larger than the cap is not kept. Writes are atomic like the config copy.
+- Serve: a client `download` of a path whose stored upload path is the same path or the
+  same path plus `.lz` is relayed normally first; on a refusal (gateway busy, or machine
+  B5 + `error: Machine is busy.` before B1) it is served from the stored copy with the
+  stored MD5, like the config fallback.
+- Forget: an `mv`/`rm` line naming the path drops its copy; a new upload of the same path
+  replaces it.
+- Playing announcement (flag `-sync-clients`): when a `play <path>` line's output contains
+  the firmware's `Playing <path>` text, that 90 frame is also sent to every other client.
+  The patched app uses it to open that file (downloading it, which the gateway serves from
+  its copy while the machine moves).
+
+### Serial trace
+- Flag `-trace <file>` (off by default) appends one line per frame written to or read from
+  the machine: RFC 3339 nanosecond time, direction, origin (client id, `gateway` or
+  `machine`), frame type, length, and the payload as escaped text (hex for B-frame data).
+  Unframed bytes are logged as `RAW`. The file rotates at 50 MiB, keeping one old file.
+  It replaces the external `socat` tap used to find the frame-loss bug.
+
 ### Discovery (G2)
 - Every 1 s, broadcast `<name>,<ip>,2222,0` to UDP port 3333 on every IPv4 broadcast
   address of the up, non-loopback interfaces. Name default `Carvera Air (Pi)`, deliberately
@@ -393,7 +461,8 @@ fallback copy and uses it only when a config download would otherwise be refused
 
 Flags: `-serial` (default `/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A50285BI-if00-port0`),
 `-baud` (115200), `-listen` (`:2222`), `-name` (`Carvera Air (Pi)`), `-pace` (5ms),
-`-log-level` (info), `-state-dir` (`/var/lib/carvera-gateway`).
+`-log-level` (info), `-state-dir` (`/var/lib/carvera-gateway`), `-sync-clients` (false),
+`-trace` (empty: off).
 
 ## Known limitations
 
