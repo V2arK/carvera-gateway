@@ -261,6 +261,10 @@ func (l *Link) Run(ctx context.Context) error {
 			case fn := <-l.prio:
 				fn()
 			case fn := <-l.reqs:
+				// Priority closures posted after the outer check but before
+				// this select are as ready as fn, and select picks among
+				// ready cases at random; they must still run first.
+				l.drainPriority()
 				fn()
 			case ev := <-events:
 				l.handleRead(ev)
@@ -277,6 +281,18 @@ func (l *Link) Run(ctx context.Context) error {
 			reopenArmed = true
 		}
 		l.pump()
+	}
+}
+
+// drainPriority runs every priority closure already posted.
+func (l *Link) drainPriority() {
+	for {
+		select {
+		case fn := <-l.prio:
+			fn()
+		default:
+			return
+		}
 	}
 }
 
