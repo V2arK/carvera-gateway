@@ -24,6 +24,9 @@ const ConfigPath = "/sd/config.txt"
 const (
 	// configCopyFile holds the MD5 line, a newline and the bytes.
 	configCopyFile = "config.txt.copy"
+	// tmpSuffix and probeSuffix name the temp files beside configCopyFile.
+	tmpSuffix   = ".tmp"
+	probeSuffix = ".probe"
 	// lzSuffix marks a compressed upload; the firmware stores it under the
 	// name without the suffix once decompressed (protocol.md §3).
 	lzSuffix = ".lz"
@@ -57,8 +60,26 @@ func NewConfigCopy(dir string, log *slog.Logger) *ConfigCopy {
 		return c
 	}
 	c.dir = dir
+	c.removeLeftovers()
 	c.load()
 	return c
+}
+
+// removeLeftovers deletes temp and probe files a crash or power cut left
+// behind; nothing else ever cleans them up.
+func (c *ConfigCopy) removeLeftovers() {
+	for _, pattern := range []string{configCopyFile + tmpSuffix + "*", configCopyFile + probeSuffix + "*"} {
+		names, err := filepath.Glob(filepath.Join(c.dir, pattern))
+		if err != nil {
+			c.log.Warn("cannot list leftover config copy files", "err", err)
+			continue
+		}
+		for _, name := range names {
+			if err := os.Remove(name); err != nil {
+				c.log.Warn("cannot delete leftover config copy file", "path", name, "err", err)
+			}
+		}
+	}
 }
 
 // probeDir checks that dir exists, or can be created, and takes a file. A
@@ -71,7 +92,7 @@ func probeDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(dir, configCopyFile+".probe*")
+	f, err := os.CreateTemp(dir, configCopyFile+probeSuffix+"*")
 	if err != nil {
 		return err
 	}
@@ -125,7 +146,7 @@ func (c *ConfigCopy) Remember(data []byte, md5 string, gen uint64) {
 		c.log.Info("not remembering config downloaded before it may have changed")
 		return
 	}
-	if c.md5 == md5 {
+	if c.data != nil && strings.EqualFold(c.md5, md5) {
 		// Every controller downloads config.txt on connect; rewriting the
 		// same bytes would only wear the Pi's SD card.
 		return
@@ -143,7 +164,7 @@ func (c *ConfigCopy) Remember(data []byte, md5 string, gen uint64) {
 // persist replaces the file atomically, so a power cut leaves the old copy
 // or the new one, never a torn file.
 func (c *ConfigCopy) persist() error {
-	tmp, err := os.CreateTemp(c.dir, configCopyFile+".tmp*")
+	tmp, err := os.CreateTemp(c.dir, configCopyFile+tmpSuffix+"*")
 	if err != nil {
 		return err
 	}
@@ -214,8 +235,16 @@ func (c *ConfigCopy) clear() {
 	if c.dir == "" {
 		return
 	}
-	if err := os.Remove(c.path()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	err := os.Remove(c.path())
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+	case err != nil:
 		c.log.Warn("cannot delete config copy file; forgotten in memory only", "err", err)
+	default:
+		// Without this a power cut could bring the forgotten copy back.
+		if err := syncDir(c.dir); err != nil {
+			c.log.Warn("cannot make config copy deletion durable", "err", err)
+		}
 	}
 }
 
@@ -251,9 +280,14 @@ func (c *ConfigCopy) Serve(ctx context.Context, cl ClientIO) (bool, error) {
 	log.Info("serving config download from the copy")
 	t := &transfer{c: cl, log: log}
 	err := t.serveCopy(ctx, data, md5)
-	if errors.Is(err, errClientCancelled) {
+	switch {
+	case errors.Is(err, errClientCancelled):
 		// The client's own copy matched the MD5.
 		return true, nil
+	case err != nil:
+		// As the relay's finish does, so the client stops waiting at once;
+		// a client that is gone just fails the send, which is logged.
+		sendCancel(cl, log)
 	}
 	return true, err
 }

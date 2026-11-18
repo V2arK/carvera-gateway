@@ -82,12 +82,11 @@ func (d *download) run(b0 frame.Frame) error {
 		d.md5 = string(md5.Payload)
 		d.config.forgetUnlessMD5(d.md5)
 		isPullCandidate = !d.config.holds(d.md5)
-	}
-	if isPullCandidate {
 		// A client whose own copy matches sends B5 and its next lines back
 		// to back, faster than the relay can act on the B5, so lines must
-		// already queue when it gets the B1. Either way the session ends
-		// within seconds: config.txt is small.
+		// already queue when it gets the B1. Whether it then cancels, the
+		// gateway pulls, or the client downloads, the session ends within
+		// seconds: config.txt is small.
 		t.s.AllowQueue()
 	}
 	if err := t.sendClient(md5); err != nil {

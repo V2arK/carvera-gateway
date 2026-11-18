@@ -245,3 +245,36 @@ func TestConfigCopyServeWithoutCopy(t *testing.T) {
 		t.Fatalf("client got %v, want nothing", got)
 	}
 }
+
+func TestConfigCopyRemovesLeftoverTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	remember(newTestCopy(t, dir), configData)
+	for _, name := range []string{configCopyFile + ".tmp123", configCopyFile + ".probe456"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("partial"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkCopy(t, newTestCopy(t, dir), configData)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != configCopyFile {
+		t.Fatalf("state dir holds %v, want only %s", entries, configCopyFile)
+	}
+}
+
+func TestConfigCopyServeFailureCancelsClient(t *testing.T) {
+	c := newTestCopy(t, t.TempDir())
+	remember(c, configData)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cl := newDownloadClient()
+	if served, err := c.Serve(ctx, cl); !served || err == nil {
+		t.Fatalf("Serve = %v, %v; want served with an error", served, err)
+	}
+	got := cl.frames()
+	if len(got) != 2 || got[0].f.Type != frame.TypeFileMD5 || got[1].f.Type != frame.TypeFileCancel {
+		t.Fatalf("client got %v, want B1 then B5", got)
+	}
+}

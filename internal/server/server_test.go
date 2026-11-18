@@ -624,6 +624,23 @@ func TestConfigPullDoesNotRefuseFollowingLines(t *testing.T) {
 	c.NoFrame(t, textPrefix("Info: download success"), silence)
 }
 
+func TestConfigCancelWithCopyDoesNotRefuseFollowingLines(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Files: map[string][]byte{configPath: configData}})
+	h.rememberConfig(configData)
+	c := h.dial()
+	c.Send(configB0())
+	c.Expect(t, isType(frame.TypeFileMD5), eventually)
+	// The everyday reconnect: both sides hold the file, and Community sends
+	// its next line right behind the B5.
+	c.Send(frame.Frame{Type: frame.TypeFileCancel})
+	c.Send(a2("time"))
+	c.Expect(t, textPrefix("time = "), eventually)
+	c.NoFrame(t, textPrefix("error: Machine is busy."), silence)
+	if n := h.received(isType(frame.TypeFileData)); n != 0 {
+		t.Fatalf("fake got %d B3 although the copy matched", n)
+	}
+}
+
 func TestConfigFallbackWhenMachineBusy(t *testing.T) {
 	h := newHarness(t, fakemachine.Options{Files: map[string][]byte{configPath: configData}})
 	h.rememberConfig(configData)
@@ -742,9 +759,11 @@ func TestConfigForgottenAfterQueuedConfigSetRuns(t *testing.T) {
 	b := h.dial()
 	a.Send(a2(slowLine))
 	h.waitFor("slow line at the fake", func() bool { return h.received(isA2(slowLine)) == 1 })
+	gen := h.config.Generation()
 	b.Send(a2("config-set sd a b"))
-	// Lets the server queue B's line before A's download asks for the link.
-	time.Sleep(100 * time.Millisecond)
+	// The submit-time forget follows the line's Submit, so once the
+	// generation moves the line is queued ahead of A's download B0.
+	h.waitFor("submit-time forget", func() bool { return h.config.Generation() > gen })
 	// The link goes to the waiting download before the queued line, so the
 	// download sees the file as it was before config-set.
 	if _, err := a.Download(configPath); err != nil {
