@@ -66,6 +66,13 @@ func (l *Link) Submit(clientID uint64, text string) <-chan struct{} {
 }
 
 func (l *Link) enqueue(t *txn) {
+	if proto.IsDiagnose(t.text) {
+		// Only the gateway writes diagnose: a client's 82 would otherwise
+		// be taken by the shared cache and its line wait out its limit.
+		l.requestDiag(t.client)
+		close(t.done)
+		return
+	}
 	if l.session != nil && !l.session.isMachineDone && !l.session.isQueueAllowed {
 		// A transfer can hold the link for minutes; a jog or play that ran
 		// when it ends would move the machine long after the operator asked.

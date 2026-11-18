@@ -225,7 +225,7 @@ Protocol details, with sources, are in [protocol.md](protocol.md). The load-bear
 | Command | Ends on | Time limit |
 |---|---|---|
 | `ls`, `rm`, `mv`, `mkdir` | an 84 or 85 frame | 5 s |
-| `diagnose` | an 82 frame | 5 s |
+| `diagnose` | not a client transaction: answered by the diagnose cache (see "Switch state (diagnose)") | — |
 | `version`, `model`, `ftype`, `time` | a 90 frame starting with `version = ` / `model = ` / `ftype = ` / `time = ` | 5 s |
 | `$H`, and G-code lines with a `G28`, `G38.*`, `M6` or `M490`–`M499` word anywhere (see below) | a complete line `ok` or `error...` | 120 s |
 | `$J ...`, `$X`, `time <n>`, `play`, `goto`, `progress`, `config-*`, `echo`, `cat`, anything not listed | the end marker (below) | 5 s |

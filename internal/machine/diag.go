@@ -25,11 +25,6 @@ const (
 	// diagReadWait ends a read's transaction when its reply is late, so the
 	// queue moves on; the read itself stays outstanding.
 	diagReadWait = 500 * time.Millisecond
-	// diagReadExpiry is how long an unanswered read blocks the next one. The
-	// firmware runs no console lines during a dwell, $H, a tool change or
-	// probing, and stacked reads would fill its 255-byte console ring and
-	// push out abort or suspend.
-	diagReadExpiry = 60 * time.Second
 	// diagRequestWait bounds how long a client request waits, counted from
 	// the request; then it gets the last cached frame.
 	diagRequestWait = 2 * time.Second
@@ -58,7 +53,9 @@ type diagState struct {
 	statusKey    string
 	hasStatusKey bool
 	isPlaying    bool
-	clients      map[uint64]*diagClient
+	// isPushPending holds back a push while a transfer session runs.
+	isPushPending bool
+	clients       map[uint64]*diagClient
 }
 
 type diagRead struct {
@@ -221,7 +218,7 @@ func (l *Link) diagReadDue(now time.Time) (bool, time.Time) {
 		return false, time.Time{}
 	}
 	if d.read != nil {
-		return false, d.read.at.Add(diagReadExpiry)
+		return false, d.read.at.Add(l.cfg.DiagReadExpiry)
 	}
 	if l.isDiagWanted() {
 		return true, time.Time{}
@@ -229,10 +226,16 @@ func (l *Link) diagReadDue(now time.Time) (bool, time.Time) {
 	if !l.cfg.SyncClients {
 		return false, time.Time{}
 	}
-	next := d.lastRead.Add(l.cfg.DiagRefresh)
+	var next time.Time
+	if l.cfg.DiagRefresh > 0 {
+		next = d.lastRead.Add(l.cfg.DiagRefresh)
+	}
 	// While a job plays only the slow refresh and client requests read.
-	if at := d.dirtyAt.Add(diagTriggerDelay); d.isDirty && !d.isPlaying && at.Before(next) {
+	if at := d.dirtyAt.Add(diagTriggerDelay); d.isDirty && !d.isPlaying && (next.IsZero() || at.Before(next)) {
 		next = at
+	}
+	if next.IsZero() {
+		return false, next
 	}
 	if !now.Before(next) {
 		return true, time.Time{}
@@ -240,10 +243,10 @@ func (l *Link) diagReadDue(now time.Time) (bool, time.Time) {
 	return false, next
 }
 
-// expireDiagRead gives up on a read unanswered for diagReadExpiry.
+// expireDiagRead gives up on a read unanswered for DiagReadExpiry.
 func (l *Link) expireDiagRead(now time.Time) {
-	if r := l.diag.read; r != nil && now.Sub(r.at) >= diagReadExpiry {
-		l.log.Warn("diagnose read unanswered; reading again allowed", "after", diagReadExpiry)
+	if r := l.diag.read; r != nil && now.Sub(r.at) >= l.cfg.DiagReadExpiry {
+		l.log.Warn("diagnose read unanswered; reading again allowed", "after", l.cfg.DiagReadExpiry)
 		l.diag.read = nil
 	}
 }
@@ -285,9 +288,24 @@ func (l *Link) noteDiag(f frame.Frame, wire []byte, now time.Time) {
 	if l.cur != nil && l.cur.isGateway {
 		l.endTxn(l.cur)
 	}
-	if l.cfg.SyncClients {
+	if !l.cfg.SyncClients {
+		return
+	}
+	if l.session != nil {
+		// A push would land in the transfer owner's stream mid-transfer.
+		d.isPushPending = true
+		return
+	}
+	l.pushDiag()
+}
+
+// diagSessionEnded pushes a frame that arrived during the session.
+func (l *Link) diagSessionEnded() {
+	if l.diag.isPushPending {
+		l.diag.isPushPending = false
 		l.pushDiag()
 	}
+	l.diagTrigger("session ended")
 }
 
 // pushDiag sends the new frame to every client whose last 82 differs in any
@@ -314,6 +332,13 @@ func (l *Link) noteStatusDiag(payload []byte) {
 	}
 	d.statusKey = key
 	d.hasStatusKey = true
+}
+
+// diagHaltConfirmed stops an unanswered read from blocking the next one: the
+// halt cut short whatever kept it from running.
+func (l *Link) diagHaltConfirmed() {
+	l.diag.read = nil
+	l.diagTrigger("halt confirmed")
 }
 
 // diagLinkOpened forgets the outstanding read, which the new port will never

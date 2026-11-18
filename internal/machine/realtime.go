@@ -190,10 +190,7 @@ func (l *Link) confirmHalt(reason string) {
 	l.log.Info("halt confirmed", "by", reason)
 	l.endHaltedTxn()
 	l.halt = nil
-	// An unanswered read stops blocking the next one here (docs/design.md
-	// "Switch state"): the halt cut short whatever kept it from running.
-	l.diag.read = nil
-	l.diagTrigger("halt confirmed")
+	l.diagHaltConfirmed()
 }
 
 // endHaltedTxn ends the in-flight transaction if its line went out before
@@ -243,6 +240,9 @@ func (l *Link) priority(o Origin, text string) {
 	// abort) would undo it. Only this line is re-sent from now on.
 	p := &priorityLine{text: text, origin: o}
 	l.pendingPriority = p
+	// A diagnose the client sends next must not get a frame from before
+	// its own abort, suspend or resume.
+	l.diagTrigger("priority line queued")
 	l.queuePriority(p)
 }
 

@@ -79,8 +79,14 @@ type Config struct {
 	// and on the slow refresh) and push changed 82 frames to every client.
 	SyncClients bool
 	// DiagRefresh is the slow diagnose refresh with SyncClients, which
-	// catches changes no trigger reveals (a fan switched by the firmware).
+	// catches changes no trigger reveals (a fan switched by the firmware);
+	// zero or less turns the refresh off.
 	DiagRefresh time.Duration
+	// DiagReadExpiry is how long an unanswered diagnose read blocks the
+	// next one. The firmware runs no console lines during a dwell, $H, a
+	// tool change or probing, and stacked reads would fill its 255-byte
+	// console ring and push out abort or suspend.
+	DiagReadExpiry time.Duration
 }
 
 // DefaultConfig returns the timings from the design.
@@ -99,6 +105,7 @@ func DefaultConfig() Config {
 		AfterSessionGap:    50 * time.Millisecond,
 		PriorityResend:     2500 * time.Millisecond,
 		DiagRefresh:        10 * time.Second,
+		DiagReadExpiry:     time.Minute,
 	}
 }
 

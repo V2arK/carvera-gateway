@@ -144,7 +144,7 @@ func (l *Link) endSession() {
 	l.session = nil
 	l.holding.Store(false)
 	l.sessionEnded = time.Now()
-	l.diagTrigger("session ended")
+	l.diagSessionEnded()
 	l.failSessionWrites()
 	if !s.isEnded {
 		s.isEnded = true

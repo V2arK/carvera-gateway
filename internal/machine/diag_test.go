@@ -352,3 +352,111 @@ func TestDiagReadTracedAsGateway(t *testing.T) {
 		t.Fatalf("trace has %d diagnose writes, want 1:\n%s", reads, data)
 	}
 }
+
+func TestDiagSubmittedDiagnoseUsesCacheWithoutStallingQueue(t *testing.T) {
+	h := newRealisticHarness(t, fakemachine.Options{})
+	h.waitClosed(h.link.Submit(1, "diagnose"), time.Second, "submitted diagnose")
+	h.waitFor(eventually, "reply", func() bool { return h.sink.count(diagTo(1, "")) == 1 })
+	h.waitClosed(h.link.Submit(1, "version"), time.Second, "version after diagnose")
+	if n := h.wire.count(isDiagWrite); n != 1 {
+		t.Fatalf("gateway wrote %d diagnose reads, want 1", n)
+	}
+}
+
+// outstandingRead leaves one gateway read unanswered behind a console hold.
+func (h *harness) outstandingRead() {
+	h.t.Helper()
+	h.m.HoldConsole(time.Hour)
+	h.link.Diagnose(1)
+	h.waitFor(eventually, "held read written", func() bool { return h.wire.count(isDiagWrite) == 1 })
+	time.Sleep(silence)
+	h.link.Diagnose(2)
+	time.Sleep(silence)
+	if n := h.wire.count(isDiagWrite); n != 1 {
+		h.t.Fatalf("gateway wrote %d reads with one outstanding, want 1", n)
+	}
+}
+
+func TestDiagHaltReleasesOutstandingRead(t *testing.T) {
+	h := newRealisticHarness(t, fakemachine.Options{})
+	h.outstandingRead()
+	h.link.Realtime(testOrigin, 0x18)
+	h.waitFor(eventually, "read after the halt", func() bool { return h.wire.count(isDiagWrite) == 2 })
+}
+
+func TestDiagReopenReleasesOutstandingRead(t *testing.T) {
+	h := newRealisticHarness(t, fakemachine.Options{})
+	h.outstandingRead()
+	h.unplug()
+	h.waitFor(eventually, "link down", func() bool { return !h.link.Up() })
+	h.replug()
+	h.waitFor(eventually, "link up", h.link.Up)
+	h.link.Diagnose(3)
+	h.waitFor(eventually, "read after the reopen", func() bool { return h.wire.count(isDiagWrite) == 2 })
+}
+
+func TestDiagReadExpiryReleasesOutstandingRead(t *testing.T) {
+	const expiry = 1500 * time.Millisecond
+	h := newRealisticHarness(t, fakemachine.Options{}, func(c *Config) { c.DiagReadExpiry = expiry })
+	h.m.HoldConsole(time.Hour)
+	h.link.Diagnose(1)
+	h.waitFor(eventually, "held read written", func() bool { return h.wire.count(isDiagWrite) == 1 })
+	first, _ := h.writeTime(isDiagWrite, 0)
+	time.Sleep(designPollDiag)
+	h.link.Diagnose(2)
+	h.waitFor(eventually, "read after the expiry", func() bool { return h.wire.count(isDiagWrite) == 2 })
+	second, _ := h.writeTime(isDiagWrite, 1)
+	if d := second.Sub(first); d < expiry {
+		t.Fatalf("second read written %v after the first, before the %v expiry", d, expiry)
+	}
+}
+
+func TestDiagZeroRefreshDoesNotLoop(t *testing.T) {
+	h := newRealisticHarness(t, fakemachine.Options{}, syncClients, refreshEvery(0))
+	h.link.Join(1)
+	h.waitFor(eventually, "first push", func() bool { return h.sink.count(diagTo(1, "")) == 1 })
+	time.Sleep(silence)
+	n := h.wire.count(isDiagWrite)
+	time.Sleep(time.Second)
+	if m := h.wire.count(isDiagWrite); m != n {
+		t.Fatalf("gateway wrote %d reads with the refresh off and nothing changing, want 0", m-n)
+	}
+}
+
+func TestDiagReplyAfterOwnPriorityLineNotStale(t *testing.T) {
+	h := newRealisticHarness(t, fakemachine.Options{})
+	h.diagnose(1, 1)
+	h.m.SetDiag("E", "1,0,0,0,0,0,0,0")
+	h.link.Priority(Origin{Client: 1}, "abort")
+	h.link.Diagnose(1)
+	h.waitFor(eventually, "second reply", func() bool { return h.sink.count(diagTo(1, "")) == 2 })
+	if n := h.sink.count(diagTo(1, "|E:1,")); n != 1 {
+		t.Fatal("reply after the client's abort is the frame cached before it")
+	}
+}
+
+func TestDiagFrameDuringSessionPushedAfterIt(t *testing.T) {
+	const hold = 1500 * time.Millisecond
+	h := newRealisticHarness(t, fakemachine.Options{}, syncClients)
+	h.link.Join(1)
+	h.link.Join(2)
+	h.waitFor(eventually, "first pushes", func() bool { return h.sink.count(anyDiag) == 2 })
+	time.Sleep(designDiagFresh + 100*time.Millisecond)
+	h.m.HoldConsole(hold)
+	held := time.Now()
+	h.link.Diagnose(3)
+	h.waitFor(eventually, "held read written", func() bool { return h.wire.count(isDiagWrite) == 2 })
+	h.m.SetDiag("L", "1,0")
+	s := h.openWhenFree(9)
+	// The held read's 82 arrives while the session runs.
+	time.Sleep(time.Until(held.Add(hold + 2*silence)))
+	for c := uint64(1); c <= 2; c++ {
+		if n := h.sink.count(diagTo(c, "|L:1,")); n != 0 {
+			t.Fatalf("client %d got a push during a transfer session", c)
+		}
+	}
+	s.Close(false)
+	for c := uint64(1); c <= 2; c++ {
+		h.waitFor(eventually, "push after the session", func() bool { return h.sink.count(diagTo(c, "|L:1,")) == 1 })
+	}
+}
