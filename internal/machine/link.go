@@ -177,6 +177,8 @@ type conn struct {
 // readEvent carries scanned items or the read error that ends the conn; one
 // channel keeps the final items ordered before the error.
 type readEvent struct {
+	// at is when the read returned, for the serial trace.
+	at    time.Time
 	items []frame.Item
 	err   error
 }
@@ -323,6 +325,7 @@ func (c *conn) read() {
 			ev.items = sc.Feed(buf[:n])
 		}
 		ev.err = err
+		ev.at = time.Now()
 		if len(ev.items) != 0 || err != nil {
 			select {
 			case c.events <- ev:
@@ -338,7 +341,7 @@ func (c *conn) read() {
 
 func (l *Link) handleRead(ev readEvent) {
 	for _, it := range ev.items {
-		l.traceRead(it)
+		l.traceRead(ev.at, it)
 		l.route(it)
 	}
 	if ev.err != nil {
@@ -371,10 +374,12 @@ func (l *Link) abandonTransfer() {
 		time.Sleep(d)
 	}
 	cancel := frame.Frame{Type: frame.TypeFileCancel}
-	l.cfg.Tracer.Frame(trace.DirWrite, trace.OriginGateway, cancel)
 	if _, err := l.conn.port.Write(frame.Encode(cancel)); err != nil {
+		l.cfg.Tracer.FailedWrite(time.Now(), trace.OriginGateway, cancel)
 		l.log.Debug("cannot cancel the transfer on a closing port", "err", err)
+		return
 	}
+	l.cfg.Tracer.Frame(time.Now(), trace.DirWrite, trace.OriginGateway, cancel)
 }
 
 func (l *Link) closeConn() {
@@ -446,9 +451,16 @@ func (l *Link) write(f frame.Frame, origin string) bool {
 	if d := time.Until(l.nextWrite); d > 0 {
 		time.Sleep(d)
 	}
+	// Stamped just before the write, so the trace orders wire events, not the
+	// Run loop's handling of them.
+	at := time.Now()
 	_, err := l.conn.port.Write(frame.Encode(f))
 	now := time.Now()
-	l.cfg.Tracer.Frame(trace.DirWrite, origin, f)
+	if err != nil {
+		l.cfg.Tracer.FailedWrite(at, origin, f)
+	} else {
+		l.cfg.Tracer.Frame(at, trace.DirWrite, origin, f)
+	}
 	l.nextWrite = now.Add(l.cfg.Pace)
 	if f.Type == frame.TypeFileCancel {
 		// The firmware needs this long to leave a transfer before it can act
@@ -467,12 +479,12 @@ func (l *Link) writeLine(text, origin string) bool {
 	return l.write(frame.Frame{Type: frame.TypeCtrlMulti, Payload: []byte(text)}, origin)
 }
 
-func (l *Link) traceRead(it frame.Item) {
+func (l *Link) traceRead(at time.Time, it frame.Item) {
 	if it.Frame == nil {
-		l.cfg.Tracer.Raw(trace.DirRead, trace.OriginMachine, it.Raw)
+		l.cfg.Tracer.Raw(at, trace.DirRead, trace.OriginMachine, it.Raw)
 		return
 	}
-	l.cfg.Tracer.Frame(trace.DirRead, trace.OriginMachine, *it.Frame)
+	l.cfg.Tracer.Frame(at, trace.DirRead, trace.OriginMachine, *it.Frame)
 }
 
 // clientOrigin names a client in the serial trace.

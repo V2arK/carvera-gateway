@@ -1590,3 +1590,31 @@ func TestTraceRecordsSubmitAndReplyInOrderWithClientID(t *testing.T) {
 		t.Fatalf("sent=%d reply=%d polls=%d in trace:\n%s", sent, reply, polls, data)
 	}
 }
+
+func TestTraceMarksFailedWrite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "trace.log")
+	tr, err := trace.Open(path, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness(t, fakemachine.Options{}, func(c *Config) { c.Tracer = tr })
+	h.failWrites(func(f frame.Frame) bool { return f.Type == frame.TypeCtrlMulti })
+	h.link.Submit(4, "G0 X1")
+	h.waitFor(eventually, "link down", func() bool { return !h.link.Up() })
+	h.stop()
+	tr.Close()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var failed bool
+	for _, l := range strings.Split(string(data), "\n") {
+		if strings.Contains(l, " > 4 A2 ") && strings.HasSuffix(l, " ERR") {
+			failed = true
+		}
+	}
+	if !failed {
+		t.Fatalf("no ERR line for the failed write in trace:\n%s", data)
+	}
+}
