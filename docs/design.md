@@ -120,9 +120,10 @@ Protocol details, with sources, are in [protocol.md](protocol.md). The load-bear
     flight, and at least 50 ms have passed since a transfer session ended (the firmware
     prints its download/upload text then).
   - An out-of-band frame (A1 byte, priority line, B5) is written at once if no `?` is
-    unanswered; otherwise as soon as that 81 arrives (the 1 s expiry is the limit). A busy
-    firmware would truncate it anyway, and while the machine moves its waits keep reading,
-    so the 81 arrives about 35 ms after its `?`. The halt loop's B5 and its 0x18 50 ms later
+    unanswered; otherwise as soon as that 81 arrives, but never later than 100 ms after it
+    was queued (a moving machine answers in about 35 ms; a `?` that is never answered, e.g.
+    while the firmware is stuck in an untracked transfer, must not hold a halt). Whenever
+    the gate opens, pending out-of-band frames are written before any `?`. The halt loop's B5 and its 0x18 50 ms later
     each follow this rule.
   - Inside a transfer session the protocol is lock-step and polls are paused, as before.
 - The host sees machine output in chunks about 16 ms apart (observed; inferred to be the
