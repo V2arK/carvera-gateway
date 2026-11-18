@@ -64,8 +64,8 @@ func checkOneUnconsumed(t *testing.T, h *harness) {
 	status := h.statusTimes()
 	waits := h.outOfBandWaits()
 	for _, w := range waits {
-		if w < designOOBWaitMax {
-			t.Fatalf("out-of-band frame written past an unanswered `?` after waiting %v, want >= %v", w, designOOBWaitMax)
+		if w < designOOBWaitMax || w > designOOBWaitMax+gateSlack {
+			t.Fatalf("out-of-band frame written past an unanswered `?` after waiting %v, want %v (+%v)", w, designOOBWaitMax, gateSlack)
 		}
 	}
 	held := 0
@@ -478,5 +478,48 @@ func TestHaltBehindQueuedStatusDuringBusyHandler(t *testing.T) {
 		t.Fatalf("link wrote 0x18 %d times in %v, want at most 3", n, took)
 	}
 	h.waitClosed(set, eventually, "config-set")
+	checkOneUnconsumed(t, h)
+}
+
+func TestLinesNotStarvedByKeepaliveStream(t *testing.T) {
+	h := newRealisticHarness(t, fakemachine.Options{})
+	h.waitFor(eventually, "first status", func() bool { return h.cache.State() != "" })
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		tick := time.NewTicker(30 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+				h.link.Realtime(0x1A)
+			}
+		}
+	}()
+	defer func() {
+		close(stop)
+		wg.Wait()
+	}()
+	time.Sleep(100 * time.Millisecond)
+	// Besides the 40 ms hold the line may meet one status reply (gated) and
+	// the pacing gap.
+	const statusReply = 50 * time.Millisecond
+	limit := designPollAfterOOB + statusReply + DefaultConfig().Pace + gateSlack
+	start := time.Now()
+	h.waitClosed(h.link.Submit(1, "version"), eventually, "version under the keepalive stream")
+	w, ok := h.writeTime(isA2("version"), 0)
+	if !ok {
+		t.Fatal("version never written")
+	}
+	if d := w.Sub(start); d > limit {
+		t.Fatalf("version written %v after Submit under the keepalive stream, want within %v", d, limit)
+	}
+	if n := h.sink.count(deliveredText(1, "version = ")); n != 1 {
+		t.Fatalf("version got %d replies, want 1", n)
+	}
 	checkOneUnconsumed(t, h)
 }

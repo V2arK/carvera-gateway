@@ -132,6 +132,9 @@ type Link struct {
 	poll       pollState
 	sessionOut []*sessionWrite
 	gate       *time.Timer
+	// lineHold is when the line or B0 that an out-of-band frame held may go;
+	// zero until a line is otherwise ready to be written.
+	lineHold time.Time
 	// quietUntil holds every write after a B5 while the firmware leaves its
 	// transfer; sessionEnded starts the after-session gap.
 	quietUntil   time.Time

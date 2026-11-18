@@ -119,19 +119,29 @@ func (l *Link) writeNext(now time.Time) bool {
 		return l.writeSession()
 	}
 	// A line or a B0 makes the firmware print, so it waits for the pending
-	// status reply, the transaction before it, the text the firmware prints
-	// after a transfer, and an out-of-band frame's handler, which may still
-	// be busy or printing (abort's reply).
-	if l.cur != nil || l.unanswered != nil || now.Before(l.sessionEnded.Add(l.cfg.AfterSessionGap)) ||
-		now.Before(l.lastOOB.Add(l.cfg.PollAfterOutOfBand)) {
+	// status reply, the transaction before it, and the text the firmware
+	// prints after a transfer.
+	isOpenWaiting := l.pendingOpen != nil && l.halt == nil
+	if !isOpenWaiting && len(l.queue) == 0 {
+		l.lineHold = time.Time{}
 		return false
 	}
-	if l.pendingOpen != nil && l.halt == nil {
+	if l.cur != nil || l.unanswered != nil || now.Before(l.sessionEnded.Add(l.cfg.AfterSessionGap)) {
+		return false
+	}
+	// It also waits for an out-of-band frame's handler, which may still be
+	// busy or printing (abort's reply). The hold counts from the first such
+	// frame, like a poll's deferral, so a keepalive stream cannot starve it.
+	if l.lineHold.IsZero() {
+		l.lineHold = l.lastOOB.Add(l.cfg.PollAfterOutOfBand)
+	}
+	if now.Before(l.lineHold) {
+		return false
+	}
+	l.lineHold = time.Time{}
+	if isOpenWaiting {
 		l.grantOpen()
 		return true
-	}
-	if len(l.queue) == 0 {
-		return false
 	}
 	t := l.queue[0]
 	l.queue[0] = nil
@@ -218,7 +228,7 @@ func (l *Link) armGate(now time.Time) {
 		consider(l.quietUntil)
 		if len(l.queue) != 0 || l.pendingOpen != nil {
 			consider(l.sessionEnded.Add(l.cfg.AfterSessionGap))
-			consider(l.lastOOB.Add(l.cfg.PollAfterOutOfBand))
+			consider(l.lineHold)
 		}
 	}
 	if next.IsZero() {
