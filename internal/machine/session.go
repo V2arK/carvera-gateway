@@ -36,6 +36,10 @@ type Session struct {
 	done  chan struct{}
 	// isEnded is owned by the Run goroutine and guards closing done.
 	isEnded bool
+	// isMachineDone is set, on the Run goroutine, once the machine sent B4
+	// or B5: the firmware has left the transfer and only closing text is
+	// still relayed, so lines may queue again.
+	isMachineDone bool
 }
 
 type openReq struct {
@@ -141,6 +145,9 @@ func (l *Link) routeSession(f frame.Frame, wire []byte) {
 	case f.Type == frame.TypeText && proto.IsStaleMarker(f.Payload):
 		return
 	case f.Type == frame.TypeText && !proto.IsBroadcastText(f.Payload), isTransferFrame(f.Type):
+		if f.Type == frame.TypeFileEnd || f.Type == frame.TypeFileCancel {
+			l.session.isMachineDone = true
+		}
 		select {
 		case l.session.in <- f:
 		default:

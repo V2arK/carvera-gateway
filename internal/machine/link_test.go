@@ -964,3 +964,168 @@ func TestUnlockEndsHaltedTransaction(t *testing.T) {
 	h.waitClosed(homing, eventually, "halted $H")
 	h.waitClosed(unlock, eventually, "$X")
 }
+
+const busyReply = "error: Machine is busy.\r\n"
+
+// slowConfigSet holds the queue for slowConfigDelay, so tests can queue
+// lines behind it.
+const (
+	slowConfigSet   = "config-set sd slow v"
+	slowConfigDelay = time.Second
+)
+
+func slowScript() map[string]fakemachine.Reply {
+	return map[string]fakemachine.Reply{
+		slowConfigSet: {Delay: slowConfigDelay, Frames: []frame.Frame{frame.Text("sd: slow has been set to v\r\n")}},
+	}
+}
+
+func hasA2Prefix(prefix string) func(frame.Frame) bool {
+	return func(f frame.Frame) bool {
+		return f.Type == frame.TypeCtrlMulti && strings.HasPrefix(string(f.Payload), prefix)
+	}
+}
+
+func TestLinesDuringTransferAreRefused(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	s, err := h.link.Open(context.Background(), 9)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	const versions = 300
+	var dones []<-chan struct{}
+	for range versions {
+		dones = append(dones, h.link.Submit(1, "version"))
+	}
+	dones = append(dones, h.link.Submit(2, "$J G91 X10"))
+	for i, d := range dones {
+		h.waitClosed(d, eventually, fmt.Sprintf("line %d during the transfer", i))
+	}
+	if n := h.sink.count(deliveredText(1, busyReply)); n != versions {
+		t.Fatalf("client 1 got %d busy errors, want %d", n, versions)
+	}
+	if n := h.sink.count(deliveredText(2, busyReply)); n != 1 {
+		t.Fatalf("client 2 got %d busy errors, want 1", n)
+	}
+	s.Close(false)
+	h.waitClosed(h.link.Submit(3, "model"), eventually, "model after the transfer")
+	time.Sleep(silence)
+	if n := h.received(isA2("version")) + h.received(hasA2Prefix("$J")); n != 0 {
+		t.Fatalf("fake received %d lines sent during the transfer", n)
+	}
+}
+
+func TestQueuePerClientCap(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Script: slowScript()})
+	slow := h.link.Submit(1, slowConfigSet)
+	h.waitFor(eventually, "slow line at the fake", func() bool { return h.received(hasA2Prefix(slowConfigSet)) == 1 })
+	var dones []<-chan struct{}
+	for i := range maxQueuedPerClient + 1 {
+		dones = append(dones, h.link.Submit(1, fmt.Sprintf("config-set sd k%d v", i)))
+	}
+	other := h.link.Submit(2, "config-set sd other v")
+	h.waitClosed(dones[maxQueuedPerClient], eventually, "line over the cap")
+	if isClosed(slow) {
+		t.Fatal("slow line ended before the cap was checked")
+	}
+	if n := h.sink.count(deliveredText(1, busyReply)); n != 1 {
+		t.Fatalf("client 1 got %d busy errors, want 1", n)
+	}
+	for _, d := range append(dones[:maxQueuedPerClient], other) {
+		h.waitClosed(d, eventually, "queued line")
+	}
+	if n := h.sink.count(func(r record) bool { return textIs("sd: k")(r) }); n != maxQueuedPerClient {
+		t.Fatalf("%d capped lines ran, want %d", n, maxQueuedPerClient)
+	}
+	if n := h.sink.count(deliveredText(2, "sd: other has been set")); n != 1 {
+		t.Fatalf("other client's line ran %d times, want 1", n)
+	}
+	if n := h.sink.count(deliveredText(2, busyReply)); n != 0 {
+		t.Fatalf("other client got %d busy errors", n)
+	}
+}
+
+func TestQueueDropsDuplicateLine(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Script: slowScript()})
+	slow := h.link.Submit(1, slowConfigSet)
+	h.waitFor(eventually, "slow line at the fake", func() bool { return h.received(hasA2Prefix(slowConfigSet)) == 1 })
+	first := h.link.Submit(1, "version")
+	dup := h.link.Submit(1, "version")
+	other := h.link.Submit(2, "version")
+	h.waitClosed(dup, eventually, "duplicate line")
+	if isClosed(slow) || isClosed(first) {
+		t.Fatal("duplicate was not dropped while the original waited")
+	}
+	h.waitClosed(first, eventually, "original line")
+	h.waitClosed(other, eventually, "other client's line")
+	if n := h.received(isA2("version")); n != 2 {
+		t.Fatalf("fake received version %d times, want 2 (one per client)", n)
+	}
+	if n := h.sink.count(deliveredText(1, "version = ")); n != 1 {
+		t.Fatalf("client 1 got %d version replies, want 1", n)
+	}
+	if n := h.sink.count(deliveredText(1, busyReply)); n != 0 {
+		t.Fatalf("duplicate got %d busy errors, want none", n)
+	}
+}
+
+func TestQueueRefusesStaleLines(t *testing.T) {
+	const maxWait = 300 * time.Millisecond
+	h := newHarness(t, fakemachine.Options{Script: slowScript()}, func(c *Config) { c.QueueMaxWait = maxWait })
+	slow := h.link.Submit(1, slowConfigSet)
+	h.waitFor(eventually, "slow line at the fake", func() bool { return h.received(hasA2Prefix(slowConfigSet)) == 1 })
+	start := time.Now()
+	stale := h.link.Submit(2, "version")
+	h.waitClosed(stale, eventually, "stale line")
+	if took := time.Since(start); took < maxWait || isClosed(slow) {
+		t.Fatalf("stale line refused after %v (slow line ended: %v)", took, isClosed(slow))
+	}
+	if n := h.sink.count(deliveredText(2, busyReply)); n != 1 {
+		t.Fatalf("client 2 got %d busy errors, want 1", n)
+	}
+	h.waitClosed(slow, eventually, "slow line")
+	time.Sleep(silence)
+	if n := h.received(isA2("version")); n != 0 {
+		t.Fatalf("fake received the stale line %d times", n)
+	}
+}
+
+func TestQueueWaitBehindBlockingCommandIsNotStale(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Script: map[string]fakemachine.Reply{"$H": okReply(time.Second)}},
+		func(c *Config) { c.QueueMaxWait = 300 * time.Millisecond })
+	homing := h.link.Submit(1, "$H")
+	h.waitFor(eventually, "$H at the fake", func() bool { return h.received(isA2("$H")) == 1 })
+	after := h.link.Submit(2, "version")
+	h.waitClosed(homing, eventually, "$H")
+	h.waitClosed(after, eventually, "line behind $H")
+	if n := h.sink.count(deliveredText(2, "version = ")); n != 1 {
+		t.Fatalf("line behind $H delivered %d replies, want 1", n)
+	}
+	if n := h.sink.count(deliveredText(2, busyReply)); n != 0 {
+		t.Fatalf("line behind $H got %d busy errors", n)
+	}
+}
+
+func TestLinesQueueAfterMachineEndsTransfer(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	s, err := h.link.Open(context.Background(), 9)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	h.m.Emit(frame.Frame{Type: frame.TypeFileEnd, Payload: []byte("ok\r\n")})
+	if f, err := s.Recv(eventually); err != nil || f.Type != frame.TypeFileEnd {
+		t.Fatalf("Recv: %x %v, want the machine B4", f.Type, err)
+	}
+	// The transfer's client saw its B4 and sends its next line while the
+	// session still relays the firmware's closing text.
+	next := h.link.Submit(9, "version")
+	time.Sleep(silence)
+	if isClosed(next) {
+		t.Fatal("line after the machine B4 was refused")
+	}
+	s.Close(false)
+	h.waitClosed(next, eventually, "line after the transfer")
+	if n := h.sink.count(deliveredText(9, "version = ")); n != 1 {
+		t.Fatalf("line after the transfer got %d replies, want 1", n)
+	}
+}

@@ -37,7 +37,6 @@ const (
 	trailingQuiet = 200 * time.Millisecond
 	seqLen        = 4
 	viewLen       = 6
-	busyText      = "error: Machine is busy.\r\n"
 	emptyText     = "error: empty file\r\n"
 )
 
@@ -102,7 +101,7 @@ func (r *Relay) begin(ctx context.Context, clientID uint64, c ClientIO, b0 frame
 	case errors.Is(err, machine.ErrBusy):
 		log.Info("transfer refused: machine busy")
 		if sendCancel(c, log) {
-			if err := c.Send(frame.Text(busyText)); err != nil {
+			if err := c.Send(frame.Text(machine.BusyText)); err != nil {
 				log.Warn("cannot tell client the machine is busy", "err", err)
 			}
 		}

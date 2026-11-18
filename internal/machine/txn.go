@@ -8,8 +8,14 @@ import (
 	"github.com/V2arK/carvera-gateway/internal/proto"
 )
 
-// markerModulus keeps the marker short enough for proto's payload budget.
-const markerModulus = 1000
+const (
+	// markerModulus keeps the marker short enough for proto's payload budget.
+	markerModulus = 1000
+	// maxQueuedPerClient bounds one client's waiting lines, so a client that
+	// keeps sending while the machine is slow cannot build a backlog that
+	// runs long after the operator stopped asking for it.
+	maxQueuedPerClient = 32
+)
 
 // txn is one queued A2 line and the machine output up to its end rule.
 type txn struct {
@@ -29,6 +35,8 @@ type txn struct {
 	isDiscarded bool
 	deadline    *time.Timer
 	quietGen    uint64
+	// queued is when the line entered the queue, for QueueMaxWait.
+	queued time.Time
 }
 
 // followUp routes non-broadcast text outside transactions to the client of
@@ -53,6 +61,33 @@ func (l *Link) Submit(clientID uint64, text string) <-chan struct{} {
 }
 
 func (l *Link) enqueue(t *txn) {
+	if l.session != nil && !l.session.isMachineDone {
+		// A transfer can hold the link for minutes; a jog or play that ran
+		// when it ends would move the machine long after the operator asked.
+		// The stock firmware drops lines during a transfer the same way.
+		// Once the machine has ended the transfer, the session only relays
+		// its closing text, and the transfer's own client may already send
+		// its next line, so lines queue again.
+		l.refuseBusy(t, "transfer running")
+		return
+	}
+	waiting := 0
+	for _, q := range l.queue {
+		if q.client != t.client {
+			continue
+		}
+		if q.text == t.text {
+			// Repeated taps of the same button while the machine is slow.
+			l.log.Debug("dropping line already queued by the client", "client", t.client, "line", t.text)
+			close(t.done)
+			return
+		}
+		waiting++
+	}
+	if waiting >= maxQueuedPerClient {
+		l.refuseBusy(t, "client queue full")
+		return
+	}
 	if fields := strings.Fields(t.text); len(fields) != 0 {
 		switch strings.ToUpper(fields[0]) {
 		case "$X", "M999":
@@ -74,7 +109,40 @@ func (l *Link) enqueue(t *txn) {
 		close(t.done)
 		return
 	}
+	t.queued = time.Now()
 	l.queue = append(l.queue, t)
+}
+
+// refuseBusy answers a line that will not be sent with the firmware's own
+// busy error, which the controllers already show to the operator.
+func (l *Link) refuseBusy(t *txn, reason string) {
+	l.log.Info("refusing line: machine busy", "reason", reason, "client", t.client, "line", t.text)
+	l.sink.Deliver(t.client, frame.Encode(frame.Text(BusyText)))
+	close(t.done)
+}
+
+// expireQueue refuses lines that waited longer than QueueMaxWait: a jog or
+// spindle command that runs long after it was sent is worse than none. Time
+// behind a blocking command does not count, because lines queued after $H or
+// M6 are meant to run when it finishes.
+func (l *Link) expireQueue(now time.Time) {
+	if len(l.queue) == 0 || (l.cur != nil && l.cur.rule.Limit == proto.LongLimit) {
+		return
+	}
+	kept := l.queue[:0]
+	for _, t := range l.queue {
+		since := t.queued
+		if l.longEnded.After(since) {
+			since = l.longEnded
+		}
+		if now.Sub(since) > l.cfg.QueueMaxWait {
+			l.refuseBusy(t, "line waited too long")
+			continue
+		}
+		kept = append(kept, t)
+	}
+	clear(l.queue[len(kept):])
+	l.queue = kept
 }
 
 // Forget drops a disconnected client's queued lines, silences its in-flight
@@ -121,6 +189,7 @@ func (l *Link) FollowUp(clientID uint64, quiet time.Duration) {
 // advance gives a free link to a waiting session first (a transfer client
 // is blocked on it), otherwise starts the next queued transaction.
 func (l *Link) advance() {
+	l.expireQueue(time.Now())
 	if l.conn == nil || l.cur != nil || l.session != nil {
 		return
 	}
@@ -163,6 +232,9 @@ func (l *Link) start(t *txn) {
 func (l *Link) endTxn(t *txn) {
 	if t.deadline != nil {
 		t.deadline.Stop()
+	}
+	if t.rule.Limit == proto.LongLimit {
+		l.longEnded = time.Now()
 	}
 	l.cur = nil
 	close(t.done)

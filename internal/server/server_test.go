@@ -495,12 +495,19 @@ func TestStalledReaderReleasesTransfer(t *testing.T) {
 	aConn.stall()
 	a.Send(frame.Frame{Type: frame.TypeFileStart, Payload: []byte("download " + path + "\n")})
 	h.waitFor("transfer session", h.link.SessionActive)
+	// Lines are refused while the transfer holds the link, not held for later.
 	b.Send(a2("version"))
+	b.Expect(t, textPrefix("error: Machine is busy."), eventually)
 	// Well inside the relay's own 40 s client timeout.
-	b.Expect(t, textPrefix("version = "), 5*time.Second)
-	if h.link.SessionActive() {
-		t.Fatal("stalled client's transfer still holds the link")
+	deadline := time.Now().Add(5 * time.Second)
+	for h.link.SessionActive() {
+		if time.Now().After(deadline) {
+			t.Fatal("stalled client's transfer still holds the link")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
+	b.Send(a2("version"))
+	b.Expect(t, textPrefix("version = "), eventually)
 }
 
 func TestQueueOverflowKeepsConnection(t *testing.T) {

@@ -135,7 +135,20 @@ Protocol details, with sources, are in [protocol.md](protocol.md). The load-bear
 
 ### Command queue and reply routing (G4)
 - All other A2 lines from all clients go into one FIFO and are sent one at a time. A
-  transaction is one line plus the machine output until its end rule:
+  line is never held for long, because a jog, spindle or `play` line that runs long after
+  it was sent moves the machine when the operator no longer expects it. A line is refused
+  with 90 `error: Machine is busy.\r\n` (the firmware's own text, which the controllers
+  already show) instead of queued:
+  - while a transfer session holds the link and the machine has not yet ended the
+    transfer (sent B4 or B5); after that the session only relays closing text, and the
+    transfer's own client may already send its next line, so lines queue again;
+  - when its client already has 32 lines queued.
+- A line identical to one its client already has queued (repeated taps while the machine
+  is slow) is dropped without a reply.
+- A queued line that waited more than 10 s is removed and refused with the same busy
+  error. Time spent behind a blocking (120 s) command does not count, so lines queued
+  after `$H` or `M6` run when it finishes.
+- A transaction is one line plus the machine output until its end rule:
 
 | Command | Ends on | Time limit |
 |---|---|---|

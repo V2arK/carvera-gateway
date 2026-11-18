@@ -24,6 +24,9 @@ const (
 	// lineLostText answers a line that cannot be sent, so the requester
 	// does not wait for a reply that will never come.
 	lineLostText = "error: gateway lost machine link\n"
+	// BusyText is the firmware's own refusal while it is busy, reused for
+	// lines and transfers the gateway refuses for the same reason.
+	BusyText = "error: Machine is busy.\r\n"
 )
 
 // requestBuffer lets callers hand work to the link without waiting for the
@@ -48,6 +51,9 @@ type Config struct {
 	// StatusMaxAge is how long a status reply stays current; a `?` unanswered
 	// for this long is treated as lost.
 	StatusMaxAge time.Duration
+	// QueueMaxWait is how long a line may wait in the queue before it is
+	// refused; time behind a blocking (120 s) command does not count.
+	QueueMaxWait time.Duration
 }
 
 // DefaultConfig returns the timings from the design.
@@ -58,6 +64,7 @@ func DefaultConfig() Config {
 		Quiet:        150 * time.Millisecond,
 		Reopen:       2 * time.Second,
 		StatusMaxAge: 1500 * time.Millisecond,
+		QueueMaxWait: 10 * time.Second,
 	}
 }
 
@@ -106,8 +113,10 @@ type Link struct {
 	session     *Session
 	pendingOpen *openReq
 	follow      followUp
-	halt        *haltLoop
-	priorities  []*priorityLine
+	// longEnded is when the last blocking (120 s) transaction ended.
+	longEnded  time.Time
+	halt       *haltLoop
+	priorities []*priorityLine
 }
 
 // conn is one opened port and its reader goroutine.
