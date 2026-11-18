@@ -332,22 +332,23 @@ func (t *Tracer) fail(msg string, err error) {
 }
 
 // rotate moves the file to path.1, replacing the previous old file. If the
-// rename fails the current file keeps growing rather than losing lines, since
-// create appends to it; if the new file cannot be created the trace becomes
-// unusable until retry succeeds.
+// rename or the reopen fails the trace becomes unusable until retry succeeds,
+// so the file never grows past the limit and a persistent fault logs once
+// instead of once per line.
 func (t *Tracer) rotate() {
 	t.flush()
 	if t.w == nil {
 		return
 	}
+	if err := os.Rename(t.path, t.path+rotatedSuffix); err != nil {
+		t.fail("rotating serial trace", err)
+		return
+	}
 	if err := t.file.Close(); err != nil {
 		t.log.Warn("closing serial trace for rotation", "err", err)
 	}
-	if err := os.Rename(t.path, t.path+rotatedSuffix); err != nil {
-		t.log.Warn("rotating serial trace", "err", err)
-	}
 	t.file, t.w = nil, nil
 	if err := t.create(); err != nil {
-		t.log.Error("reopening serial trace after rotation", "err", err)
+		t.fail("reopening serial trace after rotation", err)
 	}
 }

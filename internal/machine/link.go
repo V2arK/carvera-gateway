@@ -374,12 +374,13 @@ func (l *Link) abandonTransfer() {
 		time.Sleep(d)
 	}
 	cancel := frame.Frame{Type: frame.TypeFileCancel}
+	at := time.Now()
 	if _, err := l.conn.port.Write(frame.Encode(cancel)); err != nil {
-		l.cfg.Tracer.FailedWrite(time.Now(), trace.OriginGateway, cancel)
+		l.cfg.Tracer.FailedWrite(at, trace.OriginGateway, cancel)
 		l.log.Debug("cannot cancel the transfer on a closing port", "err", err)
 		return
 	}
-	l.cfg.Tracer.Frame(time.Now(), trace.DirWrite, trace.OriginGateway, cancel)
+	l.cfg.Tracer.Frame(at, trace.DirWrite, trace.OriginGateway, cancel)
 }
 
 func (l *Link) closeConn() {

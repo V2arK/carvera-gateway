@@ -245,6 +245,40 @@ func TestLostDirectoryDoesNotFloodTheLog(t *testing.T) {
 	}
 }
 
+func TestFailedRotationDoesNotFloodTheLogOrExceedTheLimit(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "trace.log")
+	// A directory at path.1 makes every rename of the file fail.
+	if err := os.Mkdir(path+rotatedSuffix, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const limit = 200
+	var records atomic.Int64
+	tr, err := open(path, slog.New(countLog{n: &records}), limit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const total = 500
+	for range total {
+		tr.Frame(fixedTime, DirWrite, "1", frame.Frame{Type: frame.TypeCtrlMulti, Payload: []byte("G1 X1\n")})
+	}
+	tr.Close()
+
+	if n := records.Load(); n > 8 {
+		t.Errorf("%d log records for a failing rotation, want a handful", n)
+	}
+	if lost := tr.WriteFailures(); lost == 0 || lost >= total {
+		t.Errorf("WriteFailures() = %d, want some but not all of %d lines", lost, total)
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Size() > limit {
+		t.Errorf("file is %d bytes, over the %d limit", st.Size(), limit)
+	}
+}
+
 func TestFullChannelDropsAndCounts(t *testing.T) {
 	// No writer goroutine, so the channel stays full.
 	tr := &Tracer{lines: make(chan entry, 2)}
