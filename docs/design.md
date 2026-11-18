@@ -31,8 +31,7 @@ machine, switching devices without disconnecting anything.
 - A web UI. (Phone access is through the Android controller apps.)
 - Wi-Fi link to the machine. The machine's own Wi-Fi is turned off
   (`config-set sd wifi.enable false`).
-- Caching replies or files to save machine round trips. (The one cache, `/sd/config.txt`,
-  exists because the firmware refuses downloads while it moves; see Config file.)
+- Caching replies or files to save machine round trips. (The one exception is a fallback copy of `/sd/config.txt`; see Config file.)
 
 ## Facts the design rests on
 
@@ -249,28 +248,35 @@ Download (machine → client):
    the machine. Machine or client B5 / disconnect → B5 to the other side; release.
 
 ### Config file
-The firmware refuses every download unless its motion queue is idle (`Player.cpp:1515`:
-B5 + `error: Machine is busy.`), and every Community Controller downloads `/sd/config.txt`
-when it connects (the official one too, every time). Without help, any app connected while
-a job runs shows "Download config file error". So the gateway keeps one cached copy.
+Every controller downloads `/sd/config.txt` when it connects (Community only while it sees
+`Idle` and not playing; official on every connect). The firmware refuses any download
+unless its motion queue is idle (`Player.cpp:1515`: B5 + `error: Machine is busy.`), and
+the gateway refuses a transfer while another one runs. The owner sees repeated "config
+download failed" errors when connecting during a job; the exact moment the app attempts
+the download is not established. So the gateway keeps a fallback copy and uses it only when
+a config download would otherwise be refused.
 
-- Fetch: whenever the cache is empty or stale, the link is up, no session is held, no
-  transaction is in flight and the cached status state is `Idle`, the gateway opens a
-  session as an internal client and downloads `/sd/config.txt` like any download (128-byte
-  packets), keeping the bytes and the machine's B1 MD5. It is checked again every 2 s. A
-  failed or refused fetch leaves the cache empty/stale and is retried on a later check.
-- Serve: a client `download` whose unescaped path is exactly `/sd/config.txt` is answered
-  from a fresh cache without touching the machine, following the client side of the
-  download steps above (client B1 = cached MD5; client B5 ends it; B2 → `ceil(len/8192),8192`;
-  B3 seq n → bytes `[(n-1)*8192, min(n*8192,len))`; client B4 → B4 `ok\r\n` and 90
-  `Info: download success: /sd/config.txt.\r\n`; client B6 → resend the last frame). It
-  does not take the link, so it works while another transfer or a job runs.
-- If a fetch is in progress, the client waits for it (at most 10 s) and is then served from
-  the cache. If no fresh copy exists, the request is relayed to the machine as a normal
-  download (which the firmware refuses while it moves).
-- Stale: the cache becomes stale when any client line starting with `config-set`,
-  `config-restore` or `config-default` is written to the machine, when an upload's B0
-  path is `/sd/config.txt` (escaped or not), and on every link loss/reopen.
+- Remember: when a client download of `/sd/config.txt` completes through the gateway
+  (machine B4 received), the gateway keeps the bytes and the machine's B1 MD5 exactly as
+  sent, in memory and in `<state dir>/config.txt` + `config.txt.md5` (state dir from the
+  `-state-dir` flag, default `/var/lib/carvera-gateway`), so it survives restarts. Writes
+  are atomic (temp file + rename). The MD5 is replayed as the machine sent it, not
+  recomputed.
+- Fallback: a client `download` whose unescaped path is exactly `/sd/config.txt` is first
+  relayed normally. If the gateway cannot open a session (busy) or the machine answers B5
+  before its B1, and a copy exists, the client is served from the copy (client B1 = stored
+  MD5; client B5 ends it; B2 → `ceil(len/8192),8192`; B3 seq n → bytes
+  `[(n-1)*8192, min(n*8192,len))`; client B4 → B4 `ok\r\n` and 90
+  `Info: download success: /sd/config.txt.\r\n`; client B6 → resend the last frame),
+  without taking the link. The machine's busy text from that refusal is not forwarded. With
+  no copy, the refusal reaches the client as today.
+- Forget: the copy (memory and disk) is deleted when a client line is accepted for the
+  machine whose first word is `config-set`, `config-restore`, `enable_4th_hd` or
+  `disable_4th_hd`, or that is an `mv`/`rm` line containing `config.txt`; and when an
+  upload B0's path, unescaped and with a trailing `.lz` removed, is `/sd/config.txt`
+  (deleted at B0 and again when that upload ends, because the firmware decompresses after
+  B4). A zero-length download is never remembered. There is no background fetch: the
+  gateway never takes the link on its own.
 
 ### Discovery (G2)
 - Every 1 s, broadcast `<name>,<ip>,2222,0` to UDP port 3333 on every IPv4 broadcast
