@@ -1,0 +1,354 @@
+package machine
+
+import (
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/V2arK/carvera-gateway/internal/fakemachine"
+	"github.com/V2arK/carvera-gateway/internal/frame"
+	"github.com/V2arK/carvera-gateway/internal/trace"
+)
+
+// Diagnose timings from docs/design.md "Switch state (diagnose)".
+const (
+	designDiagFresh   = 400 * time.Millisecond
+	designPushWithin  = time.Second
+	designPollDiag    = 500 * time.Millisecond
+	designDwell       = 30 * time.Second
+	designRequestWait = 2 * time.Second
+	// testRefresh shortens the 10 s slow refresh for the refresh tests.
+	testRefresh = 300 * time.Millisecond
+)
+
+func syncClients(c *Config) { c.SyncClients = true }
+
+func refreshEvery(d time.Duration) func(*Config) {
+	return func(c *Config) { c.DiagRefresh = d }
+}
+
+var isDiagWrite = isA2("diagnose")
+
+// diagTo matches an 82 frame delivered to client whose payload contains part.
+func diagTo(client uint64, part string) func(record) bool {
+	return func(r record) bool {
+		return !r.broadcast && r.client == client && r.f.Type == frame.TypeDiag &&
+			strings.Contains(string(r.f.Payload), part)
+	}
+}
+
+func anyDiag(r record) bool { return r.f.Type == frame.TypeDiag }
+
+// diagnose asks for client's diagnose reply and waits for its n-th one.
+func (h *harness) diagnose(client uint64, n int) {
+	h.t.Helper()
+	h.link.Diagnose(client)
+	h.waitFor(eventually, "diagnose reply", func() bool { return h.sink.count(diagTo(client, "")) >= n })
+}
+
+// pollDiagnose asks for client's diagnose every interval until the test ends,
+// as an app does while its diagnose popup is open.
+func (h *harness) pollDiagnose(client uint64, interval time.Duration) {
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		tick := time.NewTicker(interval)
+		defer tick.Stop()
+		for {
+			h.link.Diagnose(client)
+			select {
+			case <-tick.C:
+			case <-stop:
+				return
+			}
+		}
+	})
+	h.t.Cleanup(func() {
+		close(stop)
+		wg.Wait()
+	})
+}
+
+func TestDiagSyncPushesSwitchChangeToOtherClient(t *testing.T) {
+	h := newRealisticHarness(t, fakemachine.Options{}, syncClients)
+	h.link.Join(1)
+	h.link.Join(2)
+	h.waitFor(eventually, "first push", func() bool { return h.sink.count(diagTo(2, "|L:0,")) == 1 })
+	time.Sleep(silence)
+	mark := h.wire.len()
+	start := time.Now()
+	h.waitClosed(h.link.Submit(1, "M821"), eventually, "M821")
+	h.waitFor(eventually, "push with the light on", func() bool { return h.sink.count(diagTo(2, "|L:1,")) == 1 })
+	if el := time.Since(start); el > designPushWithin {
+		t.Fatalf("other client saw the light %v after M821 was sent, want within %v", el, designPushWithin)
+	}
+	time.Sleep(silence)
+	if n := h.countWritten(mark, isDiagWrite); n != 1 {
+		t.Fatalf("gateway wrote %d diagnose reads, want 1", n)
+	}
+	if n := h.sink.count(diagTo(1, "|L:1,")); n != 1 {
+		t.Fatalf("sender got %d pushes with the light on, want 1", n)
+	}
+}
+
+func TestDiagSyncOffNoPushOrTriggeredRead(t *testing.T) {
+	h := newRealisticHarness(t, fakemachine.Options{})
+	h.link.Join(1)
+	h.link.Join(2)
+	h.waitClosed(h.link.Submit(1, "M821"), eventually, "M821")
+	time.Sleep(time.Second)
+	if n := h.wire.count(isDiagWrite); n != 0 {
+		t.Fatalf("gateway wrote %d diagnose reads without -sync-clients, want 0", n)
+	}
+	if n := h.sink.count(anyDiag); n != 0 {
+		t.Fatalf("clients got %d unsolicited 82 frames, want 0", n)
+	}
+}
+
+func TestDiagConcurrentRequestsShareOneRead(t *testing.T) {
+	h := newRealisticHarness(t, fakemachine.Options{})
+	for c := uint64(1); c <= 3; c++ {
+		h.link.Diagnose(c)
+	}
+	for c := uint64(1); c <= 3; c++ {
+		h.waitFor(eventually, "reply", func() bool { return h.sink.count(diagTo(c, "")) == 1 })
+	}
+	time.Sleep(silence)
+	if n := h.wire.count(isDiagWrite); n != 1 {
+		t.Fatalf("gateway wrote %d diagnose reads for three requests, want 1", n)
+	}
+	for c := uint64(1); c <= 3; c++ {
+		if n := h.sink.count(diagTo(c, "")); n != 1 {
+			t.Fatalf("client %d got %d replies, want 1", c, n)
+		}
+	}
+}
+
+func TestDiagDuplicatePendingRequestDropped(t *testing.T) {
+	h := newRealisticHarness(t, fakemachine.Options{Busy: map[string]time.Duration{"diagnose": 200 * time.Millisecond}})
+	h.link.Diagnose(1)
+	h.link.Diagnose(1)
+	h.waitFor(eventually, "reply", func() bool { return h.sink.count(diagTo(1, "")) == 1 })
+	time.Sleep(designRequestWait)
+	if n := h.sink.count(diagTo(1, "")); n != 1 {
+		t.Fatalf("client got %d replies to a request and its duplicate, want 1", n)
+	}
+	if n := h.wire.count(isDiagWrite); n != 1 {
+		t.Fatalf("gateway wrote %d diagnose reads, want 1", n)
+	}
+}
+
+func TestDiagReplyIncludesClientsOwnSwitchChange(t *testing.T) {
+	h := newRealisticHarness(t, fakemachine.Options{Busy: map[string]time.Duration{"M821": 250 * time.Millisecond}})
+	h.diagnose(1, 1)
+	// The cache is clean and fresh, but the client's own M821 is still in
+	// flight when it asks.
+	h.link.Submit(1, "M821")
+	h.link.Diagnose(1)
+	h.waitFor(eventually, "second reply", func() bool { return h.sink.count(diagTo(1, "")) == 2 })
+	if n := h.sink.count(diagTo(1, "|L:1,")); n != 1 {
+		t.Fatalf("reply after the client's own M821 does not show the light on")
+	}
+}
+
+func TestDiagFreshCleanCacheServedWithoutWrite(t *testing.T) {
+	h := newRealisticHarness(t, fakemachine.Options{})
+	h.diagnose(1, 1)
+	answered := time.Now()
+	mark := h.wire.len()
+	h.diagnose(2, 1)
+	if el := time.Since(answered); el >= designDiagFresh {
+		t.Fatalf("second request answered %v after the first, past the %v freshness", el, designDiagFresh)
+	}
+	time.Sleep(silence)
+	if n := h.countWritten(mark, isDiagWrite); n != 0 {
+		t.Fatalf("gateway wrote %d diagnose reads for a fresh clean cache, want 0", n)
+	}
+}
+
+func TestDiagSpontaneousEndstopSeenByPollingClient(t *testing.T) {
+	h := newRealisticHarness(t, fakemachine.Options{})
+	h.pollDiagnose(1, designPollDiag)
+	h.waitFor(eventually, "first reply", func() bool { return h.sink.count(diagTo(1, "")) >= 1 })
+	time.Sleep(designPollDiag)
+	h.m.SetDiag("E", "1,0,0,0,0,0,0,0")
+	start := time.Now()
+	h.waitFor(eventually, "endstop", func() bool { return h.sink.count(diagTo(1, "|E:1,")) >= 1 })
+	if el := time.Since(start); el > time.Second {
+		t.Fatalf("endstop change seen after %v, want within 1s", el)
+	}
+}
+
+func TestDiagDuringTransferServedFromCache(t *testing.T) {
+	h := newRealisticHarness(t, fakemachine.Options{})
+	h.diagnose(1, 1)
+	// Stale, so only the session keeps the gateway from reading.
+	time.Sleep(designDiagFresh + 100*time.Millisecond)
+	s := h.openWhenFree(9)
+	defer s.Close(false)
+	mark := h.wire.len()
+	start := time.Now()
+	h.diagnose(1, 2)
+	if el := time.Since(start); el > designRequestWait/2 {
+		t.Fatalf("request during a transfer answered after %v, want at once from the cache", el)
+	}
+	time.Sleep(silence)
+	if n := h.countWritten(mark, isDiagWrite); n != 0 {
+		t.Fatalf("gateway wrote %d diagnose reads during a transfer, want 0", n)
+	}
+}
+
+func TestDiagDwellKeepsOneOutstandingReadAndAbort(t *testing.T) {
+	h := newRealisticHarness(t, fakemachine.Options{})
+	h.diagnose(1, 1)
+	time.Sleep(designDiagFresh)
+	mark := h.wire.len()
+	replies := h.sink.count(diagTo(1, ""))
+	h.m.HoldConsole(designDwell)
+	start := time.Now()
+	h.pollDiagnose(1, designPollDiag)
+	// Late in the dwell, when stacked reads would long have filled the ring.
+	time.Sleep(2 * designDwell / 3)
+	h.link.Priority(testOrigin, "abort")
+	time.Sleep(time.Until(start.Add(designDwell - silence)))
+	if n := h.countWritten(mark, isDiagWrite); n != 1 {
+		t.Fatalf("gateway wrote %d diagnose lines during a %v dwell, want 1", n, designDwell)
+	}
+	// Requests are still answered, from the cache, 2 s after each.
+	if n := h.sink.count(diagTo(1, "")) - replies; n < int(designDwell/designRequestWait)/2 {
+		t.Fatalf("polling client got %d replies during the dwell, want them answered from the cache", n)
+	}
+	h.waitFor(eventually, "abort run after the dwell", func() bool {
+		return h.sink.count(broadcastText("Not currently playing")) >= 1
+	})
+	if n := h.m.ConsoleDropped(); n != 0 {
+		t.Fatalf("console ring dropped %d lines", n)
+	}
+}
+
+func TestDiagLateReplyOnlyUpdatesCache(t *testing.T) {
+	const late = "{S:0,0|L:1,0|V:0,0|F:0,0|G:0,0,0,0,0|T:0|C:0|E:0,0,0,0,0,0,0,0|P:0,0|I:0|RSSI:-60}\n"
+	h := newRealisticHarness(t, fakemachine.Options{Script: map[string]fakemachine.Reply{
+		"diagnose": {Delay: time.Second, Frames: []frame.Frame{{Type: frame.TypeDiag, Payload: []byte(late)}}},
+	}})
+	h.link.Join(2)
+	h.link.Diagnose(1)
+	h.waitFor(eventually, "read written", func() bool { return h.received(isDiagWrite) == 1 })
+	// The read ends as a transaction after 500 ms; the next line goes and is
+	// still in flight when the late 82 arrives, because its reply follows.
+	time.Sleep(600 * time.Millisecond)
+	h.waitClosed(h.link.Submit(2, "version"), eventually, "version")
+	if n := h.sink.count(deliveredText(2, "version = ")); n != 1 {
+		t.Fatalf("version reply delivered %d times to its client, want 1", n)
+	}
+	if n := h.sink.count(func(r record) bool { return r.f.Type == frame.TypeDiag && r.client != 1 }); n != 0 {
+		t.Fatalf("late 82 went to %d records other than the requester", n)
+	}
+	h.waitFor(eventually, "requester's reply", func() bool { return h.sink.count(diagTo(1, "|L:1,")) == 1 })
+	// The cache holds the late frame: a new request is answered from it.
+	mark := h.wire.len()
+	h.diagnose(3, 1)
+	if n := h.sink.count(diagTo(3, "|L:1,")); n != 1 || h.countWritten(mark, isDiagWrite) != 0 {
+		t.Fatalf("late 82 not served from the cache")
+	}
+}
+
+func TestDiagRSSIOnlyChangeNotPushed(t *testing.T) {
+	h := newRealisticHarness(t, fakemachine.Options{}, syncClients, refreshEvery(testRefresh))
+	h.link.Join(1)
+	h.link.Join(2)
+	h.waitFor(eventually, "first pushes", func() bool { return h.sink.count(anyDiag) == 2 })
+	reads := h.m.Diagnoses()
+	h.m.SetDiag("RSSI", "-42")
+	h.waitFor(eventually, "two refresh reads", func() bool { return h.m.Diagnoses() >= reads+2 })
+	time.Sleep(silence)
+	if n := h.sink.count(anyDiag); n != 2 {
+		t.Fatalf("clients got %d 82 frames after an RSSI-only change, want only the 2 first pushes", n)
+	}
+}
+
+func TestDiagRefreshCatchesSpontaneousFanChange(t *testing.T) {
+	h := newRealisticHarness(t, fakemachine.Options{}, syncClients, refreshEvery(testRefresh))
+	h.link.Join(1)
+	h.link.Join(2)
+	h.waitFor(eventually, "first pushes", func() bool { return h.sink.count(anyDiag) == 2 })
+	h.m.SetDiag("F", "1,80")
+	for c := uint64(1); c <= 2; c++ {
+		h.waitFor(eventually, "fan push", func() bool { return h.sink.count(diagTo(c, "|F:1,80|")) == 1 })
+	}
+}
+
+func TestDiagWhilePlayingOnlyRefreshAndRequestsRead(t *testing.T) {
+	h := newRealisticHarness(t, fakemachine.Options{}, syncClients)
+	h.m.SetPlaying(true)
+	h.waitFor(eventually, "playing status", func() bool {
+		p, ok := h.cache.Last()
+		return ok && strings.Contains(string(p), "|P:")
+	})
+	h.link.Join(1)
+	h.waitFor(eventually, "first refresh push", func() bool { return h.sink.count(diagTo(1, "")) == 1 })
+	mark := h.wire.len()
+	h.waitClosed(h.link.Submit(1, "M821"), eventually, "M821")
+	time.Sleep(time.Second)
+	if n := h.countWritten(mark, isDiagWrite); n != 0 {
+		t.Fatalf("gateway wrote %d triggered reads while a job plays, want 0", n)
+	}
+	h.diagnose(1, 2)
+	if n := h.countWritten(mark, isDiagWrite); n != 1 {
+		t.Fatalf("gateway wrote %d reads for a client request while a job plays, want 1", n)
+	}
+	if n := h.sink.count(diagTo(1, "|L:1,")); n != 1 {
+		t.Fatal("request reply does not show the light on")
+	}
+}
+
+func TestDiagNoReadsWithoutClients(t *testing.T) {
+	h := newRealisticHarness(t, fakemachine.Options{}, syncClients, refreshEvery(100*time.Millisecond))
+	h.waitClosed(h.link.Submit(1, "M821"), eventually, "M821")
+	time.Sleep(time.Second)
+	if n := h.wire.count(isDiagWrite); n != 0 {
+		t.Fatalf("gateway wrote %d diagnose reads with no client connected, want 0", n)
+	}
+	// One joining client is enough to start reading.
+	h.link.Join(1)
+	h.waitFor(eventually, "read once a client joined", func() bool { return h.wire.count(isDiagWrite) >= 1 })
+	h.link.Forget(1)
+	time.Sleep(silence)
+	n := h.wire.count(isDiagWrite)
+	time.Sleep(time.Second)
+	if m := h.wire.count(isDiagWrite); m != n {
+		t.Fatalf("gateway wrote %d reads after the last client left, want 0", m-n)
+	}
+}
+
+func TestDiagReadTracedAsGateway(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "trace.log")
+	tr, err := trace.Open(path, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness(t, fakemachine.Options{}, func(c *Config) { c.Tracer = tr })
+	h.diagnose(7, 1)
+	h.stop()
+	tr.Close()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reads int
+	for l := range strings.SplitSeq(string(data), "\n") {
+		if f := strings.Fields(l); len(f) > 3 && f[1] == ">" && f[3] == "A2" && strings.Contains(l, "diagnose") {
+			if f[2] != trace.OriginGateway {
+				t.Fatalf("diagnose read traced with origin %q, want %q: %q", f[2], trace.OriginGateway, l)
+			}
+			reads++
+		}
+	}
+	if reads != 1 {
+		t.Fatalf("trace has %d diagnose writes, want 1:\n%s", reads, data)
+	}
+}

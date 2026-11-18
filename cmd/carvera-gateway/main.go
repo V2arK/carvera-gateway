@@ -42,6 +42,8 @@ type options struct {
 	level    slog.Level
 	stateDir string
 	trace    string
+	// syncClients pushes switch changes to every app.
+	syncClients bool
 }
 
 func main() {
@@ -75,6 +77,7 @@ func parseFlags(args []string) (options, error) {
 	fs.StringVar(&level, "log-level", defaultLevel, "log level: debug, info, warn or error")
 	fs.StringVar(&opts.stateDir, "state-dir", defaultStateDir, "directory for the config.txt fallback copy")
 	fs.StringVar(&opts.trace, "trace", "", "append every serial frame to this file (empty: off)")
+	fs.BoolVar(&opts.syncClients, "sync-clients", false, "read switch state on changes and push it to every app")
 	if err := fs.Parse(args); err != nil {
 		return opts, err
 	}
@@ -113,6 +116,7 @@ func run(opts options, log *slog.Logger) error {
 
 	cfg := machine.DefaultConfig()
 	cfg.Pace = opts.pace
+	cfg.SyncClients = opts.syncClients
 	// serial.Open keeps the library defaults of 8N1 with DTR and RTS
 	// asserted, which is what pyserial and the stock controllers use.
 	open := func() (io.ReadWriteCloser, error) {
@@ -123,6 +127,6 @@ func run(opts options, log *slog.Logger) error {
 		}
 		return port, nil
 	}
-	log.Info("gateway starting", "serial", opts.serial, "baud", opts.baud, "listen", ln.Addr().String(), "name", opts.name, "pace", opts.pace, "state_dir", opts.stateDir, "trace", opts.trace)
+	log.Info("gateway starting", "serial", opts.serial, "baud", opts.baud, "listen", ln.Addr().String(), "name", opts.name, "pace", opts.pace, "state_dir", opts.stateDir, "trace", opts.trace, "sync_clients", opts.syncClients)
 	return gateway.Run(ctx, gateway.Config{Name: opts.name, Port: port, Advertise: true, StateDir: opts.stateDir, TracePath: opts.trace, Link: cfg}, open, ln, log)
 }

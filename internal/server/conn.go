@@ -129,7 +129,11 @@ func (s *Server) readLoop(ctx context.Context, c *client, wg *sync.WaitGroup) {
 			if it.Frame == nil {
 				continue
 			}
-			c.isActive.Store(true)
+			if !c.isActive.Swap(true) {
+				// Only now may the client receive anything, pushed 82
+				// frames included.
+				s.link.Join(c.id)
+			}
 			s.route(ctx, c, *it.Frame, wg)
 		}
 		if err != nil {

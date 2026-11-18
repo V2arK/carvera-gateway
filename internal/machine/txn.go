@@ -7,6 +7,7 @@ import (
 
 	"github.com/V2arK/carvera-gateway/internal/frame"
 	"github.com/V2arK/carvera-gateway/internal/proto"
+	"github.com/V2arK/carvera-gateway/internal/trace"
 )
 
 const (
@@ -38,6 +39,9 @@ type txn struct {
 	quietGen    uint64
 	// queued is when the line entered the queue, for QueueMaxWait.
 	queued time.Time
+	// isGateway marks the link's own diagnose read: its output is routed as
+	// if no transaction were in flight.
+	isGateway bool
 }
 
 // followUp routes non-broadcast text outside transactions to the client of
@@ -225,6 +229,7 @@ func (l *Link) Forget(clientID uint64) {
 		if l.follow.client == clientID {
 			l.follow = followUp{}
 		}
+		l.forgetDiag(clientID)
 	})
 }
 
@@ -245,16 +250,26 @@ func (l *Link) start(t *txn) {
 		payload += "\n" + proto.MarkerLine(t.marker)
 	}
 	l.cur = t
-	if !l.writeLine(payload, clientOrigin(t.client)) {
+	origin := clientOrigin(t.client)
+	if t.isGateway {
+		origin = trace.OriginGateway
+	}
+	if !l.writeLine(payload, origin) {
 		return
 	}
 	t.seq = l.wseq
 	t.deadline = time.AfterFunc(t.rule.Limit, func() {
 		l.post(l.reqs, func() {
-			if l.cur == t {
-				l.log.Warn("transaction timed out", "client", t.client, "line", t.text, "limit", t.rule.Limit)
-				l.endTxn(t)
+			if l.cur != t {
+				return
 			}
+			if t.isGateway {
+				// Expected during a dwell; the read stays outstanding.
+				l.log.Debug("diagnose read not answered yet; queue moves on", "after", t.rule.Limit)
+			} else {
+				l.log.Warn("transaction timed out", "client", t.client, "line", t.text, "limit", t.rule.Limit)
+			}
+			l.endTxn(t)
 		})
 	})
 }
@@ -268,6 +283,9 @@ func (l *Link) endTxn(t *txn) {
 	}
 	l.cur = nil
 	close(t.done)
+	if !t.isGateway && proto.IsDiagTrigger(t.text) {
+		l.diagTrigger("line ended")
+	}
 }
 
 // abortTxns ends the in-flight and queued transactions after link loss.

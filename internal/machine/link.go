@@ -75,6 +75,12 @@ type Config struct {
 	// Tracer records every frame written to or read from the port; nil
 	// turns the serial trace off.
 	Tracer *trace.Tracer
+	// SyncClients makes the link read diagnose on its own (after a trigger
+	// and on the slow refresh) and push changed 82 frames to every client.
+	SyncClients bool
+	// DiagRefresh is the slow diagnose refresh with SyncClients, which
+	// catches changes no trigger reveals (a fan switched by the firmware).
+	DiagRefresh time.Duration
 }
 
 // DefaultConfig returns the timings from the design.
@@ -92,6 +98,7 @@ func DefaultConfig() Config {
 		OutOfBandWaitMax:   100 * time.Millisecond,
 		AfterSessionGap:    50 * time.Millisecond,
 		PriorityResend:     2500 * time.Millisecond,
+		DiagRefresh:        10 * time.Second,
 	}
 }
 
@@ -165,6 +172,8 @@ type Link struct {
 	halt      *haltLoop
 	// pendingPriority is the last priority line, re-sent until confirmed.
 	pendingPriority *priorityLine
+	// diag is the shared diagnose cache (diag.go).
+	diag diagState
 }
 
 // conn is one opened port and its reader goroutine.
@@ -312,6 +321,7 @@ func (l *Link) tryOpen() {
 	}
 	l.lastOOB = time.Now()
 	l.up.Store(true)
+	l.diagLinkOpened()
 	l.log.Info("machine link up")
 }
 
@@ -503,7 +513,7 @@ func oobOrigin(o *Origin) string {
 func (l *Link) route(it frame.Item) {
 	now := time.Now()
 	if it.Frame == nil {
-		if l.cur != nil && l.session == nil {
+		if l.cur != nil && !l.cur.isGateway && l.session == nil {
 			l.noteOutput(l.cur)
 			l.deliverCur(it.Raw)
 		}
@@ -514,6 +524,11 @@ func (l *Link) route(it frame.Item) {
 		l.cache.Set(f.Payload, now)
 		l.noteStatusAfterLoss(now)
 		l.checkHaltStatus(now)
+		l.noteStatusDiag(f.Payload)
+		return
+	}
+	if f.Type == frame.TypeDiag {
+		l.noteDiag(f, it.Wire, now)
 		return
 	}
 	if f.Type == frame.TypeText {
@@ -527,7 +542,7 @@ func (l *Link) route(it frame.Item) {
 	switch {
 	case l.session != nil:
 		l.routeSession(f, it.Wire)
-	case l.cur != nil:
+	case l.cur != nil && !l.cur.isGateway:
 		l.routeTxn(f, it.Wire)
 	default:
 		l.routeIdle(f, it.Wire, now)

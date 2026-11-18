@@ -190,6 +190,10 @@ func (l *Link) confirmHalt(reason string) {
 	l.log.Info("halt confirmed", "by", reason)
 	l.endHaltedTxn()
 	l.halt = nil
+	// An unanswered read stops blocking the next one here (docs/design.md
+	// "Switch state"): the halt cut short whatever kept it from running.
+	l.diag.read = nil
+	l.diagTrigger("halt confirmed")
 }
 
 // endHaltedTxn ends the in-flight transaction if its line went out before
@@ -293,6 +297,7 @@ func (l *Link) resendPriority(p *priorityLine) {
 func (l *Link) confirmPriority(payload []byte) {
 	if p := l.pendingPriority; p != nil && proto.PriorityConfirmed(p.text, payload) {
 		l.pendingPriority = nil
+		l.diagTrigger("priority line confirmed")
 	}
 }
 

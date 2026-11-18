@@ -83,6 +83,11 @@ func (s *Server) routeA2(c *client, payload []byte) {
 		s.link.Priority(c.origin(), text)
 		return
 	}
+	if proto.IsDiagnose(text) {
+		// The link answers from its shared copy or one read for everyone.
+		s.link.Diagnose(c.id)
+		return
+	}
 	done := s.link.Submit(c.id, text)
 	if files.ForgetsConfig(text) {
 		s.config.Forget()

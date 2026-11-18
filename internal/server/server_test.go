@@ -58,6 +58,12 @@ func newHarness(t *testing.T, opts fakemachine.Options) *harness {
 // write after writeTimeout.
 func newHarnessTimeout(t *testing.T, opts fakemachine.Options, writeTimeout time.Duration) *harness {
 	t.Helper()
+	return newHarnessConfig(t, opts, writeTimeout)
+}
+
+// newHarnessConfig builds a harness whose link config tune adjusts.
+func newHarnessConfig(t *testing.T, opts fakemachine.Options, writeTimeout time.Duration, tune ...func(*machine.Config)) *harness {
+	t.Helper()
 	if opts.Script == nil {
 		opts.Script = map[string]fakemachine.Reply{}
 	}
@@ -66,6 +72,9 @@ func newHarnessTimeout(t *testing.T, opts fakemachine.Options, writeTimeout time
 	cfg := machine.DefaultConfig()
 	cfg.Pace = time.Millisecond
 	cfg.Reopen = 100 * time.Millisecond
+	for _, f := range tune {
+		f(&cfg)
+	}
 	log := slog.New(slog.DiscardHandler)
 	open := func() (io.ReadWriteCloser, error) { return h.m.Port(), nil }
 	// The server is the link's sink but needs the link first.

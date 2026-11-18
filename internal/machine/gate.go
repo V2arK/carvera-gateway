@@ -112,6 +112,7 @@ func (l *Link) noteStatusAfterLoss(now time.Time) {
 // pump writes every frame the gate allows now, then arms the gate timer for
 // the next moment the answer can change on its own.
 func (l *Link) pump() {
+	l.serveDiag(time.Now())
 	for l.writeNext(time.Now()) {
 	}
 	l.armGate(time.Now())
@@ -122,6 +123,7 @@ func (l *Link) pump() {
 func (l *Link) writeNext(now time.Time) bool {
 	l.expireStatus(now)
 	l.expireQueue(now)
+	l.expireDiagRead(now)
 	l.dropStaleOOB()
 	if l.conn == nil || now.Before(l.quietUntil) {
 		return false
@@ -151,7 +153,12 @@ func (l *Link) writeNext(now time.Time) bool {
 	// A grant also waits out a pending priority re-send, which must not land
 	// inside the transfer.
 	isOpenWaiting := l.pendingOpen != nil && l.halt == nil && l.pendingPriority == nil
+	// The gateway's own diagnose read goes only when no client line waits.
+	isReadDue := false
 	if !isOpenWaiting && len(l.queue) == 0 {
+		isReadDue, _ = l.diagReadDue(now)
+	}
+	if !isOpenWaiting && len(l.queue) == 0 && !isReadDue {
 		// A priority line's hold outlives an empty queue: the line queued
 		// next still meets its handler.
 		if !l.lineHold.After(now) {
@@ -176,6 +183,10 @@ func (l *Link) writeNext(now time.Time) bool {
 	l.lineHold = time.Time{}
 	if isOpenWaiting {
 		l.grantOpen()
+		return true
+	}
+	if isReadDue {
+		l.startDiagRead()
 		return true
 	}
 	t := l.queue[0]
@@ -286,7 +297,9 @@ func (l *Link) armGate(now time.Time) {
 			consider(l.poll.deadline)
 		}
 		consider(l.quietUntil)
-		if len(l.queue) != 0 || l.pendingOpen != nil {
+		isReadDue, readAt := l.diagReadDue(now)
+		consider(readAt)
+		if len(l.queue) != 0 || l.pendingOpen != nil || isReadDue {
 			consider(l.sessionEnded.Add(l.cfg.AfterSessionGap))
 			consider(l.lineHold)
 			consider(l.statusResync)
