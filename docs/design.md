@@ -265,8 +265,8 @@ fallback copy and uses it only when a config download would otherwise be refused
   - if the client cancels with B5 after B1 and the gateway holds no bytes for that MD5,
     the gateway keeps the session and downloads the rest itself (the machine is idle and
     the link is already held; about 1-2 s, only at connect), then remembers it. If that
-    pull fails, nothing is remembered. During the pull client lines are queued, not
-    refused (the client sends `time`/`ftype`/`diagnose` or `time`/`model`/`version` right
+    pull fails, nothing is remembered. From the machine's B1 on (so also during the pull) client
+    lines are queued, not refused (the client sends `time`/`ftype`/`diagnose` or `time`/`model`/`version` right
     after its B5); they run when the pull ends. The pull sets no follow-up route, and its
     `Info: download success` text is dropped (the client asked to cancel).
   A remember is dropped if a forget happened after that download's B0 (the forget
@@ -290,7 +290,9 @@ fallback copy and uses it only when a config download would otherwise be refused
 - Forget: the copy (memory and disk; memory even if the disk delete fails, logged) is
   dropped when a client line is accepted for the machine whose first word
   (case-insensitive) is `config-set`, `config-restore`, `enable_4th_hd` or
-  `disable_4th_hd`, or that is an `mv`/`rm` line containing `config.txt`; and when an
+  `disable_4th_hd`, or that is an `mv`/`rm` line containing `config.txt` (dropped again
+  when that line's transaction ends, so a download that ran before the line executed
+  cannot restore the old file); and when an
   upload B0's path, unescaped and with a trailing `.lz` removed, is `/sd/config.txt`
   (dropped at B0 and again when that upload ends, because the firmware decompresses after
   B4). `config-default` writes only `config.default` and does not forget. The gateway never

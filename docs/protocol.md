@@ -87,7 +87,19 @@ Paths are escaped by clients: space becomes `0x01`, `?` `0x02`, `!` `0x04`, `~` 
 | B1-B6 | file transfer | section 3 |
 | raw bytes | `cat` writes **unframed** text (`stream->puts`), and the WiFi receiver can broadcast an unframed 124-byte `Please use Controller version V0.9.12...` | `SimpleShell.cpp:563-632`; `WifiProvider.cpp:186-190` V |
 
-Clients split 90 frames differently. Community buffers 90 payloads until `\n` (`CC/protocols/makera.py:165-175`). Official treats each 90/81/82 frame as one line and drops its last byte, `packetData[3:-3]` (`MK/Controller.py:1297-1299`). So the gateway must relay frames byte-for-byte without merging or splitting them.
+Clients split 90 frames differently. Community buffers 90 payloads until `\n` (`CC/protocols/makera.py:165-175`). Official treats each 90/81/82 frame as one line: its `packetData` holds LEN(2) + TYPE + payload + CRC(2) (`MK/Controller.py:1270-1281`), and `packetData[3:-3]` (`MK/Controller.py:1297-1299`) keeps the payload minus its last byte, which is the line's trailing `\n`. So the gateway must relay frames byte-for-byte without merging or splitting them; a frame whose payload does not end in `\n` would lose a real character in the official app.
+
+### Verified on hardware (2026-11-17, Carvera Air, firmware 1.0.8, USB)
+
+Frames captured raw from `/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A50285BI-if00-port0` at 115200, with the CRC recomputed over LEN + TYPE + payload (R):
+
+| Sent (A2) | Received frame | CRC |
+|---|---|---|
+| `version` | `86 68 00 13 90` `version = 1.0.8\n` `cb 2e 55 aa` | matches |
+| `echo gw7` | `86 68 00 0e 90` `echo: gw7\r\n` `64 a1 55 aa` | matches |
+| `diagnose` | `86 68 00 5b 82` `{S:0,10000\|L:0,0\|V:1,29\|F:0,0\|G:1,0,0,0,0\|T:0\|C:1\|E:0,0,0,0,0,0,0,1\|P:0,0\|I:0\|RSSI:-73}\n` `ca b8 55 aa` | matches |
+
+This confirms §1 (layout, LEN = 1 + N + 2, CRC-16/XMODEM big-endian) and that payloads carry no extra bytes. A first, hand-written probe sliced the payload as `[i+5 : i+LEN+3]` (one byte too long) and so showed the CRC's high byte as a stray trailing character (`d`, `p`, `\x92`, ...); the correct slice is `[i+5 : i+LEN+2]`. Any ad-hoc tool should check its slice against the CRC before trusting a payload.
 
 ### 81 status grammar (`Kernel.cpp:256-490`) V
 
@@ -281,3 +293,20 @@ Clients:
 8. Downloads: the machine sends 128-byte packets on serial; serve clients with 8192. When serving `config.txt` from cache, advertise its true MD5 and invalidate the cache on `config-set`/`config-restore`/`config-default` or an upload to `/sd/config.txt`.
 9. Routing: send B-frames and 83/84/85 only to the client that started the operation. Send solicited 90 text to the requesting client. Send ALARM/ERROR/halt/ATC/`echo:` text to all clients. I: routing of any other unsolicited 90 frame is a design decision (see design.md).
 10. Discovery: broadcast `<name>,<pi-ip>,2222,0` every 1 s to 3333. Use a name different from the machine's own WiFi name, because clients keep the first packet per name. Accept any number of TCP connections (Community treats a successful connect as "not busy").
+
+### Lost frames when writing during a status reply (verified on hardware, 2026-11-17)
+
+Captured with `socat -x -v` between the gateway and the FTDI port (gateway build 513d677, 5 ms pacing):
+
+```
+20:28:30.430694  host → machine  A1 ?                       (10 bytes)
+20:28:30.435758  host → machine  A2 "get wcs\necho gw0"     (25 bytes, 5 ms later)
+20:28:30.465093  machine → host  81 <Idle|MPos:...>         (216 bytes)
+                 no output for the A2, ever
+20:28:35.430072  host → machine  A1 ?
+20:28:35.436301  host → machine  B0 "download /sd/config.txt\n"
+20:28:35.464980  machine → host  81 <Idle|...>
+                 no B1 for 30 s
+```
+
+The same `get wcs\necho gw0` and `version\necho gw1` payloads sent alone are answered in full, so the payload is fine and the second frame is lost. Mechanism: the firmware polls the UART only from its idle loop, one frame per pass (§1), and after reading `?` it transmits the 216-byte status reply (about 19 ms at 115200) before reading again; bytes that arrive meanwhile overflow the UART receive FIFO (I: 16 bytes on the LPC1768) and the frame is dropped silently. Rule for any host: after writing `?`, write nothing until its 81 reply has been received in full (or a short timeout passes); more generally, do not write while the machine is transmitting.
