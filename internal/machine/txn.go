@@ -1,6 +1,7 @@
 package machine
 
 import (
+	"slices"
 	"strings"
 	"time"
 
@@ -71,24 +72,28 @@ func (l *Link) enqueue(t *txn) {
 		l.refuseBusy(t, "transfer running")
 		return
 	}
+	fields := strings.Fields(t.text)
 	waiting := 0
 	for _, q := range l.queue {
 		if q.client != t.client {
 			continue
 		}
-		if q.text == t.text {
-			// Repeated taps of the same button while the machine is slow.
-			l.log.Debug("dropping line already queued by the client", "client", t.client, "line", t.text)
+		// Only queries are deduplicated (repeated polls while the machine is
+		// slow): a macro arrives as one frame per line, and its repeated
+		// motion lines must all run.
+		if q.text == t.text && isIdempotentQuery(fields) {
+			l.log.Debug("dropping query already queued by the client", "client", t.client, "line", t.text)
 			close(t.done)
 			return
 		}
 		waiting++
 	}
-	if waiting >= maxQueuedPerClient {
+	if waiting >= maxQueuedPerClient && !isUnlock(fields) {
+		l.refuseClient(t.client, "client queue full")
 		l.refuseBusy(t, "client queue full")
 		return
 	}
-	if fields := strings.Fields(t.text); len(fields) != 0 {
+	if len(fields) != 0 {
 		switch strings.ToUpper(fields[0]) {
 		case "$X", "M999":
 			// The operator has seen the halt and is unlocking; the unlock
@@ -121,28 +126,72 @@ func (l *Link) refuseBusy(t *txn, reason string) {
 	close(t.done)
 }
 
-// expireQueue refuses lines that waited longer than QueueMaxWait: a jog or
-// spindle command that runs long after it was sent is worse than none. Time
-// behind a blocking command does not count, because lines queued after $H or
-// M6 are meant to run when it finishes.
-func (l *Link) expireQueue(now time.Time) {
-	if len(l.queue) == 0 || (l.cur != nil && l.cur.rule.Limit == proto.LongLimit) {
-		return
-	}
+// refuseClient refuses every queued (not yet written) line of clientID. A
+// refusal of one line takes the rest of that client's lines with it, so a
+// macro sent as a burst never runs half-way.
+func (l *Link) refuseClient(clientID uint64, reason string) {
 	kept := l.queue[:0]
 	for _, t := range l.queue {
-		since := t.queued
-		if l.longEnded.After(since) {
-			since = l.longEnded
-		}
-		if now.Sub(since) > l.cfg.QueueMaxWait {
-			l.refuseBusy(t, "line waited too long")
+		if t.client == clientID {
+			l.refuseBusy(t, reason)
 			continue
 		}
 		kept = append(kept, t)
 	}
 	clear(l.queue[len(kept):])
 	l.queue = kept
+}
+
+// expireQueue refuses lines that waited longer than QueueMaxWait, with all
+// other queued lines of the same client: a jog or spindle command that runs
+// long after it was sent is worse than none. Time behind a blocking command
+// does not count, because lines queued after $H or M6 are meant to run when
+// it finishes.
+func (l *Link) expireQueue(now time.Time) {
+	if len(l.queue) == 0 || (l.cur != nil && l.cur.rule.Limit == proto.LongLimit) {
+		return
+	}
+	var stale []uint64
+	for _, t := range l.queue {
+		since := t.queued
+		if l.longEnded.After(since) {
+			since = l.longEnded
+		}
+		if now.Sub(since) > l.cfg.QueueMaxWait && !slices.Contains(stale, t.client) {
+			stale = append(stale, t.client)
+		}
+	}
+	for _, c := range stale {
+		l.refuseClient(c, "line waited too long")
+	}
+}
+
+// isIdempotentQuery reports whether a line only reads machine state, so a
+// second copy queued behind the first adds nothing.
+func isIdempotentQuery(fields []string) bool {
+	if len(fields) != 1 {
+		return false
+	}
+	switch strings.ToLower(fields[0]) {
+	case "version", "model", "ftype", "time", "diagnose":
+		return true
+	default:
+		return false
+	}
+}
+
+// isUnlock reports $X or M999: the operator clearing a halt must not be
+// refused because the client's queue is full.
+func isUnlock(fields []string) bool {
+	if len(fields) == 0 {
+		return false
+	}
+	switch strings.ToUpper(fields[0]) {
+	case "$X", "M999":
+		return true
+	default:
+		return false
+	}
 }
 
 // Forget drops a disconnected client's queued lines, silences its in-flight

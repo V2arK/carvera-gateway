@@ -1049,24 +1049,81 @@ func TestQueuePerClientCap(t *testing.T) {
 		dones = append(dones, h.link.Submit(1, fmt.Sprintf("config-set sd k%d v", i)))
 	}
 	other := h.link.Submit(2, "config-set sd other v")
-	h.waitClosed(dones[maxQueuedPerClient], eventually, "line over the cap")
+	// The line over the cap refuses every line the client still has
+	// queued, so a burst never runs half-way.
+	for _, d := range dones {
+		h.waitClosed(d, eventually, "client 1 line")
+	}
 	if isClosed(slow) {
 		t.Fatal("slow line ended before the cap was checked")
 	}
-	if n := h.sink.count(deliveredText(1, busyReply)); n != 1 {
-		t.Fatalf("client 1 got %d busy errors, want 1", n)
+	if n := h.sink.count(deliveredText(1, busyReply)); n != maxQueuedPerClient+1 {
+		t.Fatalf("client 1 got %d busy errors, want %d", n, maxQueuedPerClient+1)
 	}
-	for _, d := range append(dones[:maxQueuedPerClient], other) {
-		h.waitClosed(d, eventually, "queued line")
-	}
-	if n := h.sink.count(func(r record) bool { return textIs("sd: k")(r) }); n != maxQueuedPerClient {
-		t.Fatalf("%d capped lines ran, want %d", n, maxQueuedPerClient)
+	h.waitClosed(other, eventually, "other client's line")
+	time.Sleep(silence)
+	if n := h.received(hasA2Prefix("config-set sd k")); n != 0 {
+		t.Fatalf("%d lines of the refused burst ran, want 0", n)
 	}
 	if n := h.sink.count(deliveredText(2, "sd: other has been set")); n != 1 {
 		t.Fatalf("other client's line ran %d times, want 1", n)
 	}
 	if n := h.sink.count(deliveredText(2, busyReply)); n != 0 {
 		t.Fatalf("other client got %d busy errors", n)
+	}
+}
+
+func TestUnlockExemptFromQueueCap(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Script: slowScript()})
+	h.link.Submit(1, slowConfigSet)
+	h.waitFor(eventually, "slow line at the fake", func() bool { return h.received(hasA2Prefix(slowConfigSet)) == 1 })
+	var dones []<-chan struct{}
+	for i := range maxQueuedPerClient {
+		dones = append(dones, h.link.Submit(1, fmt.Sprintf("config-set sd k%d v", i)))
+	}
+	dones = append(dones, h.link.Submit(1, "$X"), h.link.Submit(1, "M999"))
+	for _, d := range dones {
+		h.waitClosed(d, eventually, "queued line")
+	}
+	if n := h.sink.count(deliveredText(1, busyReply)); n != 0 {
+		t.Fatalf("client 1 got %d busy errors, want 0", n)
+	}
+	if n := h.received(hasA2Prefix("$X\n")) + h.received(hasA2Prefix("M999")); n != 2 {
+		t.Fatalf("fake received %d unlock lines, want 2", n)
+	}
+
+	// The cap exemption does not reach past a transfer.
+	s, err := h.link.Open(context.Background(), 9)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close(false)
+	h.waitClosed(h.link.Submit(1, "$X"), eventually, "$X during a transfer")
+	if n := h.sink.count(deliveredText(1, busyReply)); n != 1 {
+		t.Fatalf("$X during a transfer got %d busy errors, want 1", n)
+	}
+}
+
+func TestQueueRunsRepeatedMacroLines(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Script: slowScript()})
+	h.link.Submit(1, slowConfigSet)
+	h.waitFor(eventually, "slow line at the fake", func() bool { return h.received(hasA2Prefix(slowConfigSet)) == 1 })
+	macro := []string{"G91", "G0 Z5", "G0 X10", "G0 Z-5", "G0 Z5", "G0 X10", "G0 Z-5", "G0 Z5", "G90"}
+	var dones []<-chan struct{}
+	for _, line := range macro {
+		dones = append(dones, h.link.Submit(1, line))
+	}
+	for _, d := range dones {
+		h.waitClosed(d, eventually, "macro line")
+	}
+	var got []string
+	for _, f := range h.m.Received() {
+		if f.Type == frame.TypeCtrlMulti && strings.HasPrefix(string(f.Payload), "G") {
+			got = append(got, string(f.Payload))
+		}
+	}
+	if !slices.Equal(got, macro) {
+		t.Fatalf("fake received %q, want %q", got, macro)
 	}
 }
 
@@ -1095,23 +1152,32 @@ func TestQueueDropsDuplicateLine(t *testing.T) {
 }
 
 func TestQueueRefusesStaleLines(t *testing.T) {
-	const maxWait = 300 * time.Millisecond
+	// The tail line is queued late enough that it would not go stale
+	// before the slow line ends on its own.
+	const maxWait = 600 * time.Millisecond
 	h := newHarness(t, fakemachine.Options{Script: slowScript()}, func(c *Config) { c.QueueMaxWait = maxWait })
 	slow := h.link.Submit(1, slowConfigSet)
 	h.waitFor(eventually, "slow line at the fake", func() bool { return h.received(hasA2Prefix(slowConfigSet)) == 1 })
 	start := time.Now()
 	stale := h.link.Submit(2, "version")
+	time.Sleep(500 * time.Millisecond)
+	// Behind the client's stale line: refused with it.
+	tail := h.link.Submit(2, "model")
 	h.waitClosed(stale, eventually, "stale line")
 	if took := time.Since(start); took < maxWait || isClosed(slow) {
 		t.Fatalf("stale line refused after %v (slow line ended: %v)", took, isClosed(slow))
 	}
-	if n := h.sink.count(deliveredText(2, busyReply)); n != 1 {
-		t.Fatalf("client 2 got %d busy errors, want 1", n)
+	h.waitClosed(tail, eventually, "line behind the stale one")
+	if isClosed(slow) {
+		t.Fatal("line behind the stale one waited for the slow line")
+	}
+	if n := h.sink.count(deliveredText(2, busyReply)); n != 2 {
+		t.Fatalf("client 2 got %d busy errors, want 2", n)
 	}
 	h.waitClosed(slow, eventually, "slow line")
 	time.Sleep(silence)
-	if n := h.received(isA2("version")); n != 0 {
-		t.Fatalf("fake received the stale line %d times", n)
+	if n := h.received(isA2("version")) + h.received(isA2("model")); n != 0 {
+		t.Fatalf("fake received %d refused lines", n)
 	}
 }
 
