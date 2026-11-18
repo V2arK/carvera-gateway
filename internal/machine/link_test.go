@@ -1513,18 +1513,35 @@ func TestRealtimeLogsOrigin(t *testing.T) {
 	h.waitFor(eventually, "halt-loop B5", func() bool {
 		return slices.ContainsFunc(h.originLog(), func(r originRecord) bool { return r.kind == kindB5 && r.origin == gatewayOrigin })
 	})
-	var holds, keepalives, aborts int
+	h.waitFor(eventually, "0x18 re-send by the gateway", func() bool {
+		return slices.ContainsFunc(h.originLog(), func(r originRecord) bool { return r.byteText == "0x18" && r.origin == gatewayOrigin })
+	})
+	var holds, keepalives, aborts, firstHalts int
 	for _, r := range h.originLog() {
 		switch {
 		case r.byteText == "0x21" && r.client == testOrigin.Client && r.remote == testOrigin.Remote:
 			holds++
+		case r.byteText == "0x18" && r.client == testOrigin.Client && r.remote == testOrigin.Remote:
+			firstHalts++
 		case r.kind == "priority line" && r.client == other.Client && r.remote == other.Remote:
 			aborts++
 		case r.client == other.Client && r.kind == "realtime byte":
 			keepalives++
 		}
 	}
-	if holds != 1 || aborts != 1 || keepalives != 0 {
+	if firstHalts != 1 || holds != 1 || aborts != 1 || keepalives != 0 {
 		t.Fatalf("origin log %+v: holds %d, aborts %d, keepalives %d", h.originLog(), holds, aborts, keepalives)
 	}
+}
+
+func TestClientCancelledTransferB5LogsItsClient(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	s, err := h.link.Open(context.Background(), 4)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	s.Close(true)
+	h.waitFor(eventually, "B5 origin log", func() bool {
+		return slices.ContainsFunc(h.originLog(), func(r originRecord) bool { return r.kind == kindB5 && r.client == 4 && r.origin == "" })
+	})
 }

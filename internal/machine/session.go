@@ -233,7 +233,7 @@ func (s *Session) Close(cancelMachine bool) {
 			return
 		}
 		if cancelMachine {
-			s.l.queueOOB(&oobFrame{f: frame.Frame{Type: frame.TypeFileCancel}, kind: kindB5})
+			s.l.queueOOB(&oobFrame{f: frame.Frame{Type: frame.TypeFileCancel}, kind: kindB5, origin: &Origin{Client: s.owner}})
 		}
 		s.l.endSession()
 	})
