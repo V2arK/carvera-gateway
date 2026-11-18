@@ -53,8 +53,9 @@ type Config struct {
 	// StatusAnswerExpiry is how long a `?` may stay unanswered before it is
 	// treated as lost; until then no other `?`, line or B0 is written.
 	StatusAnswerExpiry time.Duration
-	// PollAfterOutOfBand defers a poll this long after an out-of-band frame
-	// (A1 byte, priority line, B5), whose reply may still be on the wire.
+	// PollAfterOutOfBand defers a poll, and holds lines and B0, this long
+	// after an out-of-band frame (A1 byte, priority line, B5), whose handler
+	// may still be busy or its reply still on the wire.
 	PollAfterOutOfBand time.Duration
 	// OutOfBandWaitMax bounds how long an out-of-band frame waits for the
 	// reply to an unanswered `?`; a halt must not wait on a lost reply.

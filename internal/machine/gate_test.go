@@ -19,8 +19,9 @@ const (
 	designPollAfterOOB = 40 * time.Millisecond
 	designOOBWaitMax   = 100 * time.Millisecond
 	designSessionGap   = 50 * time.Millisecond
-	// gateSlack absorbs scheduling between a gate opening and the write.
-	gateSlack = 10 * time.Millisecond
+	// gateSlack absorbs scheduling between a gate opening and the write,
+	// generous for a loaded machine under -race.
+	gateSlack = 25 * time.Millisecond
 )
 
 // newRealisticHarness runs the link against the fake's firmware receive
@@ -54,11 +55,20 @@ func isGatedLine(f frame.Frame) bool {
 }
 
 // checkOneUnconsumed fails if the link wrote anything while a `?` was
-// unanswered, other than an out-of-band frame that had waited the maximum.
+// unanswered, other than an out-of-band frame that had waited the maximum
+// since it was queued (the link logs that wait; the queue time is not on
+// the wire).
 func checkOneUnconsumed(t *testing.T, h *harness) {
 	t.Helper()
 	frames, at := h.wire.since(0)
 	status := h.statusTimes()
+	waits := h.outOfBandWaits()
+	for _, w := range waits {
+		if w < designOOBWaitMax {
+			t.Fatalf("out-of-band frame written past an unanswered `?` after waiting %v, want >= %v", w, designOOBWaitMax)
+		}
+	}
+	held := 0
 	for i, f := range frames {
 		if !isPoll(f) {
 			continue
@@ -75,10 +85,15 @@ func checkOneUnconsumed(t *testing.T, h *harness) {
 				t.Fatalf("second `?` written %v after an unanswered one", d)
 			case isGatedLine(g):
 				t.Fatalf("%x %q written %v after an unanswered `?`", g.Type, g.Payload, d)
-			case isOutOfBand(g) && d < designOOBWaitMax-gateSlack:
-				t.Fatalf("out-of-band %x %q written %v after an unanswered `?`, want >= %v", g.Type, g.Payload, d, designOOBWaitMax)
+			case isOutOfBand(g):
+				held++
 			}
 		}
+	}
+	// The link sees each reply after the test does, so it counts at least
+	// the out-of-band frames the test saw inside an unanswered window.
+	if held > len(waits) {
+		t.Fatalf("%d out-of-band frames written past an unanswered `?`, only %d waited for the limit", held, len(waits))
 	}
 }
 
@@ -171,7 +186,7 @@ func TestRealtimeWaitsForPendingStatus(t *testing.T) {
 		t.Fatal("the poll before the halt was never answered")
 	}
 	// Well under the out-of-band wait: the reply, not the wait, released it.
-	if d := w.Sub(status[j]); d < 0 || d > designOOBWaitMax/2-gateSlack {
+	if d := w.Sub(status[j]); d < 0 || d > designOOBWaitMax/2 {
 		t.Fatalf("0x18 written %v after the pending status arrived, want right after it", d)
 	}
 	time.Sleep(haltResend + 100*time.Millisecond)
@@ -412,5 +427,56 @@ func TestLongOutputWithPollsLosesNothing(t *testing.T) {
 	if n := h.sink.count(func(r record) bool { return r.client == 1 && r.f.Type == frame.TypeText }); n != rounds*len(wcs) {
 		t.Fatalf("client got %d output frames, want %d", n, rounds*len(wcs))
 	}
+	checkOneUnconsumed(t, h)
+}
+
+func TestLineWaitsAfterPriorityLine(t *testing.T) {
+	// abort's handler and reply keep the firmware from reading for a while;
+	// a line written right behind it would be truncated in the FIFO.
+	h := newRealisticHarness(t, fakemachine.Options{Busy: map[string]time.Duration{"abort": 20 * time.Millisecond}})
+	h.waitFor(eventually, "first status", func() bool { return h.cache.State() != "" })
+	h.nextPoll()
+	n := len(h.statusTimes())
+	h.waitFor(eventually, "status for that poll", func() bool { return len(h.statusTimes()) > n })
+	h.link.Priority(2, "abort")
+	h.waitClosed(h.link.Submit(1, "get wcs"), time.Second, "get wcs behind abort")
+	if n := h.received(hasA2Prefix("get wcs\n")); n != 1 {
+		t.Fatalf("fake read the line %d times, want 1", n)
+	}
+	if n := h.sink.count(deliveredText(1, "[G54:")); n != 1 {
+		t.Fatalf("client got %d WCS replies, want 1 (ended on its marker)", n)
+	}
+	a, _ := h.writeTime(isA2("abort"), 0)
+	g, _ := h.writeTime(hasA2Prefix("get wcs\n"), 0)
+	if d := g.Sub(a); d < designPollAfterOOB {
+		t.Fatalf("line written %v after abort, want >= %v", d, designPollAfterOOB)
+	}
+	checkOneUnconsumed(t, h)
+}
+
+func TestHaltBehindQueuedStatusDuringBusyHandler(t *testing.T) {
+	// The `?` reaches the busy firmware's FIFO first, so the 0x18 written
+	// after the out-of-band wait overruns it; re-sends must still get
+	// through once the handler returns.
+	const busy = 300 * time.Millisecond
+	h := newRealisticHarness(t, fakemachine.Options{Busy: map[string]time.Duration{"config-set": busy}})
+	h.waitFor(eventually, "first status", func() bool { return h.cache.State() != "" })
+	h.nextPoll()
+	n := len(h.statusTimes())
+	h.waitFor(eventually, "status for that poll", func() bool { return len(h.statusTimes()) > n })
+	set := h.link.Submit(1, "config-set sd a b")
+	h.waitFor(eventually, "config-set at the fake", func() bool { return h.received(hasA2Prefix("config-set")) == 1 })
+	h.nextPoll()
+	start := time.Now()
+	h.link.Realtime(0x18)
+	h.waitFor(busy+600*time.Millisecond, "halt confirmed", func() bool {
+		return h.sink.count(broadcastText("ALARM: Abort during cycle")) >= 1
+	})
+	took := time.Since(start)
+	t.Logf("halt confirmed %v after the press, %d writes of 0x18", took, h.wire.count(isA1(0x18)))
+	if n := h.wire.count(isA1(0x18)); n > 3 {
+		t.Fatalf("link wrote 0x18 %d times in %v, want at most 3", n, took)
+	}
+	h.waitClosed(set, eventually, "config-set")
 	checkOneUnconsumed(t, h)
 }

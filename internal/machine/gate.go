@@ -119,9 +119,11 @@ func (l *Link) writeNext(now time.Time) bool {
 		return l.writeSession()
 	}
 	// A line or a B0 makes the firmware print, so it waits for the pending
-	// status reply, the transaction before it, and the text the firmware
-	// prints after a transfer.
-	if l.cur != nil || l.unanswered != nil || now.Before(l.sessionEnded.Add(l.cfg.AfterSessionGap)) {
+	// status reply, the transaction before it, the text the firmware prints
+	// after a transfer, and an out-of-band frame's handler, which may still
+	// be busy or printing (abort's reply).
+	if l.cur != nil || l.unanswered != nil || now.Before(l.sessionEnded.Add(l.cfg.AfterSessionGap)) ||
+		now.Before(l.lastOOB.Add(l.cfg.PollAfterOutOfBand)) {
 		return false
 	}
 	if l.pendingOpen != nil && l.halt == nil {
@@ -145,6 +147,12 @@ func (l *Link) dropStaleOOB() {
 func (l *Link) writeOOB(i int) bool {
 	o := l.oob[i]
 	l.oob = slices.Delete(l.oob, i, i+1)
+	if l.unanswered != nil {
+		// Only the wait limit lets a frame past an unanswered `?`; how long
+		// it waited is what a slow halt on hardware comes down to.
+		l.log.Debug("out-of-band frame written before the pending status reply",
+			"type", o.f.Type, "waited", time.Since(o.queued))
+	}
 	if l.write(o.f) {
 		l.lastOOB = time.Now()
 		if o.sent != nil {
@@ -210,6 +218,7 @@ func (l *Link) armGate(now time.Time) {
 		consider(l.quietUntil)
 		if len(l.queue) != 0 || l.pendingOpen != nil {
 			consider(l.sessionEnded.Add(l.cfg.AfterSessionGap))
+			consider(l.lastOOB.Add(l.cfg.PollAfterOutOfBand))
 		}
 	}
 	if next.IsZero() {

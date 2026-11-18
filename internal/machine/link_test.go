@@ -186,7 +186,32 @@ type harness struct {
 	dropped int
 	// statusAt is when each status reply reached the link, in order.
 	statusAt []time.Time
+	// oobWaits is how long each out-of-band frame the link wrote past an
+	// unanswered `?` had been queued, as the link logged it.
+	oobWaits []time.Duration
 }
+
+// waitLog keeps the link's out-of-band wait records and drops other logs.
+type waitLog struct{ h *harness }
+
+func (w *waitLog) Enabled(context.Context, slog.Level) bool { return true }
+
+func (w *waitLog) Handle(_ context.Context, r slog.Record) error {
+	r.Attrs(func(a slog.Attr) bool {
+		if a.Key != "waited" {
+			return true
+		}
+		w.h.mu.Lock()
+		w.h.oobWaits = append(w.h.oobWaits, a.Value.Duration())
+		w.h.mu.Unlock()
+		return false
+	})
+	return nil
+}
+
+func (w *waitLog) WithAttrs([]slog.Attr) slog.Handler { return w }
+
+func (w *waitLog) WithGroup(string) slog.Handler { return w }
 
 func newHarness(t *testing.T, opts fakemachine.Options, tune ...func(*Config)) *harness {
 	t.Helper()
@@ -203,7 +228,7 @@ func newHarness(t *testing.T, opts fakemachine.Options, tune ...func(*Config)) *
 	for _, f := range tune {
 		f(&cfg)
 	}
-	h.link = New(h.open, cfg, h.cache, nil, slog.New(slog.DiscardHandler))
+	h.link = New(h.open, cfg, h.cache, nil, slog.New(&waitLog{h: h}))
 	h.link.SetSink(h.sink)
 	ctx, cancel := context.WithCancel(context.Background())
 	runDone := make(chan error, 1)
@@ -277,6 +302,12 @@ func (h *harness) noteInbound(f frame.Frame) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.statusAt = append(h.statusAt, time.Now())
+}
+
+func (h *harness) outOfBandWaits() []time.Duration {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.oobWaits)
 }
 
 func (h *harness) statusTimes() []time.Time {
