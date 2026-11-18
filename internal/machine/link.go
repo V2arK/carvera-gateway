@@ -247,6 +247,15 @@ func (l *Link) tryOpen() {
 	l.conn = c
 	l.nextWrite = time.Time{}
 	l.polls = nil
+	// The firmware may still be in a transfer begun before this port was
+	// opened (the gateway restarted, or the port dropped mid-transfer), and
+	// then it answers neither status nor halt. B5 ends such a transfer and is
+	// ignored otherwise; the gap lets the firmware leave it before the next
+	// frame. A failed write has already lost the port again.
+	if !l.write(frame.Frame{Type: frame.TypeFileCancel}) {
+		return
+	}
+	l.nextWrite = time.Now().Add(cancelGap)
 	l.up.Store(true)
 	l.log.Info("machine link up")
 }
@@ -289,10 +298,26 @@ func (l *Link) lose(err error) {
 	if l.conn == nil {
 		return
 	}
+	if l.session != nil {
+		l.abandonTransfer()
+	}
 	l.closeConn()
 	l.log.Warn("machine link lost", "err", err)
 	l.sink.Broadcast(frame.Encode(frame.Text(lostLinkText)))
 	l.dropAll()
+}
+
+// abandonTransfer writes one B5 to a port that is about to close while a
+// transfer holds it. If the bytes still get through, the firmware leaves the
+// transfer now instead of staying deaf to halt for up to 29 s. It bypasses
+// write, which would call lose again; a failure is expected and only logged.
+func (l *Link) abandonTransfer() {
+	if d := time.Until(l.nextWrite); d > 0 {
+		time.Sleep(d)
+	}
+	if _, err := l.conn.port.Write(frame.Encode(frame.Frame{Type: frame.TypeFileCancel})); err != nil {
+		l.log.Debug("cannot cancel the transfer on a closing port", "err", err)
+	}
 }
 
 func (l *Link) closeConn() {
@@ -324,6 +349,9 @@ func (l *Link) shutdown() {
 	l.postMu.Lock()
 	l.postMu.Unlock()
 	if l.conn != nil {
+		if l.session != nil {
+			l.abandonTransfer()
+		}
 		l.closeConn()
 	}
 	for {

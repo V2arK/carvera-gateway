@@ -604,10 +604,12 @@ func TestUploadClientDisconnect(t *testing.T) {
 	h := newHarness(t, fakemachine.Options{})
 	c := newUploadClient(testData(bigFile), 8192)
 	c.failAfter = 2
+	// The link writes one B5 when it opens the port.
+	cancels := h.toMachine.count(isType(frame.TypeFileCancel))
 	if err := h.upload(c, 1); err == nil {
 		t.Fatal("Upload returned nil after the client went away")
 	}
-	h.waitFor(eventually, "B5 at the fake", func() bool { return h.received(isType(frame.TypeFileCancel)) == 1 })
+	h.waitFor(eventually, "B5 to the machine", func() bool { return h.toMachine.count(isType(frame.TypeFileCancel)) == cancels+1 })
 	h.versionWorks(2)
 }
 
@@ -657,10 +659,12 @@ func TestDownloadMD5MatchCancel(t *testing.T) {
 	h := newHarness(t, fakemachine.Options{Files: map[string][]byte{downloadPath: data}})
 	c := newDownloadClient()
 	c.cachedMD5 = md5Hex(data)
+	// The link writes one B5 when it opens the port.
+	cancels := h.toMachine.count(isType(frame.TypeFileCancel))
 	if err := h.download(c, 1); err != nil {
 		t.Fatalf("Download: %v", err)
 	}
-	h.waitFor(eventually, "B5 at the fake", func() bool { return h.received(isType(frame.TypeFileCancel)) == 1 })
+	h.waitFor(eventually, "B5 to the machine", func() bool { return h.toMachine.count(isType(frame.TypeFileCancel)) == cancels+1 })
 	if n := h.received(isType(frame.TypeFileData)); n != 0 {
 		t.Fatalf("machine got %d B3 after an MD5 match", n)
 	}

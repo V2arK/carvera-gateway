@@ -11,8 +11,8 @@ import (
 const (
 	haltByte = 0x18
 	// haltResend, haltLimit and haltB5Resend bound the halt confirmation
-	// loop: a firmware still leaving a cancelled transfer may ignore the first
-	// B5 and stay deaf for up to 29 s.
+	// loop: a firmware in a transfer (one just cancelled, or one the link
+	// does not know about) may ignore a B5 and stay deaf for up to 29 s.
 	haltResend   = 200 * time.Millisecond
 	haltLimit    = 30 * time.Second
 	haltB5Resend = time.Second
@@ -30,11 +30,10 @@ const (
 type haltLoop struct {
 	// seq is the write sequence of the first 0x18 actually written; only a
 	// status from a `?` written after it reflects the halt.
-	seq        uint64
-	isSent     bool
-	start      time.Time
-	isResendB5 bool
-	lastB5     time.Time
+	seq    uint64
+	isSent bool
+	start  time.Time
+	lastB5 time.Time
 }
 
 // priorityLine is an abort/suspend/resume awaiting its confirmation text.
@@ -80,8 +79,10 @@ func (l *Link) startHalt(isCancelled bool) {
 		// Concurrent halts share the running loop, which already re-sends.
 		return
 	}
-	now := time.Now()
-	h := &haltLoop{start: now, isResendB5: isCancelled, lastB5: now}
+	h := &haltLoop{start: time.Now()}
+	if isCancelled {
+		h.lastB5 = h.start
+	}
 	l.halt = h
 	if l.conn == nil {
 		l.log.Warn("machine link down; halt will be sent when it is back")
@@ -110,6 +111,12 @@ func (l *Link) armHalt(h *haltLoop) {
 
 // haltTick re-sends the halt. It keeps ticking while the port is down: an
 // unconfirmed halt is still owed after a reopen, within the original budget.
+//
+// Every haltB5Resend it writes B5 first, whether or not the link lent the
+// port for a transfer: after a gateway restart or a port drop the firmware
+// may still be in a transfer nobody tracks, deaf to the 0x18, and outside a
+// transfer it ignores B5. The 0x18 of that tick follows cancelGap later, so
+// the firmware has left the transfer when it arrives.
 func (l *Link) haltTick(h *haltLoop) {
 	now := time.Now()
 	if now.Sub(h.start) >= haltLimit {
@@ -117,10 +124,22 @@ func (l *Link) haltTick(h *haltLoop) {
 		l.halt = nil
 		return
 	}
+	if l.conn != nil && now.Sub(h.lastB5) >= haltB5Resend && l.write(frame.Frame{Type: frame.TypeFileCancel}) {
+		h.lastB5 = now
+		time.AfterFunc(cancelGap, func() {
+			l.post(l.prio, func() {
+				if l.halt == h {
+					l.resendHalt(h)
+				}
+			})
+		})
+		return
+	}
+	l.resendHalt(h)
+}
+
+func (l *Link) resendHalt(h *haltLoop) {
 	if l.conn != nil {
-		if h.isResendB5 && now.Sub(h.lastB5) >= haltB5Resend && l.write(frame.Frame{Type: frame.TypeFileCancel}) {
-			h.lastB5 = now
-		}
 		l.writeHalt(h)
 	}
 	l.armHalt(h)

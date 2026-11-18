@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -89,16 +90,32 @@ func deliveredText(client uint64, prefix string) func(record) bool {
 type wireLog struct {
 	mu     sync.Mutex
 	frames []frame.Frame
+	at     []time.Time
 }
 
 func (w *wireLog) add(p []byte) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	now := time.Now()
 	for _, it := range frame.NewScanner(frame.MaxClientLen, false).Feed(p) {
 		if it.Frame != nil {
 			w.frames = append(w.frames, *it.Frame)
+			w.at = append(w.at, now)
 		}
 	}
+}
+
+// since returns the frames written from index mark on, with their times.
+func (w *wireLog) since(mark int) ([]frame.Frame, []time.Time) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]frame.Frame(nil), w.frames[mark:]...), append([]time.Time(nil), w.at[mark:]...)
+}
+
+func (w *wireLog) len() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.frames)
 }
 
 func (w *wireLog) count(match func(frame.Frame) bool) int {
@@ -158,6 +175,9 @@ type harness struct {
 	sink  *recSink
 	wire  *wireLog
 
+	// stop ends Run and waits for it, as the gateway's shutdown does.
+	stop func()
+
 	mu      sync.Mutex
 	plugged bool
 	failOn  func(frame.Frame) bool
@@ -185,9 +205,12 @@ func newHarness(t *testing.T, opts fakemachine.Options, tune ...func(*Config)) *
 	ctx, cancel := context.WithCancel(context.Background())
 	runDone := make(chan error, 1)
 	go func() { runDone <- h.link.Run(ctx) }()
-	t.Cleanup(func() {
+	h.stop = sync.OnceFunc(func() {
 		cancel()
 		<-runDone
+	})
+	t.Cleanup(func() {
+		h.stop()
 		h.m.Close()
 	})
 	h.waitFor(eventually, "link up", h.link.Up)
@@ -702,6 +725,7 @@ func TestSessionRelaysFrames(t *testing.T) {
 	}
 	defer s.Close(false)
 	polls := h.wire.count(isA1('?'))
+	cancels := h.wire.count(isCancel)
 
 	h.m.Emit(frame.Frame{Type: frame.TypeFileRetry})
 	h.m.Emit(frame.Text("ALARM: test\n"))
@@ -725,7 +749,7 @@ func TestSessionRelaysFrames(t *testing.T) {
 	if err := s.Send(frame.Frame{Type: frame.TypeFileCancel}); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
-	h.waitFor(eventually, "B5 at the fake", func() bool { return h.received(isCancel) == 1 })
+	h.waitFor(eventually, "B5 written", func() bool { return h.wire.count(isCancel) == cancels+1 })
 	time.Sleep(silence)
 	if n := h.wire.count(isA1('?')); n != polls {
 		t.Fatalf("link polled %d times during the session", n-polls)
@@ -747,6 +771,7 @@ func TestRealtimeCancelsBlockedSession(t *testing.T) {
 	}()
 
 	mark := len(h.m.Received())
+	cancels := h.wire.count(isCancel)
 	h.link.Realtime(0x18)
 	h.waitFor(300*time.Millisecond, "B5 then 0x18 at the fake", func() bool {
 		after := h.m.Received()[mark:]
@@ -762,7 +787,7 @@ func TestRealtimeCancelsBlockedSession(t *testing.T) {
 	}
 	s.Close(true)
 	time.Sleep(silence)
-	if n := h.wire.count(isCancel); n != 1 {
+	if n := h.wire.count(isCancel) - cancels; n != 1 {
 		t.Fatalf("link wrote B5 %d times, want 1 (Close after cancel is release-only)", n)
 	}
 }
@@ -1127,5 +1152,127 @@ func TestLinesQueueAfterMachineEndsTransfer(t *testing.T) {
 	h.waitClosed(next, eventually, "line after the transfer")
 	if n := h.sink.count(deliveredText(9, "version = ")); n != 1 {
 		t.Fatalf("line after the transfer got %d replies, want 1", n)
+	}
+}
+
+// checkB5Spacing fails unless every B5 in frames is at least cancelGap away
+// from the 0x18 written before and after it.
+func checkB5Spacing(t *testing.T, frames []frame.Frame, at []time.Time) {
+	t.Helper()
+	isHalt := isA1(0x18)
+	for i, f := range frames {
+		if !isCancel(f) {
+			continue
+		}
+		for j := i - 1; j >= 0; j-- {
+			if isHalt(frames[j]) {
+				if d := at[i].Sub(at[j]); d < cancelGap {
+					t.Fatalf("B5 written %v after a 0x18, want >= %v", d, cancelGap)
+				}
+				break
+			}
+		}
+		for j := i + 1; j < len(frames); j++ {
+			if isHalt(frames[j]) {
+				if d := at[j].Sub(at[i]); d < cancelGap {
+					t.Fatalf("0x18 written %v after a B5, want >= %v", d, cancelGap)
+				}
+				break
+			}
+		}
+	}
+}
+
+func TestHaltLoopResendsB5WithoutSession(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	// An unconfirmed halt models a firmware still in a transfer the gateway
+	// does not know about, which ignores the 0x18 until it gets a B5.
+	h.m.DropNext(isA1(0x18), 1000)
+	mark := h.wire.len()
+	h.link.Realtime(0x18)
+	h.waitFor(eventually, "two B5 re-sends", func() bool {
+		frames, _ := h.wire.since(mark)
+		n := 0
+		for _, f := range frames {
+			if isCancel(f) {
+				n++
+			}
+		}
+		return n >= 2
+	})
+	h.waitFor(eventually, "0x18 after the second B5", func() bool {
+		frames, _ := h.wire.since(mark)
+		last := -1
+		for i, f := range frames {
+			if isCancel(f) {
+				last = i
+			}
+		}
+		return slices.ContainsFunc(frames[last+1:], isA1(0x18))
+	})
+	frames, at := h.wire.since(mark)
+	checkB5Spacing(t, frames, at)
+	first := slices.IndexFunc(frames, isCancel)
+	second := first + 1 + slices.IndexFunc(frames[first+1:], isCancel)
+	if d := at[second].Sub(at[first]); d < haltB5Resend-100*time.Millisecond || d > 2*haltB5Resend {
+		t.Fatalf("B5 re-sent after %v, want about %v", d, haltB5Resend)
+	}
+}
+
+func TestLinkUpWritesB5BeforePolling(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	h.waitFor(eventually, "first poll", func() bool { return h.wire.count(isA1('?')) >= 1 })
+	if frames, _ := h.wire.since(0); !isCancel(frames[0]) {
+		t.Fatalf("first frame after open is %x, want B5", frames[0].Type)
+	}
+	h.unplug()
+	h.waitFor(eventually, "link down", func() bool { return !h.link.Up() })
+	mark := h.wire.len()
+	h.replug()
+	h.waitFor(eventually, "poll after reopen", func() bool {
+		frames, _ := h.wire.since(mark)
+		return slices.ContainsFunc(frames, isA1('?'))
+	})
+	if frames, _ := h.wire.since(mark); !isCancel(frames[0]) {
+		t.Fatalf("first frame after reopen is %x, want B5", frames[0].Type)
+	}
+}
+
+func TestShutdownCancelsOpenSession(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	if _, err := h.link.Open(context.Background(), 1); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	cancels := h.wire.count(isCancel)
+	h.stop()
+	if n := h.wire.count(isCancel) - cancels; n != 1 {
+		t.Fatalf("shutdown with an open session wrote B5 %d times, want 1", n)
+	}
+}
+
+func TestShutdownWithoutSessionWritesNoB5(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	cancels := h.wire.count(isCancel)
+	h.stop()
+	if n := h.wire.count(isCancel) - cancels; n != 0 {
+		t.Fatalf("shutdown without a session wrote B5 %d times, want 0", n)
+	}
+}
+
+func TestLinkLossCancelsOpenSession(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	s, err := h.link.Open(context.Background(), 1)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	isData := func(f frame.Frame) bool { return f.Type == frame.TypeFileData }
+	h.failWrites(isData)
+	mark := h.wire.len()
+	if err := s.Send(frame.Frame{Type: frame.TypeFileData, Payload: []byte{0, 0, 0, 1}}); !errors.Is(err, ErrCancelled) {
+		t.Fatalf("Send on a failing port: %v, want ErrCancelled", err)
+	}
+	frames, _ := h.wire.since(mark)
+	if len(frames) != 2 || !isData(frames[0]) || !isCancel(frames[1]) {
+		t.Fatalf("frames written around the link loss: %v, want the failed B3 then B5", frames)
 	}
 }

@@ -113,9 +113,12 @@ Protocol details, with sources, are in [protocol.md](protocol.md). The load-bear
   written after the `0x18`. While the confirmation loop runs, `Open` returns `ErrBusy`.
   The loop also stops when any client sends `$X` or `M999` (the operator has seen the halt
   and is unlocking), and concurrent halts share one loop. Until one
-  arrives it writes `0x18` again every 200 ms, and if a transfer was just cancelled it also
-  re-writes B5 every 1 s, for at most 30 s. (A cancelled firmware may ignore the first B5
-  and stay deaf for up to 29 s; status may show `Tool`/`Pause` instead of `Alarm`.)
+  arrives it writes `0x18` again every 200 ms, for at most 30 s, and every 1 s it writes B5
+  first and that tick's `0x18` 50 ms after it. The B5 is written whether or not the link
+  knows of a transfer: after a gateway restart, a port drop mid-transfer or a lost machine
+  reply the firmware may still be in a transfer nobody tracks, deaf to `0x18`, and outside
+  a transfer it ignores B5. (A cancelled firmware may ignore the first B5 and stay deaf for
+  up to 29 s; status may show `Tool`/`Pause` instead of `Alarm`.)
 - A2 lines `abort`, `suspend`, `resume` are priority lines: written ahead of the queue
   (cancelling a transfer session first, like realtime bytes), without waiting for the
   in-flight transaction to end. Their output is broadcast. Each is confirmed by its reply
@@ -255,8 +258,15 @@ Download (machine → client):
   (DTR/RTS asserted, as pyserial and the Community Controller do). Whether opening the
   port resets the machine is checked on hardware before the service is enabled
   (see Testing); if it does, the service must not use `Restart=always`.
+- Every time the port opens, the first frame written is B5, followed by a 50 ms gap: the
+  firmware may still be in a transfer begun before the gateway (re)started or before the
+  port dropped, and then it answers neither status nor halt. Outside a transfer the
+  firmware ignores B5.
 - On link loss: one 90 `ALARM: gateway lost machine link\n` is broadcast, the in-flight
-  transaction and transfer end, clients stay connected and stop getting status (G3).
+  transaction and transfer end, clients stay connected and stop getting status (G3). If a
+  transfer held the link, one B5 is attempted on the failing port first (best effort), so
+  a firmware that can still hear it does not stay in the transfer; the same is done when
+  the gateway shuts down during a transfer.
 
 ## Configuration
 
