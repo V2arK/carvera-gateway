@@ -417,6 +417,10 @@ func (l *Link) closeConn() {
 	l.poll = pollState{}
 	l.oob = nil
 	l.failSessionWrites()
+	// No status will say when the job ends, and after a reopen it may have
+	// ended long ago; the job mark stays, so downloads stay refused until a
+	// status shows the machine idle.
+	l.job.announce = nil
 }
 
 // dropAll ends work that cannot outlive the port. Pending priority re-sends
