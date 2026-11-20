@@ -527,10 +527,11 @@ others. The gateway keeps one copy and shares it.
   (`SerialConsole.cpp:196-202`), and it runs no console lines during a G4 dwell, `$H`, a
   tool change or probing, so stacked reads would push out `abort`/`suspend`. On Community
   Firmware a read is the A1 byte `*` instead (rule 4 of "Community Firmware support"),
-  written through the gate like `?`, with the same one-outstanding-read rule and the same
-  500 ms timing; an unanswered `*` stops blocking the next read after 1 s instead of 60 s,
-  because `*` only sets a flag and takes no ring space (`22/.../SerialConsole.cpp:379`), so a
-  lost one must not hide endstop and e-stop changes for a minute. While the firmware kind
+  written through the gate like `?` (but, like the A2 read, not while a priority line is
+  pending or held), with the same one-outstanding-read rule and the same 500 ms timing; an
+  unanswered `*` stops blocking the next read after 1 s instead of 60 s, because `*` only
+  sets a flag and takes no ring space (`22/.../SerialConsole.cpp:379`), so a lost one must
+  not hide endstop and e-stop changes for a minute. While the firmware kind
   is unknown no read is written.
 - Client `diagnose`: one pending request per client; a duplicate while one is pending is
   dropped without reply (Community parses exactly one 82 per request and logs any extra,

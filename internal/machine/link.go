@@ -740,6 +740,7 @@ func (l *Link) noteFirmware(payload, wire []byte) {
 func (l *Link) forgetFirmware() {
 	l.firmware = proto.FirmwareUnknown
 	l.kindCandidate, l.kindVotes = proto.FirmwareUnknown, 0
+	l.diagKindForgotten()
 }
 
 // isWireCRCGood checks a frame's CRC16 over LEN, TYPE and PAYLOAD.

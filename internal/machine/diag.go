@@ -298,13 +298,12 @@ func (l *Link) startDiagRead() {
 	}
 }
 
-// queueStarRead queues `*` for the gate. It is dropped if a session starts
-// first: inside a transfer the firmware would take it for transfer data.
+// queueStarRead queues `*` for the gate. A session cannot start while it
+// waits: the gate grants B0 only once the out-of-band queue is empty.
 func (l *Link) queueStarRead() {
 	l.log.Debug("queueing diagnose read", "origin", gatewayOrigin, "byte", string(rune(starRead)), "dirty", l.diag.isDirty)
 	l.queueOOB(&oobFrame{
-		f:       frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{starRead}},
-		isStale: func() bool { return l.session != nil },
+		f: frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{starRead}},
 		sent: func() {
 			l.diag.read = &diagRead{gen: l.diag.gen, at: l.lastOOB, expiry: l.cfg.StarReadExpiry}
 			l.diag.lastRead = l.lastOOB
@@ -400,6 +399,13 @@ func (l *Link) noteStatusDiag(payload []byte) {
 func (l *Link) diagHaltConfirmed() {
 	l.diag.read = nil
 	l.diagTrigger("halt confirmed")
+}
+
+// diagKindForgotten drops the outstanding read when the firmware kind is
+// forgotten: a reflash makes it a read for the wrong kind, and a stock read's
+// 60 s expiry would block `*` reads on Community Firmware.
+func (l *Link) diagKindForgotten() {
+	l.diag.read = nil
 }
 
 // diagLinkOpened forgets the outstanding read, which the new port will never

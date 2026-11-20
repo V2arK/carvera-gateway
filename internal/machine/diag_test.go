@@ -567,3 +567,40 @@ func TestCFWStarReadNotHeldByBlackout(t *testing.T) {
 	// answers the request.
 	h.waitFor(designRequestWait, "reply", func() bool { return h.sink.count(diagTo(1, "")) == 1 })
 }
+
+func TestStockReadOutstandingDroppedOnReflashToCFW(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	h.waitKind(proto.FirmwareStock)
+	// The A2 read is lost, so only the 60 s expiry or a reset ends it.
+	h.m.DropNext(isDiagWrite, 1)
+	h.link.Diagnose(1)
+	h.waitFor(eventually, "lost read written", func() bool { return h.wire.count(isDiagWrite) == 1 })
+	h.m.Reflash(fakemachine.Community220, 1200*time.Millisecond)
+	h.waitKind(proto.FirmwareCommunity)
+	known := time.Now()
+	h.link.Diagnose(3)
+	h.waitFor(eventually, "`*` after the reflash", func() bool { return h.wire.count(isStarWrite) == 1 })
+	if at, _ := h.writeTime(isStarWrite, 0); at.Sub(known) > writtenAtOnce {
+		t.Fatalf("`*` written %v after the kind became known, want the stock read no longer blocking", at.Sub(known))
+	}
+}
+
+func TestCFWStarNeverWrittenInsideSession(t *testing.T) {
+	h := newHarness(t, cfwOptions(fakemachine.Options{}), syncClients, refreshEvery(50*time.Millisecond))
+	h.waitKind(proto.FirmwareCommunity)
+	h.link.Join(1)
+	h.pollDiagnose(1, 30*time.Millisecond)
+	h.waitFor(eventually, "first `*`", func() bool { return h.wire.count(isStarWrite) >= 1 })
+	for range 5 {
+		s := h.openWhenFree(9)
+		granted := time.Now()
+		time.Sleep(200 * time.Millisecond)
+		closing := time.Now()
+		s.Close(false)
+		for _, at := range h.writeTimes(isStarWrite) {
+			if at.After(granted) && at.Before(closing) {
+				t.Fatalf("`*` written %v into a session", at.Sub(granted))
+			}
+		}
+	}
+}
