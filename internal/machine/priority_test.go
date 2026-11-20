@@ -524,3 +524,96 @@ func TestHaltConfirmedByCFWText(t *testing.T) {
 		t.Fatalf("link wrote 0x18 %d times, want 1", n)
 	}
 }
+
+func TestQueuedResendDroppedWhenAbortAccepted(t *testing.T) {
+	l, _ := newLoggedBareLink(t)
+	routeStatus(l, cfwShapedStatus)
+	routeStatus(l, cfwShapedStatus)
+	l.conn = &conn{}
+	p := pendingAbort(l, 11, "Run")
+	// A re-send waits for the gate when a status accepts the abort.
+	l.queuePriority(p)
+	l.unanswered = &pollRecord{seq: 12, at: time.Now()}
+	routeStatus(l, withState(cfwShapedStatus, "Wait"))
+	if !p.isDraining {
+		t.Fatal("abort not accepted")
+	}
+	l.dropStaleOOB()
+	if len(l.oob) != 0 {
+		t.Fatalf("%d frames still queued after acceptance, want the re-send dropped", len(l.oob))
+	}
+}
+
+func TestHeldAbortNeverReplaced(t *testing.T) {
+	h := newJobHarness(t, bothFirmwares[1], fakemachine.Options{FeedBlock: time.Second})
+	h.link.Priority(Origin{Client: 2}, "suspend")
+	time.Sleep(100 * time.Millisecond)
+	h.link.Priority(Origin{Client: 3}, "abort")
+	h.waitFor(100*time.Millisecond, "abort queued", func() bool { return h.sink.count(deliveredText(3, "abort queued until")) == 1 })
+	h.link.Priority(Origin{Client: 4}, "resume")
+	h.link.Priority(Origin{Client: 5}, "abort")
+	for _, c := range []uint64{4, 5} {
+		h.waitFor(eventually, "refusal", func() bool { return h.sink.count(deliveredText(c, inProgress("abort"))) == 1 })
+	}
+	h.waitFor(eventually, "held abort written", func() bool { return h.wire.count(isA2("abort")) == 1 })
+	time.Sleep(silence)
+	if n := h.wire.count(isA2("resume")); n != 0 {
+		t.Fatalf("link wrote resume %d times, want 0", n)
+	}
+	if n := h.wire.count(isA2("abort")); n != 1 {
+		t.Fatalf("link wrote abort %d times, want 1", n)
+	}
+}
+
+func TestReplacedHeldLineSenderTold(t *testing.T) {
+	h := newJobHarness(t, bothFirmwares[1], fakemachine.Options{FeedBlock: time.Second})
+	h.link.Priority(Origin{Client: 2}, "suspend")
+	time.Sleep(100 * time.Millisecond)
+	h.link.Priority(Origin{Client: 3}, "resume")
+	h.link.Priority(Origin{Client: 4}, "resume")
+	h.waitFor(eventually, "replaced reply", func() bool {
+		return h.sink.count(deliveredText(3, "resume not sent: replaced by a later resume; halt stops at once\n")) == 1
+	})
+	h.waitFor(eventually, "resume reply", func() bool { return h.sink.count(broadcastText("Playing file resumed")) == 1 })
+	time.Sleep(silence)
+	if n := h.wire.count(isA2("resume")); n != 1 {
+		t.Fatalf("link wrote resume %d times, want 1", n)
+	}
+}
+
+func TestUnlockClearsHeldPriority(t *testing.T) {
+	h := newHarness(t, cfwOptions(fakemachine.Options{}))
+	h.waitKind(proto.FirmwareCommunity)
+	// The suspend and every later frame wait behind the hold, so the halt
+	// stays unconfirmed until the operator unlocks.
+	h.m.HoldConsole(2 * time.Second)
+	h.link.Priority(Origin{Client: 2}, "suspend")
+	h.waitFor(eventually, "suspend written", func() bool { return h.wire.count(isA2("suspend")) == 1 })
+	h.link.Priority(Origin{Client: 3}, "resume")
+	h.waitFor(100*time.Millisecond, "resume queued", func() bool { return h.sink.count(deliveredText(3, "resume queued until")) == 1 })
+	h.link.Realtime(testOrigin, haltByte)
+	h.waitFor(eventually, "0x18 written", func() bool { return h.wire.count(isA1(haltByte)) >= 1 })
+	h.link.Submit(1, "$X")
+	h.waitFor(eventually, "halt loop ended", func() bool { return !h.isHaltRunning() })
+	h.waitFor(eventually, "suspend reply", func() bool { return h.sink.count(broadcastText("Can not suspend")) == 1 })
+	time.Sleep(time.Second)
+	if n := h.wire.count(isA2("resume")); n != 0 {
+		t.Fatalf("link wrote the held resume %d times after the unlock, want 0", n)
+	}
+}
+
+func TestReleasedPriorityRefusedWhileHalted(t *testing.T) {
+	l, _ := newLoggedBareLink(t)
+	routeStatus(l, cfwShapedStatus)
+	routeStatus(l, cfwShapedStatus)
+	l.conn = &conn{}
+	l.heldPriority = &priorityLine{text: "resume", word: "resume", origin: Origin{Client: 3}}
+	routeStatus(l, withState(cfwShapedStatus, alarmState))
+	l.releaseHeldPriority()
+	if l.heldPriority != nil || l.pendingPriority != nil || len(l.oob) != 0 {
+		t.Fatal("held resume written to a halted firmware")
+	}
+	if n := l.sink.(*recSink).count(deliveredText(3, "resume not sent: the machine is halted")); n != 1 {
+		t.Fatalf("sender got %d halted replies, want 1", n)
+	}
+}

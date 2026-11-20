@@ -213,10 +213,13 @@ support" says so and wins:
     unknown).** While a written priority line is neither confirmed (its text, or `Wait`
     for an abort) nor dropped, a different one is not written: it is held (a newer one
     replaces a held one), and its sender gets 90 `<word> queued until the previous
-    <word> is taken up; halt stops at once\n` at once. When the pending line is confirmed
-    or dropped, the held one is written if it still means something: after an abort is
-    confirmed or draining a held `suspend`/`resume` is dropped (its sender gets the
-    "already in progress" text); otherwise it is written, subject to the holds of
+    <word> is taken up; halt stops at once\n` at once. A held `abort` is never replaced
+    (while an abort is held, pending or draining, every later priority line gets the
+    "already in progress" text), and the sender of a held line that a newer one replaces
+    gets 90 `<word> not sent: replaced by a later <word>; halt stops at once\n`. When the
+    pending line is confirmed or dropped, the held one is written if it still means
+    something: after an abort is confirmed or draining a held `suspend`/`resume` is
+    dropped (its sender gets the "already in progress" text); otherwise it is written, subject to the holds of
     "Community Firmware support". Two different priority lines written back to back would
     otherwise sit at the firmware together, and the second, decoded while the first
     drains, freezes halt (a `suspend`, then an `abort` pressed one second later while the

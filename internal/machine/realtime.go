@@ -354,11 +354,16 @@ func (l *Link) priority(o Origin, text string) {
 	if l.isHaltedStatus(time.Now()) {
 		// A halted firmware ignores player commands until $X
 		// (FW/modules/utils/player/Player.cpp:278, 22/modules/utils/player/Player.cpp:521).
-		l.refusePriority(np, np.word+" not sent: the machine is halted; unlock with $X first\n", "machine halted")
+		l.refusePriority(np, notSentHaltedText(np.word), "machine halted")
 		return
 	}
-	if p := l.pendingPriority; p != nil && l.isDuplicate(p, np) {
+	if p := l.pendingPriority; p != nil && isDuplicatePriority(p, np) {
 		l.refusePriority(np, inProgressText(p.word), "already in progress")
+		return
+	}
+	if h := l.heldPriority; h != nil && h.word == abortWord {
+		// A held abort is the operator's Stop: no later line replaces it.
+		l.refusePriority(np, inProgressText(abortWord), "abort held")
 		return
 	}
 	if reason := l.priorityHold(); reason != "" || l.heldPriority != nil {
@@ -368,12 +373,12 @@ func (l *Link) priority(o Origin, text string) {
 	l.writePriority(np)
 }
 
-// isDuplicate reports a line that a pending one makes pointless: any line
+// isDuplicatePriority reports a line that a pending one makes pointless: any line
 // while an abort is pending (unconfirmed or draining), and a suspend while
 // a suspend is. On stock a repeat only prints `Not currently playing` or
 // `Already suspended!` after the drain; on Community Firmware a second line
 // decoded during the drain would freeze halt for the rest of it.
-func (l *Link) isDuplicate(pending, p *priorityLine) bool {
+func isDuplicatePriority(pending, p *priorityLine) bool {
 	return pending.word == abortWord || (pending.word == suspendWord && p.word == suspendWord)
 }
 
@@ -403,13 +408,14 @@ func (l *Link) isBlockingLineInFlight() bool {
 }
 
 // holdPriority keeps p until its hold ends; a newer line replaces a held
-// one. The sender learns at once, so the button does not look dead.
+// one (never a held abort, priority), and the replaced line's sender is
+// told. The sender learns at once, so the button does not look dead.
 func (l *Link) holdPriority(p *priorityLine, reason string) {
 	if old := l.heldPriority; old != nil {
 		if reason == "" {
 			reason = old.heldFor
 		}
-		l.log.Info("held priority line replaced", "line", old.text, "client", old.origin.Client, "by", p.text)
+		l.refusePriority(old, old.word+" not sent: replaced by a later "+p.word+priorityHaltStopsText, "replaced by a later line")
 	}
 	p.heldFor = reason
 	l.heldPriority = p
@@ -420,14 +426,19 @@ func (l *Link) holdPriority(p *priorityLine, reason string) {
 // releaseHeldPriority writes the held line once nothing holds it. pump
 // runs it before any queued client line, and out-of-band frames go first,
 // so it reaches the firmware ahead of them. A halt being confirmed keeps it
-// held: the halt then drops it.
+// held: the halt then drops it. A halted firmware ignores it, as a new line
+// (priority).
 func (l *Link) releaseHeldPriority() {
 	h := l.heldPriority
 	if h == nil || l.conn == nil || l.halt != nil || l.priorityHold() != "" {
 		return
 	}
 	l.heldPriority = nil
-	if p := l.pendingPriority; p != nil && l.isDuplicate(p, h) {
+	if l.isHaltedStatus(time.Now()) {
+		l.refusePriority(h, notSentHaltedText(h.word), "machine halted")
+		return
+	}
+	if p := l.pendingPriority; p != nil && isDuplicatePriority(p, h) {
 		l.refusePriority(h, inProgressText(p.word), "already in progress")
 		return
 	}
@@ -442,6 +453,10 @@ func (l *Link) refusePriority(p *priorityLine, text, reason string) {
 
 func inProgressText(word string) string {
 	return word + " already in progress: the machine finishes its queued moves" + priorityHaltStopsText
+}
+
+func notSentHaltedText(word string) string {
+	return word + " not sent: the machine is halted; unlock with $X first\n"
 }
 
 func priorityWord(text string) string { return strings.ToLower(firstWord(text)) }
@@ -462,7 +477,7 @@ func (l *Link) isHaltedStatus(now time.Time) bool {
 
 // writePriority makes p the pending line and hands its first write to the
 // gate. On stock a new line replaces the pending one (never an abort,
-// isDuplicate): it is the operator's current intent, and re-sending an
+// isDuplicatePriority): it is the operator's current intent, and re-sending an
 // earlier unconfirmed resume after a suspend would undo it.
 func (l *Link) writePriority(p *priorityLine) {
 	if l.session != nil {
@@ -489,10 +504,12 @@ func (l *Link) writePriority(p *priorityLine) {
 func (l *Link) queuePriority(p *priorityLine) {
 	p.isQueued = true
 	l.queueOOB(&oobFrame{
-		f:       frame.Frame{Type: frame.TypeCtrlMulti, Payload: []byte(p.text)},
-		kind:    "priority line",
-		origin:  &p.origin,
-		isStale: func() bool { return p.isCleared || (p.writes > 0 && l.pendingPriority != p) },
+		f:      frame.Frame{Type: frame.TypeCtrlMulti, Payload: []byte(p.text)},
+		kind:   "priority line",
+		origin: &p.origin,
+		// A re-send queued before a status accepted the abort would land in
+		// its drain.
+		isStale: func() bool { return p.isCleared || (p.writes > 0 && (l.pendingPriority != p || p.isDraining)) },
 		sent: func() {
 			now := time.Now()
 			p.isQueued = false

@@ -134,6 +134,9 @@ func (l *Link) enqueue(t *txn) {
 		l.log.Info("halt loop ended by unlock", "client", t.client)
 		l.endHaltedTxn()
 		l.halt = nil
+		// The firmware ignores player commands until this unlock runs, and
+		// the operator decides again after it.
+		l.clearPriorityLines()
 	}
 	if proto.IsPlayLine(t.text) {
 		// A new job makes any pending abort/suspend/resume re-send, or a
