@@ -45,6 +45,46 @@ func IsPriority(text string) bool {
 	return false
 }
 
+// TakesOverLink reports whether any line of a normalised A2 would change the
+// serial rate, framing or UART and cut the gateway's link: a `baud…` command
+// with an argument (the shell matches by prefix,
+// 22/modules/utils/simpleshell/SimpleShell.cpp:366-371), a G-code line (also
+// as a `buffer` argument) with an M485 word of any subcode
+// (SimpleShell.cpp:340-347), or `config-set` of the protocol or a uart key
+// (22/config2.default:82,327).
+func TakesOverLink(text string) bool {
+	for fields := range lineFields(text) {
+		if isLinkTakeoverLine(fields) {
+			return true
+		}
+	}
+	return false
+}
+
+func isLinkTakeoverLine(fields []string) bool {
+	command := strings.ToLower(fields[0])
+	switch {
+	case strings.HasPrefix(command, "baud"):
+		return len(fields) > 1
+	case command == "buffer":
+		return isM485Line(fields[1:])
+	case command == "config-set":
+		if len(fields) < 3 {
+			return false
+		}
+		key := strings.ToLower(fields[2])
+		return key == "protocol" || strings.HasPrefix(key, "uart")
+	}
+	return isM485Line(fields)
+}
+
+func isM485Line(fields []string) bool {
+	if len(fields) == 0 || !isGCodeToken(strings.ToUpper(fields[0])) {
+		return false
+	}
+	return anyWord(strings.Join(fields, " "), func(letter byte, n int) bool { return letter == 'M' && n == 485 })
+}
+
 // ParseB0 splits a B0 file-start payload "<upload|download> <path>".
 func ParseB0(payload []byte) (op string, path string, ok bool) {
 	line := strings.TrimRight(string(payload), "\r\n")

@@ -24,6 +24,9 @@ const (
 // lineTooLong is shared by every rejection; the write loop only reads it.
 var lineTooLong = frame.Encode(frame.Text("error: line too long\n"))
 
+// linkTakeover is the refusal of a line that would change the serial link.
+var linkTakeover = frame.Encode(frame.Text("error: not allowed through the gateway: it would change the serial link\n"))
+
 // route handles one valid frame from c.
 func (s *Server) route(ctx context.Context, c *client, f frame.Frame, wg *sync.WaitGroup) {
 	switch f.Type {
@@ -77,6 +80,11 @@ func (s *Server) routeA2(c *client, payload []byte) {
 		}
 		c.log.Warn("rejecting line too long", "len", len(payload))
 		c.queue(lineTooLong)
+		return
+	}
+	if proto.TakesOverLink(text) {
+		c.log.Warn("refusing line that would change the serial link", "line", text)
+		c.queue(linkTakeover)
 		return
 	}
 	if proto.IsPriority(text) {

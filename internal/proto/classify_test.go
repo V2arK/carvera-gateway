@@ -167,3 +167,23 @@ func TestIsStaleMarker(t *testing.T) {
 		}
 	}
 }
+
+func TestTakesOverLink(t *testing.T) {
+	for _, s := range []string{
+		"baud 921600", "BAUD 115200", "baudrate 9600", "bAUD 9600",
+		"M485.1", "G0 X1 M485.1", "M485X1", "buffer M485.1", "G0 X1\nbaud 9600",
+		"config-set sd protocol smoothie", "config-set sd uart.baud_rate 921600",
+	} {
+		if !TakesOverLink(s) {
+			t.Errorf("TakesOverLink(%q) = false", s)
+		}
+	}
+	for _, s := range []string{
+		"baud", "M48", "M4850", "echo baud 9600", "G0 X485",
+		"config-set sd wifi.enable false", "config-get sd protocol",
+	} {
+		if TakesOverLink(s) {
+			t.Errorf("TakesOverLink(%q) = true", s)
+		}
+	}
+}

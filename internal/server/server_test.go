@@ -843,3 +843,25 @@ func TestUploadRefusedDuringJob(t *testing.T) {
 		}
 	}
 }
+
+func TestTakeoverLineRefused(t *testing.T) {
+	for _, fw := range []struct {
+		name string
+		fw   fakemachine.Firmware
+	}{{"stock", fakemachine.Stock108}, {"cfw", fakemachine.Community220}} {
+		t.Run(fw.name, func(t *testing.T) {
+			h := newHarness(t, fakemachine.Options{Firmware: fw.fw})
+			c := h.dial()
+			c.Send(a2("baud 921600"))
+			c.Expect(t, textPrefix("error: not allowed through the gateway: it would change the serial link"), 100*time.Millisecond)
+			c.Send(a2("version"))
+			c.Expect(t, textPrefix("version = "), eventually)
+			if n := h.received(func(f frame.Frame) bool { return strings.Contains(string(f.Payload), "baud") }); n != 0 {
+				t.Fatalf("fake received the baud line %d times", n)
+			}
+			if got := h.m.Requests(); len(got) != 0 {
+				t.Fatalf("Requests() = %q, want none", got)
+			}
+		})
+	}
+}
