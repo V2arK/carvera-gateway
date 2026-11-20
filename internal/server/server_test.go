@@ -852,12 +852,17 @@ func TestTakeoverLineRefused(t *testing.T) {
 		t.Run(fw.name, func(t *testing.T) {
 			h := newHarness(t, fakemachine.Options{Firmware: fw.fw})
 			c := h.dial()
-			c.Send(a2("baud 921600"))
-			c.Expect(t, textPrefix("error: not allowed through the gateway: it would change the serial link"), 100*time.Millisecond)
+			for _, line := range []string{"baud 921600", "G0 X1\nM485.1", "config-set sd protocol smoothie"} {
+				c.Send(a2(line))
+				c.Expect(t, textPrefix("error: not allowed through the gateway: it would change the serial link"), 100*time.Millisecond)
+			}
 			c.Send(a2("version"))
 			c.Expect(t, textPrefix("version = "), eventually)
-			if n := h.received(func(f frame.Frame) bool { return strings.Contains(string(f.Payload), "baud") }); n != 0 {
-				t.Fatalf("fake received the baud line %d times", n)
+			if n := h.received(func(f frame.Frame) bool {
+				p := string(f.Payload)
+				return strings.Contains(p, "baud") || strings.Contains(p, "M485") || strings.Contains(p, "config-set")
+			}); n != 0 {
+				t.Fatalf("fake received %d takeover lines", n)
 			}
 			if got := h.m.Requests(); len(got) != 0 {
 				t.Fatalf("Requests() = %q, want none", got)

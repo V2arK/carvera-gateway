@@ -78,8 +78,12 @@ func isLinkTakeoverLine(fields []string) bool {
 	return isM485Line(fields)
 }
 
+// isM485Line reports whether fields is a G-code line with an M485 word. The
+// dispatcher takes a line whose first character is G, M, T, S, N (a line
+// number it strips) or # (a variable assignment parsed as one G-code) as
+// G-code (22/modules/communication/GcodeDispatch.cpp:84-95,108,160-168).
 func isM485Line(fields []string) bool {
-	if len(fields) == 0 || !isGCodeToken(strings.ToUpper(fields[0])) {
+	if len(fields) == 0 || strings.IndexByte("GMTSN#", strings.ToUpper(fields[0])[0]) < 0 {
 		return false
 	}
 	return anyWord(strings.Join(fields, " "), func(letter byte, n int) bool { return letter == 'M' && n == 485 })
