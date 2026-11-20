@@ -531,7 +531,7 @@ others. The gateway keeps one copy and shares it.
   tool change or probing, so stacked reads would push out `abort`/`suspend`. On Community
   Firmware a read is the A1 byte `*` instead (rule 4 of "Community Firmware support"),
   written through the gate like `?` (but, like the A2 read, not while a priority line is
-  pending or held), with the same one-outstanding-read rule and the same 500 ms timing; an
+  pending or held), with the same one-outstanding-read rule; an
   unanswered `*` stops blocking the next read after 1 s instead of 60 s, because `*` only
   sets a flag and takes no ring space (`22/.../SerialConsole.cpp:379`), so a lost one must
   not hide endstop and e-stop changes for a minute. While the firmware kind
@@ -777,7 +777,7 @@ coordinate system, `22/libs/Kernel.cpp:387-392`, outside the `running` branch; s
 frame). Only 81 frames whose CRC checks are used (the link's scanner does not verify CRC).
 The kind is unknown at every port open and after every status loss (an expired `?`, which a
 reboot or reflash always causes); it is set when two consecutive CRC-checked 81 frames
-agree, and logged at Info with the first such 81 whenever it changes. A relayed
+agree, and logged at Info with the second such 81 whenever it changes. A relayed
 `version = ` reply that disagrees (a `c` suffix means CFW) is logged at Warn. Failure
 directions: a future stock release with a `G:` field would be read as CFW (status end on a
 16-byte-FIFO firmware: an early end, a reply routed as outside a transaction; diagnose by
@@ -925,8 +925,8 @@ Flags: `-serial` (default `/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A50285BI-i
   only for the deltas listed in the Community Firmware plan. In CFW mode the fake records
   every A1 byte that waited behind a held A2 or B0 and which line held it; an end-to-end
   test fails if a frame the gateway wrote on its own held one.
-- Hardware gate after flashing Community Firmware 2.2.0c (gateway `-trace` on), see the
-  plan `docs/superpowers/plans/2026-11-19-community-firmware.md`.
+- Hardware gate after flashing Community Firmware 2.2.0c (gateway `-trace` on), see
+  README.md "Hardware gate: after flashing Community Firmware 2.2.0c".
 - Hardware gate before enabling the service, in order: (1) start and stop the gateway
   three times with the machine idle and confirm it does not reset; (2) two real Community
   Controllers (Pi + laptop) plus the Android app see live status; (3) jog, MDI, upload,
