@@ -652,11 +652,12 @@ func TestFakeJogUsageAndAxisRange(t *testing.T) {
 
 func TestFakeStatusDelay(t *testing.T) {
 	const delay = 300 * time.Millisecond
-	start := time.Now()
 	_, h := newMachine(t, Options{StatusDelay: delay})
+	// Taken after New, which starts the delay, so the second `?` is past it.
+	start := time.Now()
 	h.rt('?')
 	h.expectSilence()
-	time.Sleep(delay - time.Since(start))
+	time.Sleep(delay + 20*time.Millisecond - time.Since(start))
 	h.rt('?')
 	h.expect(frame.TypeStatus, idleStatus)
 }
