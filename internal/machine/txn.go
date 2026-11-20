@@ -41,6 +41,9 @@ type txn struct {
 	isStatusEnded bool
 	isCatEnded    bool
 	catGen        uint64
+	// catNotBefore is when a `cat -d <s>` ends its delay; output during the
+	// delay (the idle loop runs) does not end it earlier.
+	catNotBefore time.Time
 	// isJog marks a continuous jog (`$J -c`).
 	isJog bool
 	// seq is the write sequence of the line, to tell whether a halt came after it.
@@ -349,6 +352,7 @@ func (l *Link) start(t *txn) {
 		l.poll = pollState{isPending: true, deadline: time.Now()}
 	}
 	if t.isCatEnded {
+		t.catNotBefore = time.Now().Add(catDelay)
 		l.armCatQuiet(t, catDelay+l.cfg.CatQuiet)
 	}
 	t.deadline = time.AfterFunc(limit, func() {
@@ -393,6 +397,9 @@ func (l *Link) abortTxns() {
 		l.endTxn(l.cur)
 	}
 	for _, t := range l.queue {
+		// The broadcast link-loss text is the error; a queued jog still
+		// needs its end line.
+		l.endJogFor(t)
 		close(t.done)
 	}
 	l.queue = nil
@@ -460,7 +467,7 @@ func (l *Link) armCatQuiet(t *txn, d time.Duration) {
 // writes the file unframed (22/modules/communication/SerialConsole.cpp:295-302).
 func (l *Link) noteOutput(t *txn) {
 	if t.isCatEnded {
-		l.armCatQuiet(t, l.cfg.CatQuiet)
+		l.armCatQuiet(t, max(0, time.Until(t.catNotBefore))+l.cfg.CatQuiet)
 	}
 	if !t.acc.ErrorPending() {
 		return

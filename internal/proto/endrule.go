@@ -163,9 +163,13 @@ func CatDelay(text string) time.Duration {
 	return time.Duration(delay) * time.Second
 }
 
-// leadingInt parses the leading decimal digits of s as strtol does; none is 0.
+// leadingInt parses the leading decimal digits of s, after an optional
+// sign, as strtol does; none is 0.
 func leadingInt(s string) int {
 	end := 0
+	if end < len(s) && (s[end] == '+' || s[end] == '-') {
+		end++
+	}
 	for end < len(s) && s[end] >= '0' && s[end] <= '9' {
 		end++
 	}

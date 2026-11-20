@@ -309,3 +309,42 @@ func TestStopByteIsUrgent(t *testing.T) {
 		t.Fatalf("wire after the stop byte was queued: %q, want 0x19 before the due `?`", frames)
 	}
 }
+
+func TestQueuedJogGetsEndLineOnLinkLoss(t *testing.T) {
+	h := cfwJogHarness(t, fakemachine.Options{Script: map[string]fakemachine.Reply{"G4 S1": okReply(time.Second)}})
+	h.link.Submit(9, "G4 S1")
+	h.waitFor(eventually, "dwell at the fake", func() bool { return h.received(isA2("G4 S1")) == 1 })
+	jog := h.link.Submit(jogOwner.Client, contJog)
+	h.link.do(func() {})
+	h.unplug()
+	h.waitClosed(jog, eventually, "queued jog")
+	if got := h.sink.texts(jogOwner.Client); !slices.Equal(got, []string{jogEndText}) {
+		t.Fatalf("requester got %q, want ^Y after the link-loss broadcast", got)
+	}
+	if n := h.sink.count(broadcastText(lostLinkText)); n != 1 {
+		t.Fatalf("link-loss text broadcast %d times, want 1", n)
+	}
+}
+
+func TestJogWaitsForStatusAfterPreviousLine(t *testing.T) {
+	const move = "G1 X10 F100"
+	h := cfwJogHarness(t, fakemachine.Options{Script: map[string]fakemachine.Reply{move: okReply(0)}})
+	// The move answers ok at once but runs on; the cached Idle predates it.
+	h.m.SetState("Run")
+	submitted := time.Now()
+	h.link.Submit(5, move)
+	jog := h.link.Submit(jogOwner.Client, contJog)
+	time.AfterFunc(150*time.Millisecond, func() { h.m.SetState("Idle") })
+	h.waitFor(eventually, "jog at the fake", func() bool { return h.received(isA2(contJog)) == 1 })
+	at, _ := h.wroteAt(isA2(contJog))
+	if d := at.Sub(submitted); d < 150*time.Millisecond {
+		t.Fatalf("jog written %v after submit, while the move still ran", d)
+	}
+	frames, _ := h.wire.since(0)
+	moveAt := slices.IndexFunc(frames, isA2(move))
+	jogAt := slices.IndexFunc(frames, isA2(contJog))
+	if moveAt < 0 || !slices.ContainsFunc(frames[moveAt:jogAt], isA1('?')) {
+		t.Fatalf("no `?` between the move and the jog: %q", frames[moveAt:])
+	}
+	h.waitClosed(jog, eventually, "jog")
+}

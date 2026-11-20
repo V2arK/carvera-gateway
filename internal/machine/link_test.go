@@ -2132,3 +2132,25 @@ func TestFeedOverrideEndsOnBothFirmwares(t *testing.T) {
 		})
 	}
 }
+
+func TestCatDelayNotCutShortByOutputOnCFW(t *testing.T) {
+	data := catFile(1000)
+	h := newHarness(t, cfwOptions(fakemachine.Options{Files: map[string][]byte{"/sd/a.txt": data}}))
+	h.waitKind(proto.FirmwareCommunity)
+	done := h.link.Submit(3, "cat /sd/a.txt -d 1")
+	h.waitFor(eventually, "cat at the fake", func() bool { return h.received(isA2("cat /sd/a.txt -d 1")) == 1 })
+	version := h.link.Submit(4, "version")
+	time.Sleep(200 * time.Millisecond)
+	// The idle loop runs during the delay, so text can arrive then.
+	h.m.Emit(frame.Text("Info: unrelated text\n"))
+	time.Sleep(800 * time.Millisecond)
+	if isClosed(done) {
+		t.Fatal("cat ended during its delay after unrelated output")
+	}
+	closed := h.closedAt(done, eventually, "cat")
+	checkCatOutput(t, h, 3, data, closed)
+	h.waitClosed(version, eventually, "version")
+	if at, ok := h.wroteAt(isA2("version")); !ok || at.Before(closed.Add(-5*time.Millisecond)) {
+		t.Fatalf("version written at %v, before cat ended at %v", at, closed)
+	}
+}

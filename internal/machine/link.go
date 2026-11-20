@@ -215,6 +215,11 @@ type Link struct {
 	// transaction ended (realtime.go).
 	stopAt     map[uint64]time.Time
 	lastJogEnd time.Time
+	// lastLineSeq is the write sequence of the last A2 line written, and
+	// lastStatusSeq that of the last `?` a status answered: a status says
+	// nothing about a line written after its `?`.
+	lastLineSeq   uint64
+	lastStatusSeq uint64
 }
 
 // conn is one opened port and its reader goroutine.
@@ -546,6 +551,9 @@ func (l *Link) write(f frame.Frame, origin string) bool {
 		return false
 	}
 	l.wseq++
+	if f.Type == frame.TypeCtrlMulti {
+		l.lastLineSeq = l.wseq
+	}
 	return true
 }
 
@@ -589,6 +597,9 @@ func (l *Link) route(it frame.Item) {
 		// loss resets the kind first, so this reply counts towards the next.
 		l.expireStatus(now)
 		answered := l.unanswered
+		if answered != nil {
+			l.lastStatusSeq = answered.seq
+		}
 		l.noteFirmware(f.Payload, it.Wire)
 		l.noteStatusAfterLoss(now)
 		l.noteJobStatus(f.Payload, now)

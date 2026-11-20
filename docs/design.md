@@ -292,7 +292,8 @@ support" says so and wins:
   written promptly never starts motion after the operator has let go (the firmware would
   start it even after the stop byte if the line came more than 500 ms later,
   `22/modules/utils/simpleshell/SimpleShell.cpp:2797-2806`). It is also written only while
-  the last status is younger than 1.5 s and shows `Idle`: a jog line the firmware would
+  the last status is younger than 1.5 s, shows `Idle` and answers a `?` written after the
+  link's last line write: a jog line the firmware would
   hold behind a step it is running would start when that step ends, shortly before the
   release byte queued behind it is read. (So continuous jog is refused with the spindle
   on, which CFW reports as `Run`, `22/libs/Kernel.cpp:273-276`, and in `Home` after `$X` on

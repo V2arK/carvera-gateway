@@ -160,6 +160,8 @@ func TestCatDelay(t *testing.T) {
 		{"cat /sd/a.txt -d 1", true, time.Second},
 		{"cat /sd/a.txt 5 -d 3", true, 3 * time.Second},
 		{"cat /sd/a.txt -d x", true, 0},
+		{"cat /sd/a.txt -d +5", true, 5 * time.Second},
+		{"cat /sd/a.txt -d -5", true, 0},
 		{"cat /sd/a.txt -d", true, 0},
 		{"catalog", false, 0},
 		{"G0 X1", false, 0},

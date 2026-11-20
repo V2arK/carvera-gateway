@@ -106,6 +106,11 @@ func (l *Link) realtime(o Origin, b byte) {
 	f := &oobFrame{f: frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{b}}, isUrgent: b == feedHold || b == jogStop, origin: &o}
 	if b != keepalive {
 		f.kind = "realtime byte"
+	} else {
+		// Owner-only holds at write time too: a keepalive that waited past
+		// its jog's end is not written.
+		jog := l.cur
+		f.isStale = func() bool { return l.cur != jog }
 	}
 	l.queueOOB(f)
 }

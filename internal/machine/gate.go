@@ -206,9 +206,10 @@ func (l *Link) writeNext(now time.Time) bool {
 // started once the gate opens. A line that needs an end marker or the status
 // end waits until the firmware kind is known (the next 81 runs pump): stock
 // and Community Firmware end it differently, and the wrong way corrupts it
-// (start). A continuous jog waits for a fresh Idle status: a jog line the
-// firmware held behind a step would start when that step ends, shortly
-// before the release byte queued behind it is read.
+// (start). A continuous jog waits for a fresh Idle status that answers a `?`
+// written after the last line: a jog line the firmware held behind a step
+// (a move that ended its transaction on ok at once) would start when that
+// step ends, after the release byte had already been read.
 func (l *Link) isHeadReady(t *txn, now time.Time) bool {
 	if t.rule.NeedsMarker() && l.firmware == proto.FirmwareUnknown {
 		return false
@@ -217,7 +218,7 @@ func (l *Link) isHeadReady(t *txn, now time.Time) bool {
 		return true
 	}
 	_, isFresh := l.cache.Get(now, l.cfg.StatusMaxAge)
-	return isFresh && l.cache.State() == idleState
+	return isFresh && l.lastStatusSeq > l.lastLineSeq && l.cache.State() == idleState
 }
 
 func (l *Link) dropStaleOOB() {
