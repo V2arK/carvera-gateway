@@ -6,7 +6,6 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -50,9 +49,12 @@ const (
 	// jogHold is how long a continuous jog button is held.
 	jogHold = time.Second
 	// quickTaps is how many quick taps precede the normal press, and
-	// tapLength the time between a tap's `$J -c` and its 0x19.
+	// tapLength the time between a tap's `$J -c` and its 0x19: still a quick
+	// tap, but long enough for the press to reach the link first, since a
+	// release that overtakes its press refuses the next press for 1 s
+	// (JogStopMemory, design.md "Realtime and priority").
 	quickTaps = 3
-	tapLength = 2 * time.Millisecond
+	tapLength = 20 * time.Millisecond
 	// m495Run is how long the buffered M495 blocks CFW's main loop.
 	m495Run = 3 * time.Second
 	// haltWithin is how soon a halt must act during the M495.
@@ -182,16 +184,27 @@ func (h *harness) dial(t *testing.T) *itest.Client {
 
 // requireNoGatewayFreeze fails the test if a line the gateway wrote on its
 // own was held by a CFW blocking step (design.md "Testing"): every line the
-// fake held must be one a test client sent.
+// fake held must be one a test client sent, and the fake must not have got
+// it more often than clients sent it, which a gateway re-send would cause.
 func requireNoGatewayFreeze(t *testing.T, h *harness) {
 	t.Helper()
-	var sent []string
+	sends := map[string]int{}
 	for _, c := range h.clients {
-		sent = append(sent, c.Sent()...)
+		for _, line := range c.Sent() {
+			sends[line]++
+		}
 	}
 	for _, f := range h.m.Freezes() {
-		if !slices.Contains(sent, f.Cause) {
+		n, ok := sends[f.Cause]
+		if !ok {
 			t.Errorf("the firmware held %q, which no client sent, with %d A1 behind it", f.Cause, f.A1)
+			continue
+		}
+		isCause := func(r frame.Frame) bool {
+			return (r.Type == frame.TypeCtrlMulti || r.Type == frame.TypeFileStart) && string(r.Payload) == f.Cause
+		}
+		if got := h.received(isCause); got > n {
+			t.Errorf("the firmware held %q, written %d times for %d client sends", f.Cause, got, n)
 		}
 	}
 }

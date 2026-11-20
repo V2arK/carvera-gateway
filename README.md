@@ -97,17 +97,22 @@ but it cannot see them all. What this means in practice:
   ends, which can be tens of seconds for a long slow move.
 - A line sent during an automatic tool change, probing, homing or a dwell that a job file
   or the machine's button started delays halt until that step ends.
-- `abort` during a job: the machine first finishes its queued moves (state `Wait`, about
-  12 s on hardware), and the gateway logs `abort accepted`. Pressing abort again is not
-  sent again; the controller is told `abort already in progress: the machine finishes its
-  queued moves; halt stops at once`. Halt still stops at once. A suspend or resume pressed
-  while an abort is under way is refused the same way.
+- A line sent right after a step jog that the machine shortened at a soft limit delays
+  halt until that jog move ends.
+- A halt held back this way for more than 30 s is logged as `halt not confirmed; giving
+  up`, but it still acts when the step ends.
+- `abort` during a job: the machine first finishes its queued moves (state `Wait`, an
+  estimated 12 s on hardware), and the gateway logs `abort accepted`. Pressing abort
+  again is not sent again; the controller is told `abort already in progress: the
+  machine finishes its queued moves; halt stops at once`. Halt still stops at once. A
+  suspend or resume pressed while an abort is under way is refused the same way.
 - A priority line (abort, suspend, resume) that has to wait gets an immediate reply
   `<word> queued until ...; halt stops at once`, so the button does not look dead. While
   the machine shows `Alarm` they are not sent at all: unlock with `$X` first.
 - After an upload or download that did not finish (cancelled, refused or failed), the
   machine ignores all input for about a second. Halt acts within 0.2 s after that second;
-  a feed hold or jog stop sent in it is sent again when the gateway's wait ends. Status may
+  a feed hold or jog stop sent in it is sent again when the gateway's wait ends, and may
+  still be lost if the machine's SD card is slow to delete a cancelled upload. Status may
   pause for about 1.6 s ("Waiting on Comms"), and the firmware is detected again.
 - Continuous jog starts only when the machine is `Idle`. With the spindle on, or after
   `$X` while an axis still rests on a hard limit switch (status `Home`), a continuous-jog
@@ -143,12 +148,42 @@ Before enabling the service, in order:
    finish their connect sequence (model, version, config download, time, ftype,
    diagnose) and the journal shows no `transaction timed out`.
 
+## Safe test job
+
+The gates below that run a job use this air-cut job in work coordinates (never `G53`:
+Community Controller's "go to path origin" reads the file's X and Y as work coordinates,
+and a `G53` file stopped the machine on a soft limit on hardware). Save it on the laptop
+as `gw-test.nc` and upload it from a controller:
+
+```gcode
+G90 G21
+G0 Z10
+G1 X10 Y0 F500
+G1 X10 Y10
+G1 X0 Y10
+G1 X0 Y0
+G1 X10 F30
+G1 X0 F500
+```
+
+It moves in a 10 mm square, then makes one slow 20 s move (`F30` over 10 mm). Before every
+gate step that jogs or runs a job:
+
+- spindle off, no tool, nothing under the spindle;
+- set the work origin (X, Y and Z) in the middle of the travel, at least 30 mm from every
+  limit and with Z zero at least 30 mm below the top of Z travel, so every move of the
+  job, and every jog at low feed, stays inside the travel limits;
+- jog at a low feed (for example 500 mm/min);
+- keep the machine's stop button within reach, and press it if motion continues longer
+  than the step expects. Steps that test a halt held back on purpose (Community step 8)
+  expect motion to continue until the current move ends.
+
 ## Hardware gate: last run on stock 1.0.8 (before flashing)
 
 This is the last chance to test stock firmware on hardware. Deploy this build with the
 serial trace on (`sudo systemctl edit carvera-gateway`, then an empty `ExecStart=` line
 and `ExecStart=/usr/local/bin/carvera-gateway -trace /var/lib/carvera-gateway/serial.trace`)
-and keep the machine as in the gate above: spindle off, no tool, Z raised.
+and prepare the machine as in "Safe test job" above; "a job" below is that test job.
 
 1. Start the gateway: the journal shows `machine firmware kind=stock` within 1 s. If it
    never appears, the machine's status frames fail the gateway's CRC check; stop and
@@ -164,11 +199,10 @@ and keep the machine as in the gate above: spindle off, no tool, Z raised.
 
 ## Hardware gate: after flashing Community Firmware 2.2.0c
 
-Run with the serial trace on (as above), spindle off, no tool, Z raised, work
-coordinates only (never `G53`). The test job files are kept in `~/Downloads` on the
-laptop. Steps 1-12 keep their numbers because review notes cite them. Record the results
-(pass or fail, and every measured time) in
-`.superpowers/sdd/2026-11-17-carvera-gateway/progress.md`.
+Run with the serial trace on (as above) and prepare the machine as in "Safe test job";
+"a job" below is that test job, started from a controller. Steps 1-12 keep their numbers
+because review notes cite them. Record the results (pass or fail, and every measured
+time) in `.superpowers/sdd/2026-11-17-carvera-gateway/progress.md`.
 
 1. The journal shows `machine firmware kind=community` within 1 s of start; status
    frames in the trace carry `|G:`.
@@ -177,26 +211,28 @@ laptop. Steps 1-12 keep their numbers because review notes cite them. Record the
 3. Step jog each axis: it moves; the trace shows `$J ...` followed by `?`, never an
    `echo gw` frame; no `transaction timed out`. Each line's reply in the trace comes
    before the next client line is written.
-4. Continuous jog on the Pi: it moves while held and stops within about 0.5 s of release;
+4. Continuous jog on the Pi, at a low feed, away from the limits: it moves while held and stops within about 0.5 s of release;
    no line is written between `$J -c` and `^Y`; the laptop's status keeps updating. Tap
    the jog button as briefly as possible ten times: no motion after any release, and a
    normal press-and-hold right after the ten taps still jogs, because the app
-   got its `^Y` for every refused tap. Continuous jog from the phone, then turn the
-   phone's Wi-Fi off: motion stops within about 0.5 s.
+   got its `^Y` for every refused tap. Continuous jog from the phone, starting at least
+   30 mm from the limit it moves towards, then turn the phone's Wi-Fi off: motion stops
+   within about 0.5 s (if it does not, press the stop button).
 5. `config-set sd <harmless key> <same value>`, then download `config.txt` and compare
    it with the copy from before: no stray `echo` line.
 6. Switch state: the trace shows `*` written and an 82 frame answered, also while a job
    plays; the patched app updates its switches. Compare one `*` reply with one console
    `diagnose` reply: the same fields in the same order.
-7. Start a job with "go to path origin" and "margin" ticked (`buffer M495 ...` then
+7. Start the job with "go to path origin" and "margin" ticked (`buffer M495 ...` then
    `play`): no line is written after `play` until the job runs; the laptop's status is
    never older than 1.5 s during the M495; halt during the margin trace stops the machine
    at once (`ERROR: Abort during cycle`, journal `halt confirmed by=halt text`); `$X`
    clears it.
-8. Run `gw-motion2.nc` and send `$F S120` from the laptop during the job: one line in the
-   trace, no marker. Then run a job with one 20 s move at low feed: send `$F S100` from
-   the laptop, press halt 1 s later, and record the halt latency from the trace (expected:
-   until that move ends, as stated under "Firmware" above).
+8. Run the job and send `$F S120` from the laptop during the square: one line in the
+   trace, no marker. Run it again and, during its slow 20 s move (inside the travel, away
+   from every limit), send `$F S100` from the laptop, press halt 1 s later, and record the
+   halt latency from the trace (expected: until that move ends, as stated under
+   "Firmware" above).
 9. During a job press abort three times within 2 s, then halt after 3 s: one `abort`
    frame in the trace; state `Wait`; journal `abort accepted`; the halt text arrives
    within 0.5 s of the halt write.
@@ -211,15 +247,17 @@ laptop. Steps 1-12 keep their numbers because review notes cite them. Record the
     ends.
 14. `cat` a file longer than 200 bytes from the laptop while the Pi watches its MDI log:
     the whole file reaches the laptop and no stray text appears on the Pi.
-15. Hard-limit recovery is covered by the fake firmware only (`TestLimitRecoveryThroughGateway`,
-    `TestLimitRecoveryEndToEnd`): tripping a hard limit on purpose needs soft limits off
+15. Hard-limit recovery is covered by the fake firmware only
+    (`TestLimitRecoveryThroughGateway`, `TestLimitRecoveryEndToEnd`): tripping a hard limit on purpose needs soft limits off
     and a move into the switch, which is not safe to stage. If one trips in normal use,
     `$X` then a jog off the switch must work through the gateway; record it.
 16. Cancelled upload delay: start an upload of a large file from the laptop and cancel it
     in the app. From the trace, measure D, the time from the gateway's B5 to the
-    machine's `Info: Upload canceled by Controller!`. If D is more than 1 s, the gateway's
-    1.2 s wait after a cancelled upload ends before the machine listens again; report it,
-    since the wait should then end only on that text (at most 3.2 s).
+    machine's `Info: Upload canceled by Controller!` (the machine prints it after its 1 s
+    blackout, so D is always above 1 s). If D is more than 1.2 s (the gateway's wait), the
+    wait ends before the machine listens again (its SD card took more than 0.2 s to close
+    and delete the file); report D, since the wait should then end only on that text (at
+    most 3.2 s).
 
 ## Known limitations
 

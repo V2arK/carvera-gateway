@@ -144,17 +144,22 @@ func TestQueuedJogRemovedByStop(t *testing.T) {
 
 // A quick tap right after a jog: its stop byte removes its own queued press
 // and must not reach the firmware, where it would make the next press
-// within 500 ms print ok and not move.
+// within 500 ms print ok and not move. Another client's short dwell keeps
+// the tap queued; the press comes after it.
 func TestQuickTapAfterJogKeepsNextPress(t *testing.T) {
-	h := cfwJogHarness(t, fakemachine.Options{})
+	const dwell = "G4 P300"
+	h := cfwJogHarness(t, fakemachine.Options{Script: map[string]fakemachine.Reply{dwell: okReply(300 * time.Millisecond)}})
 	first := h.link.Submit(jogOwner.Client, contJog)
 	h.waitFor(eventually, "jog at the fake", func() bool { return h.received(isA2(contJog)) == 1 })
 	h.link.Realtime(jogOwner, jogStop)
 	h.waitClosed(first, eventually, "first jog")
+	dwelling := h.link.Submit(9, dwell)
+	h.waitFor(eventually, "dwell at the fake", func() bool { return h.received(isA2(dwell)) == 1 })
 	tap := h.link.Submit(jogOwner.Client, contJog)
 	h.link.do(func() {})
 	h.link.Realtime(jogOwner, jogStop)
 	h.waitClosed(tap, eventually, "removed tap")
+	h.waitClosed(dwelling, eventually, "dwell")
 	press := h.link.Submit(jogOwner.Client, contJog)
 	h.waitFor(eventually, "press at the fake", func() bool { return h.received(isA2(contJog)) == 2 })
 	stop := make(chan struct{})
