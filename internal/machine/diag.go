@@ -49,7 +49,7 @@ type diagState struct {
 	read     *diagRead
 	lastRead time.Time
 	// statusKey is the switch-related part of the last 81 frame; isPlaying
-	// is whether it carried P:.
+	// is whether it showed a job playing.
 	statusKey    string
 	hasStatusKey bool
 	isPlaying    bool
@@ -325,7 +325,7 @@ func (l *Link) pushDiag() {
 }
 
 // noteStatusDiag compares a status reply with the previous one: a change in
-// what hints at a switch is a trigger, and P: says a job plays.
+// what hints at a switch is a trigger, and it says whether a job plays.
 func (l *Link) noteStatusDiag(payload []byte) {
 	d := &l.diag
 	d.isPlaying = proto.StatusPlaying(payload)

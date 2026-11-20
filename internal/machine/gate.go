@@ -90,11 +90,13 @@ const statusResyncGap = 100 * time.Millisecond
 
 // expireStatus forgets a `?` unanswered for StatusAnswerExpiry: the query or
 // its reply was lost, and waiting longer would hold polls and out-of-band
-// frames. Lines stay held until a reply shows the firmware reads again.
+// frames. Lines stay held until a reply shows the firmware reads again, and
+// the firmware kind is told again, since a reboot or reflash looks the same.
 func (l *Link) expireStatus(now time.Time) {
 	if l.unanswered != nil && now.Sub(l.unanswered.at) >= l.cfg.StatusAnswerExpiry {
 		l.unanswered = nil
 		l.isStatusLost = true
+		l.forgetFirmware()
 	}
 }
 

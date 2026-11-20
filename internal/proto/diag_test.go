@@ -115,10 +115,31 @@ func TestStatusDiagKey(t *testing.T) {
 }
 
 func TestStatusPlaying(t *testing.T) {
-	if StatusPlaying([]byte("<Idle|MPos:0,0,0,0,0|C:2,0,0,1>\n")) {
-		t.Error("status without P: reported as playing")
+	cases := map[string]bool{
+		"<Idle|MPos:0,0,0,0,0|C:2,0,0,1>\n":                 false,
+		"<Idle|MPos:0,0,0,0,0|P:0,75,1|C:2,0,0,1>\n":        true,
+		"<Run|MPos:0,0,0,0,0|P:10,5,3|C:2,0,0,1>\n":         true,
+		"<Run|MPos:0,0,0,0,0|P:10,5,3,1,10|C:2,0,0,1>\n":    true,
+		"<Idle|MPos:0,0,0,0,0|P:10,100,3,0,10|C:2,0,0,1>\n": false,
+		"<Idle|MPos:0,0,0,0,0|C:2,0,0,1|PWM:1>\n":           false,
 	}
-	if !StatusPlaying([]byte("<Idle|MPos:0,0,0,0,0|P:0,75,1|C:2,0,0,1>\n")) {
-		t.Error("status with P: not reported as playing")
+	for payload, want := range cases {
+		if got := StatusPlaying([]byte(payload)); got != want {
+			t.Errorf("StatusPlaying(%q) = %v, want %v", payload, got, want)
+		}
+	}
+}
+
+func TestStatusFirmware(t *testing.T) {
+	const (
+		stockExample = "<Idle|MPos:-10.0000,-5.0000,-1.0000,0.0000,0.0000|WPos:0.0000,0.0000,0.0000,0.0000,0.0000|F:0.0,3000.0,100.0|S:0.0,0.0,100.0,0,24.5,31.0,0,0,0|T:1,0.000,-1|W:0.00|C:2,0,0,1>\n"
+		cfw          = "<Idle|MPos:0.0000,0.0000,0.0000,0.0000,0.0000|WPos:0.0000,0.0000,0.0000,0.0000,0.0000|R:0.0000|G:0|F:0.0,3000.0,100.0|S:0.0,0.0,100.0,0,24.5,31.0,0,0,0|T:1,0.000,-1,0|W:0.00|C:2,0,0,1|PWM:0.000>\n"
+		gInValue     = "<Idle|MPos:0,0,0,0,0|L:G:1, 0, 0, 0,100|H:G:|C:2,0,0,1>\n"
+	)
+	cases := map[string]Firmware{stockExample: FirmwareStock, cfw: FirmwareCommunity, gInValue: FirmwareStock}
+	for payload, want := range cases {
+		if got := StatusFirmware([]byte(payload)); got != want {
+			t.Errorf("StatusFirmware(%q) = %v, want %v", payload, got, want)
+		}
 	}
 }

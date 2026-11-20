@@ -138,14 +138,67 @@ func boolKey(b bool) string {
 	return "0"
 }
 
-// StatusPlaying reports whether an 81 payload carries P:, which the firmware
-// prints while a job plays.
+// isPlayingIndex is is_playing in CFW's P:played,pct,secs,is_playing,parsed.
+const isPlayingIndex = 3
+
+// StatusPlaying reports whether an 81 payload shows a job playing. Stock
+// 1.0.8 prints P:lines,pct,secs only while a file plays
+// (FW/modules/utils/player/Player.cpp:803-805). CFW 2.2.0c prints
+// P:played,pct,secs,is_playing,parsed (22/libs/Kernel.cpp:458-466) and keeps
+// it after a job ends or is aborted, with is_playing 0, until the next play
+// or a reboot (22/modules/utils/player/Player.cpp:1142-1185); is_playing is
+// the stock condition. So with 4 or more values the 4th decides, and with
+// fewer P: being there does.
 func StatusPlaying(payload []byte) bool {
 	_, fields := statusFields(payload)
 	for _, f := range fields {
-		if strings.HasPrefix(f, "P:") {
-			return true
+		name, value, _ := strings.Cut(f, ":")
+		if name != "P" {
+			continue
 		}
+		v := strings.Split(value, ",")
+		return len(v) <= isPlayingIndex || v[isPlayingIndex] == "1"
 	}
 	return false
+}
+
+// Firmware is the machine firmware as told from its status replies.
+type Firmware int
+
+const (
+	// FirmwareUnknown takes the conservative branch of every rule that
+	// depends on the firmware.
+	FirmwareUnknown Firmware = iota
+	// FirmwareStock is Makera's stock firmware 1.0.8.
+	FirmwareStock
+	// FirmwareCommunity is Carvera Community Firmware 2.2.0c.
+	FirmwareCommunity
+)
+
+func (f Firmware) String() string {
+	switch f {
+	case FirmwareStock:
+		return "stock"
+	case FirmwareCommunity:
+		return "community"
+	default:
+		return "unknown"
+	}
+}
+
+// workCoordField is CFW's current work coordinate system field.
+const workCoordField = "G"
+
+// StatusFirmware tells the firmware from one 81 payload. Every CFW status
+// carries G:, outside its running branch (22/libs/Kernel.cpp:387-392); stock
+// 1.0.8's status never does (FW/libs/Kernel.cpp:256-493), its only |G: being
+// in the diagnose string (:546), which is an 82 frame.
+func StatusFirmware(payload []byte) Firmware {
+	_, fields := statusFields(payload)
+	for _, f := range fields {
+		if name, _, _ := strings.Cut(f, ":"); name == workCoordField {
+			return FirmwareCommunity
+		}
+	}
+	return FirmwareStock
 }

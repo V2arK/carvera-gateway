@@ -13,11 +13,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/V2arK/carvera-gateway/internal/fakemachine"
 	"github.com/V2arK/carvera-gateway/internal/frame"
+	"github.com/V2arK/carvera-gateway/internal/proto"
 	"github.com/V2arK/carvera-gateway/internal/status"
 	"github.com/V2arK/carvera-gateway/internal/trace"
 )
@@ -201,6 +203,8 @@ type harness struct {
 	// oobWaits is how long each out-of-band frame the link wrote past an
 	// unanswered `?` had been queued, as the link logged it.
 	oobWaits []time.Duration
+	// warnings holds the message of every Warn or Error record, in order.
+	warnings []string
 }
 
 // originRecord is one origin log record: the frame kind and either the
@@ -210,13 +214,18 @@ type originRecord struct {
 	client                         uint64
 }
 
-// waitLog keeps the link's out-of-band wait and origin records and drops
-// other logs.
+// waitLog keeps the link's out-of-band wait, origin and warning records and
+// drops other logs.
 type waitLog struct{ h *harness }
 
 func (w *waitLog) Enabled(context.Context, slog.Level) bool { return true }
 
 func (w *waitLog) Handle(_ context.Context, r slog.Record) error {
+	if r.Level >= slog.LevelWarn {
+		w.h.mu.Lock()
+		w.h.warnings = append(w.h.warnings, r.Message)
+		w.h.mu.Unlock()
+	}
 	if r.Message == originLogMessage {
 		var rec originRecord
 		r.Attrs(func(a slog.Attr) bool {
@@ -357,6 +366,18 @@ func (h *harness) statusTimes() []time.Time {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return slices.Clone(h.statusAt)
+}
+
+func (h *harness) warningCount(message string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := 0
+	for _, m := range h.warnings {
+		if m == message {
+			n++
+		}
+	}
+	return n
 }
 
 func (h *harness) droppedInbound() int {
@@ -1624,5 +1645,118 @@ func TestTraceMarksFailedWrite(t *testing.T) {
 	}
 	if !failed {
 		t.Fatalf("no ERR line for the failed write in trace:\n%s", data)
+	}
+}
+
+// stockShapedStatus is an 81 with no G: field, as stock 1.0.8 prints it.
+const stockShapedStatus = "<Idle|MPos:0.0000,0.0000,0.0000,0.0000,0.0000|WPos:0.0000,0.0000,0.0000,0.0000,0.0000|F:0.0,3000.0,100.0|S:0.0,0.0,100.0,0,24.5,31.0,0,0,0|T:1,0.000,-1|W:0.00|C:2,0,0,1>\n"
+
+// firmware reads the link's firmware kind on the Run goroutine.
+func (h *harness) firmware() proto.Firmware {
+	var k proto.Firmware
+	h.link.do(func() { k = h.link.firmware })
+	return k
+}
+
+// passOneStatus lets only the next 81 frame with a G: field through to the
+// link, until the next dropInbound.
+func (h *harness) passOneStatus() {
+	var passed atomic.Int64
+	h.dropInbound(func(f frame.Frame) bool {
+		return f.Type == frame.TypeStatus && strings.Contains(string(f.Payload), "|G:") && passed.Add(1) > 1
+	})
+}
+
+// waitStatusSince waits until the link has cached a status received after t.
+func (h *harness) waitStatusSince(t time.Time, what string) {
+	h.t.Helper()
+	h.waitFor(eventually, what, func() bool {
+		_, ok := h.cache.Get(time.Now(), time.Since(t))
+		return ok
+	})
+}
+
+func TestLinkFirmwareKindNeedsTwoAgreeingStatuses(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Firmware: fakemachine.Community220})
+	start := time.Now()
+	h.passOneStatus()
+	h.waitStatusSince(start, "first status")
+	if k := h.firmware(); k != proto.FirmwareUnknown {
+		t.Fatalf("kind after one status = %v, want unknown", k)
+	}
+	h.dropInbound(nil)
+	h.waitFor(eventually, "community kind", func() bool { return h.firmware() == proto.FirmwareCommunity })
+}
+
+func TestLinkFirmwareKindIgnoresBadCRC(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Firmware: fakemachine.Community220})
+	start := time.Now()
+	h.passOneStatus()
+	h.waitStatusSince(start, "first status")
+	// Two stock-shaped frames in a row would agree, were their CRC trusted.
+	h.m.InjectStatus([]byte(stockShapedStatus), true)
+	h.m.InjectStatus([]byte(stockShapedStatus), true)
+	h.dropInbound(nil)
+	deadline := time.Now().Add(eventually)
+	for {
+		switch h.firmware() {
+		case proto.FirmwareStock:
+			t.Fatal("kind set from CRC-bad status frames")
+		case proto.FirmwareCommunity:
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("kind never became community")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+func TestLinkFirmwareKindStickyUntilStatusLoss(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Firmware: fakemachine.Community220})
+	h.waitFor(eventually, "community kind", func() bool { return h.firmware() == proto.FirmwareCommunity })
+	h.m.InjectStatus([]byte(stockShapedStatus), false)
+	h.waitFor(eventually, "injected status cached", func() bool {
+		p, ok := h.cache.Last()
+		return ok && string(p) == stockShapedStatus
+	})
+	if k := h.firmware(); k != proto.FirmwareCommunity {
+		t.Fatalf("kind after one disagreeing status = %v, want community", k)
+	}
+	h.m.Reflash(fakemachine.Stock108, 1200*time.Millisecond)
+	h.waitFor(eventually, "unknown kind after the status loss", func() bool { return h.firmware() == proto.FirmwareUnknown })
+	h.waitFor(eventually, "stock kind", func() bool { return h.firmware() == proto.FirmwareStock })
+}
+
+func TestLinkFirmwareKindResetOnReopen(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Firmware: fakemachine.Community220})
+	h.waitFor(eventually, "community kind", func() bool { return h.firmware() == proto.FirmwareCommunity })
+	h.unplug()
+	h.waitFor(eventually, "link down", func() bool { return !h.link.Up() })
+	if k := h.firmware(); k != proto.FirmwareUnknown {
+		t.Fatalf("kind with the port closed = %v, want unknown", k)
+	}
+	h.passOneStatus()
+	start := time.Now()
+	h.replug()
+	h.waitFor(eventually, "link up", h.link.Up)
+	h.waitStatusSince(start, "first status after reopen")
+	if k := h.firmware(); k != proto.FirmwareUnknown {
+		t.Fatalf("kind after one status on the new port = %v, want unknown", k)
+	}
+	h.dropInbound(nil)
+	h.waitFor(eventually, "community kind", func() bool { return h.firmware() == proto.FirmwareCommunity })
+}
+
+func TestLinkWarnsOnVersionMismatch(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Firmware: fakemachine.Community220})
+	h.waitFor(eventually, "community kind", func() bool { return h.firmware() == proto.FirmwareCommunity })
+	// On CFW the `version` line itself cannot be answered yet (the marker
+	// frame is one console line there), so the reply is emitted directly.
+	h.m.Emit(frame.Text("version = 2.2.0c\n"))
+	h.m.Emit(frame.Text("version = 1.0.8\n"))
+	h.waitFor(eventually, "version texts relayed", func() bool { return h.sink.count(broadcastText("version = ")) == 2 })
+	if n := h.warningCount(versionMismatchLogMessage); n != 1 {
+		t.Fatalf("got %d version mismatch warnings, want 1", n)
 	}
 }

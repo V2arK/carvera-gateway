@@ -159,3 +159,55 @@ func TestAnnouncementDroppedWhenLinkLost(t *testing.T) {
 		t.Fatalf("client joining while the link is down got %d stale Playing frames", n)
 	}
 }
+
+// cfwLastProgress is the P: field CFW keeps after a job ends
+// (22/modules/utils/player/Player.cpp:1142-1185).
+const cfwLastProgress = "|P:10,100,3,0,10|"
+
+func waitCFWJobOver(h *harness) {
+	h.t.Helper()
+	h.waitFor(eventually, "Idle status with the last progress", func() bool {
+		p, ok := h.cache.Get(time.Now(), h.link.cfg.StatusMaxAge)
+		return ok && h.cache.State() == idleState && strings.Contains(string(p), cfwLastProgress)
+	})
+}
+
+func TestJobOverWhenCFWStatusKeepsLastProgress(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Firmware: fakemachine.Community220})
+	h.m.StartJob("/sd/gcodes/a.nc")
+	h.waitFor(eventually, "Run status", func() bool { return h.cache.State() == "Run" })
+	h.m.StopJob()
+	waitCFWJobOver(h)
+	s, err := h.link.OpenIdle(context.Background(), 2)
+	if err != nil {
+		t.Fatalf("OpenIdle after the job ended = %v", err)
+	}
+	defer s.Close(false)
+	if err := s.Send(frame.Frame{Type: frame.TypeFileStart, Payload: []byte("download /sd/config.txt\n")}); err != nil {
+		t.Fatalf("Send B0: %v", err)
+	}
+	h.waitFor(eventually, "download B0 at the machine", func() bool { return h.received(isB0) == 1 })
+}
+
+func TestAnnouncementDroppedWhenCFWJobEnds(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Firmware: fakemachine.Community220}, func(c *Config) { c.SyncClients = true })
+	h.m.Emit(frame.Text("Playing /sd/gcodes/a.nc\r\n"))
+	h.m.StartJob("/sd/gcodes/a.nc")
+	h.waitFor(eventually, "Playing broadcast", func() bool { return h.sink.count(broadcastText("Playing /")) == 1 })
+	h.link.Join(4)
+	h.waitFor(eventually, "announcement to a joining client", func() bool {
+		return h.sink.count(deliveredText(4, "Playing /")) == 1
+	})
+	h.m.StopJob()
+	waitCFWJobOver(h)
+	h.waitFor(eventually, "announcement dropped", func() bool {
+		var isKept bool
+		h.link.do(func() { isKept = h.link.job.announce != nil })
+		return !isKept
+	})
+	h.link.Join(5)
+	time.Sleep(silence)
+	if n := h.sink.count(deliveredText(5, "Playing /")); n != 0 {
+		t.Fatalf("client joining after the job ended got %d Playing frames", n)
+	}
+}

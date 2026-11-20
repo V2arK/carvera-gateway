@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -184,6 +185,13 @@ type Link struct {
 	// job tracks whether a job may be running and what it plays (job.go).
 	job    jobState
 	onText TextObserver
+	// firmware is the kind told from status (docs/design.md "Telling the
+	// firmware apart"); unknown at every port open and after every status
+	// loss. kindCandidate is what the last kindVotes consecutive CRC-checked
+	// 81 frames agreed on while it is unknown.
+	firmware      proto.Firmware
+	kindCandidate proto.Firmware
+	kindVotes     int
 }
 
 // conn is one opened port and its reader goroutine.
@@ -433,6 +441,7 @@ func (l *Link) closeConn() {
 	l.poll = pollState{}
 	l.oob = nil
 	l.failSessionWrites()
+	l.forgetFirmware()
 	// No status will say when the job ends, and after a reopen it may have
 	// ended long ago; the job mark stays, so downloads stay refused until a
 	// status shows the machine idle.
@@ -552,6 +561,7 @@ func (l *Link) route(it frame.Item) {
 	f := *it.Frame
 	if f.Type == frame.TypeStatus {
 		l.cache.Set(f.Payload, now)
+		l.noteFirmware(f.Payload, it.Wire)
 		l.noteStatusAfterLoss(now)
 		l.noteJobStatus(f.Payload, now)
 		l.checkHaltStatus(now)
@@ -567,6 +577,7 @@ func (l *Link) route(it frame.Item) {
 			l.onText(f.Payload)
 		}
 		l.noteJobText(f.Payload, it.Wire, now)
+		l.checkVersion(f.Payload)
 		l.confirmPriority(f.Payload)
 		// Halt text before this halt's 0x18 went out (another client's
 		// earlier halt, or a late one) says nothing about it.
@@ -605,4 +616,78 @@ func (l *Link) routeIdle(f frame.Frame, wire []byte, now time.Time) {
 
 func isTransferFrame(t byte) bool {
 	return t >= frame.TypeFileStart && t <= frame.TypeFileRetry
+}
+
+// kindVotesNeeded is how many consecutive CRC-checked 81 frames must agree
+// before the kind is set: CFW read as stock would get combined marker
+// frames, which can corrupt config.txt (docs/design.md "Telling the
+// firmware apart").
+const kindVotesNeeded = 2
+
+// noteFirmware counts a status reply towards the firmware kind while it is
+// unknown. The link's scanner does not verify CRC, so a frame whose CRC does
+// not check resets the count; stock computes the same CRC on output
+// (FW/modules/communication/SerialConsole.cpp:255-275), so a good frame
+// from either firmware checks.
+func (l *Link) noteFirmware(payload, wire []byte) {
+	if !isWireCRCGood(wire) {
+		l.kindCandidate, l.kindVotes = proto.FirmwareUnknown, 0
+		l.log.Debug("status frame with a bad CRC not used for the firmware kind")
+		return
+	}
+	k := proto.StatusFirmware(payload)
+	if l.firmware != proto.FirmwareUnknown {
+		if k != l.firmware {
+			l.log.Debug("status disagrees with the firmware kind", "kind", l.firmware, "status", string(payload))
+		}
+		return
+	}
+	if k != l.kindCandidate {
+		l.kindCandidate, l.kindVotes = k, 0
+	}
+	l.kindVotes++
+	if l.kindVotes < kindVotesNeeded {
+		return
+	}
+	l.firmware = k
+	l.log.Info("machine firmware", "kind", k, "status", string(payload))
+}
+
+// forgetFirmware makes the kind unknown: a new port or a status loss (which a
+// reboot or reflash always causes) may hide another firmware.
+func (l *Link) forgetFirmware() {
+	l.firmware = proto.FirmwareUnknown
+	l.kindCandidate, l.kindVotes = proto.FirmwareUnknown, 0
+}
+
+// isWireCRCGood checks a frame's CRC16 over LEN, TYPE and PAYLOAD.
+func isWireCRCGood(wire []byte) bool {
+	n := len(wire)
+	got := uint16(wire[n-4])<<8 | uint16(wire[n-3])
+	return frame.CRC16(wire[2:n-4]) == got
+}
+
+const (
+	versionPrefix = "version = "
+	// cfwVersionSuffix ends every CFW version ("2.2.0c"); Community
+	// Controller tells the firmware apart the same way.
+	cfwVersionSuffix          = "c"
+	versionMismatchLogMessage = "machine version disagrees with the firmware kind from status"
+)
+
+// checkVersion cross-checks a relayed version reply with a known kind; the
+// kind itself comes only from status.
+func (l *Link) checkVersion(payload []byte) {
+	text, ok := strings.CutPrefix(string(payload), versionPrefix)
+	if !ok || l.firmware == proto.FirmwareUnknown {
+		return
+	}
+	version := strings.TrimSpace(text)
+	k := proto.FirmwareStock
+	if strings.HasSuffix(version, cfwVersionSuffix) {
+		k = proto.FirmwareCommunity
+	}
+	if k != l.firmware {
+		l.log.Warn(versionMismatchLogMessage, "version", version, "kind", l.firmware)
+	}
 }

@@ -23,12 +23,13 @@ const idleState = "Idle"
 // jobState is owned by the Run goroutine.
 type jobState struct {
 	// isMarked holds from a play line's write, or a Playing text, until a
-	// status reply to a `?` written after markSeq shows Idle without P:.
-	// The first status after play can be 200 ms away and still read Idle.
+	// status reply to a `?` written after markSeq shows Idle with no job
+	// playing. The first status after play can be 200 ms away and still read
+	// Idle.
 	isMarked bool
 	markSeq  uint64
 	// announce is the last Playing text as received, kept until a status
-	// reply to a `?` written after announceSeq lacks P:.
+	// reply to a `?` written after announceSeq shows no job playing.
 	announce    []byte
 	announceSeq uint64
 }
@@ -47,7 +48,7 @@ func (l *Link) OpenIdle(ctx context.Context, clientID uint64) (*Session, error) 
 }
 
 // jobMayBeActive reports whether a job may be running: the last status is
-// stale, shows a state other than Idle or carries P:, or a job start was
+// stale, shows a state other than Idle or a job playing, or a job start was
 // seen that no later status has shown over.
 func (l *Link) jobMayBeActive(now time.Time) bool {
 	payload, ok := l.cache.Get(now, l.cfg.StatusMaxAge)
@@ -123,7 +124,7 @@ func (l *Link) noteJobStatus(payload []byte, now time.Time) {
 	isPlaying := proto.StatusPlaying(payload)
 	if l.job.isMarked && p.seq > l.job.markSeq && !isPlaying && l.cache.State() == idleState {
 		l.job.isMarked = false
-		l.log.Info("job over: status shows Idle without P:")
+		l.log.Info("job over: status shows Idle with no job playing")
 	}
 	if l.job.announce != nil && p.seq > l.job.announceSeq && !isPlaying {
 		l.job.announce = nil
