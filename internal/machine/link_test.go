@@ -1760,3 +1760,57 @@ func TestLinkWarnsOnVersionMismatch(t *testing.T) {
 		t.Fatalf("got %d version mismatch warnings, want 1", n)
 	}
 }
+
+// cfwShapedStatus is an 81 with a G: field, as CFW 2.2.0c prints it.
+const cfwShapedStatus = "<Idle|MPos:0.0000,0.0000,0.0000,0.0000,0.0000|WPos:0.0000,0.0000,0.0000,0.0000,0.0000|R:0.0000|G:0|F:0.0,3000.0,100.0|S:0.0,0.0,100.0,0,24.5,31.0,0,0,0|T:1,0.000,-1,0|W:0.00|C:2,0,0,1|PWM:0.000>\n"
+
+// newLoggedBareLink is newBareLink with its log kept in a buffer.
+func newLoggedBareLink(t *testing.T) (*Link, *bytes.Buffer) {
+	t.Helper()
+	var buf bytes.Buffer
+	l := New(nil, DefaultConfig(), &status.Cache{}, &recSink{}, slog.New(slog.NewTextHandler(&buf, nil)))
+	return l, &buf
+}
+
+// routeStatus hands the link one CRC-good 81 frame with payload.
+func routeStatus(l *Link, payload string) {
+	f := frame.Frame{Type: frame.TypeStatus, Payload: []byte(payload)}
+	l.route(frame.Item{Frame: &f, Wire: frame.Encode(f)})
+}
+
+func TestLinkFirmwareKindNotSetByReplyAfterExpiry(t *testing.T) {
+	l, log := newLoggedBareLink(t)
+	routeStatus(l, cfwShapedStatus)
+	// The `?` this reply answers has been unanswered past the expiry, and
+	// no poll tick has expired it yet.
+	l.unanswered = &pollRecord{seq: l.wseq, at: time.Now().Add(-l.cfg.StatusAnswerExpiry)}
+	routeStatus(l, cfwShapedStatus)
+	if l.firmware != proto.FirmwareUnknown {
+		t.Fatalf("kind after a status loss and one reply = %v, want unknown", l.firmware)
+	}
+	if n := strings.Count(log.String(), firmwareLogMessage); n != 0 {
+		t.Fatalf("got %d firmware log records, want 0:\n%s", n, log)
+	}
+	routeStatus(l, cfwShapedStatus)
+	if l.firmware != proto.FirmwareCommunity {
+		t.Fatalf("kind after two replies following the loss = %v, want community", l.firmware)
+	}
+}
+
+func TestLinkFirmwareKindLoggedOnlyWhenChanged(t *testing.T) {
+	l, log := newLoggedBareLink(t)
+	detect := func(payload string) {
+		l.forgetFirmware()
+		routeStatus(l, payload)
+		routeStatus(l, payload)
+	}
+	detect(cfwShapedStatus)
+	detect(cfwShapedStatus)
+	if n := strings.Count(log.String(), firmwareLogMessage); n != 1 {
+		t.Fatalf("got %d firmware log records after the same kind twice, want 1:\n%s", n, log)
+	}
+	detect(stockShapedStatus)
+	if n := strings.Count(log.String(), firmwareLogMessage); n != 2 {
+		t.Fatalf("got %d firmware log records after a change, want 2:\n%s", n, log)
+	}
+}

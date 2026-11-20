@@ -325,7 +325,7 @@ func (l *Link) pushDiag() {
 }
 
 // noteStatusDiag compares a status reply with the previous one: a change in
-// what hints at a switch is a trigger, and it says whether a job plays.
+// what hints at a switch is a trigger, and the reply says whether a job plays.
 func (l *Link) noteStatusDiag(payload []byte) {
 	d := &l.diag
 	d.isPlaying = proto.StatusPlaying(payload)

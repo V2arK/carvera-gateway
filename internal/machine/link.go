@@ -192,6 +192,9 @@ type Link struct {
 	firmware      proto.Firmware
 	kindCandidate proto.Firmware
 	kindVotes     int
+	// loggedFirmware is the kind last logged; it outlives the resets to
+	// unknown, so the kind is logged only when it changes.
+	loggedFirmware proto.Firmware
 }
 
 // conn is one opened port and its reader goroutine.
@@ -561,6 +564,9 @@ func (l *Link) route(it frame.Item) {
 	f := *it.Frame
 	if f.Type == frame.TypeStatus {
 		l.cache.Set(f.Payload, now)
+		// A reply that comes after its `?` expired follows a status loss: the
+		// loss resets the kind first, so this reply counts towards the next.
+		l.expireStatus(now)
 		l.noteFirmware(f.Payload, it.Wire)
 		l.noteStatusAfterLoss(now)
 		l.noteJobStatus(f.Payload, now)
@@ -624,6 +630,8 @@ func isTransferFrame(t byte) bool {
 // firmware apart").
 const kindVotesNeeded = 2
 
+const firmwareLogMessage = "machine firmware"
+
 // noteFirmware counts a status reply towards the firmware kind while it is
 // unknown. The link's scanner does not verify CRC, so a frame whose CRC does
 // not check resets the count; stock computes the same CRC on output
@@ -650,7 +658,10 @@ func (l *Link) noteFirmware(payload, wire []byte) {
 		return
 	}
 	l.firmware = k
-	l.log.Info("machine firmware", "kind", k, "status", string(payload))
+	if k != l.loggedFirmware {
+		l.loggedFirmware = k
+		l.log.Info(firmwareLogMessage, "kind", k, "status", string(payload))
+	}
 }
 
 // forgetFirmware makes the kind unknown: a new port or a status loss (which a
