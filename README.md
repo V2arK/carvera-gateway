@@ -164,10 +164,75 @@ G1 X0 Y10
 G1 X0 Y0
 G1 X10 F30
 G1 X0 F500
+G1 X1
+G1 X0
+G1 X1
+G1 X0
+G1 X1
+G1 X0
+G1 X1
+G1 X0
+G1 X1
+G1 X0
+G1 X1
+G1 X0
+G1 X1
+G1 X0
+G1 X1
+G1 X0
+G1 X1
+G1 X0
+G1 X1
+G1 X0
+G1 X1
+G1 X0
+G1 X1
+G1 X0
+G1 X1
+G1 X0
+G1 X1
+G1 X0
+G1 X1
+G1 X0
+G1 X1
+G1 X0
+G1 X1
+G1 X0
+G1 X1
+G1 X0
+G1 X1
+G1 X0
+G1 X1
+G1 X0
+G1 X1
+G1 X0
+G1 X1
+G1 X0
+G1 X1
+G1 X0
+G1 X1
+G1 X0
+G1 X1
+G1 X0
 ```
 
-It moves in a 10 mm square, then makes one slow 20 s move (`F30` over 10 mm). Before every
-gate step that jogs or runs a job:
+Z stays at 10 mm above work zero throughout. The job moves in a 10 mm square (about 5 s),
+makes one slow 20 s move (`F30` over 10 mm), returns, then makes 50 short 1 mm moves
+(about 10 s); about 40 s in all. The short moves are there because the machine reads
+the file ahead into a queue of 32 moves and stops reporting the job as playing once the
+whole file is read, while the queued moves still run; `abort` then prints `Not currently
+playing` and `suspend` is refused. With this file the job reports playing through the
+square and the slow move, and stops doing so a few seconds after the slow move ends. A
+step that needs a playing job acts during the square or the slow move, never during the
+short moves at the end. Before pressing abort, suspend or halt in such a step, confirm in
+the trace that the latest status shows the job playing: a `P:` field (stock), or a `P:`
+field whose fourth value is `1` (Community Firmware).
+
+An `abort` or `suspend` does not discard the queued moves: the machine shows `Wait` while
+it runs them out. During the square that includes the slow move, so expect `Wait` for
+about 30 s unless halted; this is the firmware, not a gateway fault.
+
+Before every gate step that jogs or runs a job:
 
 - spindle off, no tool, nothing under the spindle;
 - set the work origin (X, Y and Z) in the middle of the travel, at least 30 mm from every
@@ -189,10 +254,14 @@ and prepare the machine as in "Safe test job" above; "a job" below is that test 
    never appears, the machine's status frames fail the gateway's CRC check; stop and
    report it.
 2. Repeat items 3 and 4 of the gate above.
-3. Start a job, then press abort once: the trace shows one `abort` frame, the journal
-   shows `abort accepted`, and no `priority line not confirmed` warning follows.
-4. Start a job again and press abort five times quickly: the trace shows one `abort`
-   frame.
+3. Start a job and, during the square, once the status shows it playing, press abort
+   once: the trace shows one `abort` frame, the journal shows `abort accepted`, and no
+   `priority line not confirmed` warning follows. The machine shows `Wait` for about
+   30 s while it runs out the queued moves (the rest of the square, the slow move and
+   some short moves), then leaves `Wait`; halt to end it sooner.
+4. Start a job again and, during the square, once the status shows it playing, press
+   abort five times quickly: the trace shows one `abort` frame. Expect the same 30 s
+   `Wait` as in step 3, or halt.
 5. Before flashing, download `config.txt` and check it has `protocol makera` or no
    `protocol` line: with `protocol smoothie` the machine would send no framed status at
    all after the flash.
@@ -221,7 +290,7 @@ time) in `.superpowers/sdd/2026-11-17-carvera-gateway/progress.md`.
 5. `config-set sd <harmless key> <same value>`, then download `config.txt` and compare
    it with the copy from before: no stray `echo` line.
 6. Switch state: the trace shows `*` written and an 82 frame answered, also while a job
-   plays; the patched app updates its switches. Compare one `*` reply with one console
+   plays (during the square or the slow move); the patched app updates its switches. Compare one `*` reply with one console
    `diagnose` reply: the same fields in the same order.
 7. Start the job with "go to path origin" and "margin" ticked (`buffer M495 ...` then
    `play`): no line is written after `play` until the job runs; the laptop's status is
@@ -230,21 +299,28 @@ time) in `.superpowers/sdd/2026-11-17-carvera-gateway/progress.md`.
    clears it.
 8. Run the job and send `$F S120` from the laptop during the square: one line in the
    trace, no marker. Run it again and, during its slow 20 s move (inside the travel, away
-   from every limit), send `$F S100` from the laptop, press halt 1 s later, and record the
-   halt latency from the trace (expected: until that move ends, as stated under
-   "Firmware" above).
-9. During a job press abort three times within 2 s, then halt after 3 s: one `abort`
-   frame in the trace; state `Wait`; journal `abort accepted`; the halt text arrives
-   within 0.5 s of the halt write.
+   from every limit), confirm the status shows the job playing, send `$F S100` from the
+   laptop, press halt 1 s later, and record the halt latency from the trace (expected:
+   until that move ends, up to about 19 s, as stated under "Firmware" above; a latency
+   near zero means the job was no longer playing and the step measured nothing).
+9. During the square of a job, once the status shows it playing, press abort three
+   times within 2 s, then halt 3 s after the first abort: one `abort` frame in the trace;
+   state `Wait` (the abort waits up to about 1.2 s for the current square side to end
+   first); journal `abort accepted`; the halt text arrives within 0.5 s of the halt
+   write. Without the halt the `Wait` would last about 30 s (see "Safe test job").
 10. After the job: status shows `P:...,0,...`; a new controller connects and its config
     download is relayed from the machine (a machine B0 in the trace).
-11. Upload from the laptop while a job plays: refused at once (no B0 in the trace).
+11. Upload from the laptop while a job plays (during the square or the slow move, with
+    the status showing it playing): refused at once (no B0 in the trace).
 12. MDI `baud 921600`: the reply is `error: not allowed through the gateway...` and
     nothing is written.
-13. During a job send `suspend` from the Pi and `abort` from the laptop one second later,
-    then halt: the trace shows the `abort` not written until the `suspend` is confirmed
-    (the laptop got the `queued until` text); halt acts as soon as the suspend's own wait
-    ends.
+13. During the square of a job, once the status shows it playing, send `suspend` from
+    the Pi and `abort` from the laptop one second later, then halt 2 s after the abort:
+    the trace shows the `abort` not written until the `suspend` is confirmed (the laptop
+    got the `queued until` text); the halt text arrives within 0.5 s of the halt write,
+    because the suspend's own freeze (until the current square side ends, at most
+    1.2 s) is over by then and the held `abort` added none. Without the halt the
+    suspend's `Wait` would last about 30 s.
 14. `cat` a file longer than 200 bytes from the laptop while the Pi watches its MDI log:
     the whole file reaches the laptop and no stray text appears on the Pi.
 15. Hard-limit recovery is covered by the fake firmware only
