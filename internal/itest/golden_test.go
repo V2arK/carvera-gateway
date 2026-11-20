@@ -78,10 +78,14 @@ func goldenSession(t *testing.T, session func(h *harness)) string {
 // goldenLines keeps the frames written to the machine as
 // "<origin> <type> <payload>" and drops what depends on timing: the status
 // poll, the halt loop's re-sent 0x18 and B5, and the gateway's own
-// diagnose reads. Consecutive identical lines collapse into one, which
-// absorbs timer re-sends of priority lines.
-func goldenLines(traceText string) []string {
+// diagnose reads. Consecutive identical priority-class lines (A1 bytes,
+// abort, suspend, resume) collapse into one, which absorbs timer re-sends;
+// any other line written twice stays visible. It also returns how many
+// client 0x18 and how many gateway diagnose reads it saw.
+func goldenLines(traceText string) (lines []string, clientHalts, diagnoseReads int) {
 	var out []string
+	// isHalted is never reset: the session has a single halt and everything
+	// after it is the halt loop's.
 	isHalted := false
 	for _, line := range strings.Split(traceText, "\n") {
 		fields := strings.SplitN(line, " ", traceFields)
@@ -101,18 +105,21 @@ func goldenLines(traceText string) []string {
 				continue
 			}
 			isHalted = true
+			clientHalts++
 		case typ == "B5" && isGateway && isHalted:
 			continue
 		case typ == "A2" && isGateway && strings.HasPrefix(payload, `"diagnose`):
+			diagnoseReads++
 			continue
 		}
 		entry := origin + " " + typ + " " + payload
-		if len(out) != 0 && out[len(out)-1] == entry {
+		isPriority := typ == "A1" || (typ == "A2" && (payload == `"abort"` || payload == `"suspend"` || payload == `"resume"`))
+		if isPriority && len(out) != 0 && out[len(out)-1] == entry {
 			continue
 		}
 		out = append(out, entry)
 	}
-	return out
+	return out, clientHalts, diagnoseReads
 }
 
 func TestStockGoldenSession(t *testing.T) {
@@ -164,7 +171,14 @@ func TestStockGoldenSession(t *testing.T) {
 		line("$X", textPrefix("[Caution: Unlocked]"))
 	})
 
-	got := strings.Join(goldenLines(traceText), "\n") + "\n"
+	lines, clientHalts, diagnoseReads := goldenLines(traceText)
+	if clientHalts != 1 {
+		t.Fatalf("trace has %d client 0x18 writes, want exactly 1", clientHalts)
+	}
+	if diagnoseReads == 0 {
+		t.Fatal("trace has no gateway diagnose read; the filter no longer matches anything")
+	}
+	got := strings.Join(lines, "\n") + "\n"
 	if *update {
 		if err := os.WriteFile(goldenPath, []byte(got), 0o644); err != nil {
 			t.Fatalf("write golden: %v", err)
