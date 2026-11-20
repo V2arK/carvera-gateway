@@ -491,6 +491,54 @@ func TestHeldPriorityDroppedByPlay(t *testing.T) {
 	if n := h.wire.count(isA2("abort")); n != 0 {
 		t.Fatalf("link wrote the held abort %d times after play, want 0", n)
 	}
+	if n := h.sink.count(deliveredText(2, "abort not sent: a new job was started; halt stops at once")); n != 1 {
+		t.Fatalf("abort sender told %d times that play dropped it, want 1", n)
+	}
+}
+
+func TestHeldAbortDroppedAfterLimitTellsSender(t *testing.T) {
+	l, log := newLoggedBareLink(t)
+	l.heldPriority = &priorityLine{text: "abort", word: abortWord, origin: Origin{Client: 3}, heldAt: time.Now().Add(-proto.LongLimit)}
+	l.expireHeldPriority(time.Now())
+	if l.heldPriority != nil || !strings.Contains(log.String(), heldPriorityDroppedMessage) {
+		t.Fatal("held abort not dropped with a warning after its limit")
+	}
+	if n := l.sink.(*recSink).count(deliveredText(3, "abort not sent: the machine did not become ready; halt stops at once")); n != 1 {
+		t.Fatalf("abort sender told %d times, want 1", n)
+	}
+}
+
+func TestForgetDropsHeldResume(t *testing.T) {
+	h, homing := homingCFW(t)
+	h.link.Priority(Origin{Client: 2}, "resume")
+	h.waitFor(100*time.Millisecond, "queued reply", func() bool { return h.sink.count(deliveredText(2, "resume queued until")) == 1 })
+	h.link.Forget(2)
+	h.waitClosed(homing, eventually, "$H")
+	time.Sleep(silence)
+	if n := h.wire.count(isA2("resume")); n != 0 {
+		t.Fatalf("link wrote a departed client's held resume %d times, want 0", n)
+	}
+}
+
+func TestForgetKeepsHeldSuspendSilently(t *testing.T) {
+	h, homing := homingCFW(t)
+	h.link.Priority(Origin{Client: 2}, "suspend")
+	h.waitFor(100*time.Millisecond, "queued reply", func() bool { return h.sink.count(deliveredText(2, "suspend queued until")) == 1 })
+	h.link.Forget(2)
+	h.waitClosed(homing, eventually, "$H")
+	h.waitFor(eventually, "held suspend written", func() bool { return h.wire.count(isA2("suspend")) == 1 })
+
+	h, homing = homingCFW(t)
+	h.link.Priority(Origin{Client: 2}, "suspend")
+	h.waitFor(100*time.Millisecond, "queued reply", func() bool { return h.sink.count(deliveredText(2, "suspend queued until")) == 1 })
+	h.link.Forget(2)
+	// Replacing the held line would otherwise tell its sender.
+	h.link.Priority(Origin{Client: 3}, "resume")
+	h.waitFor(100*time.Millisecond, "replacement held", func() bool { return h.sink.count(deliveredText(3, "resume queued until")) == 1 })
+	if n := h.sink.count(func(r record) bool { return !r.broadcast && r.client == 2 && textIs("suspend not sent")(r) }); n != 0 {
+		t.Fatalf("departed client told %d times, want 0", n)
+	}
+	h.waitClosed(homing, eventually, "$H")
 }
 
 func TestReleasedPriorityGoesBeforeQueuedLines(t *testing.T) {

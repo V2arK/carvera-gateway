@@ -87,6 +87,9 @@ type priorityLine struct {
 	// heldAt when it started waiting.
 	heldFor string
 	heldAt  time.Time
+	// isSenderGone marks a held line whose client has disconnected: the
+	// line still acts, but nothing is delivered to that client.
+	isSenderGone bool
 }
 
 // Realtime writes a single A1 byte ahead of all queued work. Feed hold, cycle
@@ -494,7 +497,7 @@ func heldPriorityLimit(p *priorityLine, cfg Config) time.Duration {
 }
 
 // expireHeldPriority refuses a held resume busy after its limit and drops a
-// held abort or suspend after its own with a warning.
+// held abort or suspend after its own with a warning; either sender is told.
 func (l *Link) expireHeldPriority(now time.Time) {
 	h := l.heldPriority
 	if h == nil || now.Sub(h.heldAt) < heldPriorityLimit(h, l.cfg) {
@@ -506,11 +509,18 @@ func (l *Link) expireHeldPriority(now time.Time) {
 		return
 	}
 	l.log.Warn(heldPriorityDroppedMessage, "line", h.text, "client", h.origin.Client, "waited", now.Sub(h.heldAt), "for", h.heldFor)
+	l.tellPrioritySender(h, h.word+" not sent: the machine did not become ready"+priorityHaltStopsText)
 }
 
 func (l *Link) refusePriority(p *priorityLine, text, reason string) {
 	l.log.Info("priority line not written", "reason", reason, "client", p.origin.Client, "line", p.text)
-	l.sink.Deliver(p.origin.Client, frame.Encode(frame.Text(text)))
+	l.tellPrioritySender(p, text)
+}
+
+func (l *Link) tellPrioritySender(p *priorityLine, text string) {
+	if !p.isSenderGone {
+		l.sink.Deliver(p.origin.Client, frame.Encode(frame.Text(text)))
+	}
 }
 
 func inProgressText(word string) string {

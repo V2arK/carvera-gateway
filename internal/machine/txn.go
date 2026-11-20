@@ -141,6 +141,9 @@ func (l *Link) enqueue(t *txn) {
 	if proto.IsPlayLine(t.text) {
 		// A new job makes any pending abort/suspend/resume re-send, or a
 		// held one, wrong.
+		if h := l.heldPriority; h != nil {
+			l.refusePriority(h, h.word+" not sent: a new job was started"+priorityHaltStopsText, "new job started")
+		}
 		l.pendingPriority, l.heldPriority = nil, nil
 	}
 	if l.conn == nil {
@@ -260,10 +263,11 @@ func isUnlock(fields []string) bool {
 	}
 }
 
-// Forget drops a disconnected client's queued lines, silences its in-flight
-// transaction, cancels its transfer, ends its follow-up route and drops its
-// diagnose view and pending diagnose request. Nothing is delivered to
-// clientID after Forget returns.
+// Forget drops a disconnected client's queued lines and held resume,
+// silences its in-flight transaction, cancels its transfer, ends its
+// follow-up route and drops its diagnose view and pending diagnose request.
+// A held abort or suspend still acts. Nothing is delivered to clientID
+// after Forget returns.
 func (l *Link) Forget(clientID uint64) {
 	l.do(func() {
 		kept := l.queue[:0]
@@ -290,6 +294,15 @@ func (l *Link) Forget(clientID uint64) {
 		}
 		if l.follow.client == clientID {
 			l.follow = followUp{}
+		}
+		if h := l.heldPriority; h != nil && h.origin.Client == clientID {
+			if h.word == resumeWord {
+				// It would start motion for an operator who has left.
+				l.log.Info("dropping held resume of departed client", "client", clientID)
+				l.heldPriority = nil
+			} else {
+				h.isSenderGone = true
+			}
 		}
 		delete(l.stopAt, clientID)
 		l.forgetDiag(clientID)

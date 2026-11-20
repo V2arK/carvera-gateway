@@ -743,11 +743,15 @@ and would freeze status and halt for the rest of the step. A1 bytes are never he
   grants already wait for it).
 - Held client lines keep their 10 s queue limit (then refused busy); a held `resume` is
   refused busy after 10 s too, because it would start motion late; a held `abort` or
-  `suspend` waits up to 120 s, then is dropped with a warning; a grant waits within
-  `Open`'s 5 s. A priority line held by either hold gets the same immediate reply as one
-  held by the one-line rule (`<word> queued until …; halt stops at once`), so the button
-  does not look dead. A held priority line is dropped when any client queues `play` (like
-  pending re-sends), and when its hold ends it is written before any queued client line.
+  `suspend` waits up to 120 s, then is dropped with a warning and its sender gets 90
+  `<word> not sent: the machine did not become ready; halt stops at once\n`; a grant
+  waits within `Open`'s 5 s. A priority line held by either hold gets the same immediate
+  reply as one held by the one-line rule (`<word> queued until …; halt stops at once`),
+  so the button does not look dead. A held priority line is dropped when any client
+  queues `play` (like pending re-sends; its sender gets 90 `<word> not sent: a new job
+  was started; halt stops at once\n`), and when its hold ends it is written before any
+  queued client line. When its sender disconnects, a held `resume` is dropped (it would
+  start motion for nobody) and a held `abort` or `suspend` is kept, with no reply.
 - **Not held on `Home` alone.** `Home` is reported whenever the endstop module is not idle
   (`22/libs/Kernel.cpp:254-269`, `22/modules/tools/endstops/Endstops.cpp:1756-1759`),
   which includes a latched hard limit: a limit hit sets `LIMIT_TRIGGERED` and halts
