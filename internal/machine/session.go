@@ -333,7 +333,9 @@ func (l *Link) isBlackoutHeld(now time.Time) bool {
 }
 
 // noteBlackoutText ends the hold on the closing text, and restarts it from
-// the busy text the firmware prints before a download's blackout. A failed
+// the busy text the firmware prints before a download's blackout: the owner
+// may close the session on the machine's B5 before the text that follows
+// that B5 is read, so the hold can start before the text. A failed
 // decompression of an .lz upload starts it: the firmware sent B4 before it
 // decompressed, then prints decompress's error and enters the upload error
 // path's blackout (22/modules/utils/player/Player.cpp:1564-1569,1585-1595,
@@ -349,7 +351,7 @@ func (l *Link) noteBlackoutText(payload []byte, now time.Time) {
 	}
 	switch {
 	case strings.HasPrefix(text, blackoutBusyText):
-		l.blackout.until = now.Add(l.cfg.InputBlackout)
+		l.startBlackout(now)
 	case isClosingText(text), now.Sub(l.blackout.from) >= closingTextAfter:
 		l.blackout.isOpen = false
 		l.log.Debug("input blackout over: closing text", "text", text)

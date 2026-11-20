@@ -368,3 +368,19 @@ func TestStaleReplyAfterStatusLossKeepsDrainHeld(t *testing.T) {
 		t.Fatal("drain hold kept after a reply above the proof floor showing Idle")
 	}
 }
+
+func TestBusyTextRestartsBlackoutHold(t *testing.T) {
+	l, _ := newLoggedBareLink(t)
+	ended := time.Now()
+	l.startBlackout(ended)
+	busyAt := ended.Add(200 * time.Millisecond)
+	l.noteBlackoutText([]byte(blackoutBusyText+"\r\n"), busyAt)
+	// Idle-loop text 750 ms after the busy text is not the closing text.
+	l.noteBlackoutText([]byte("ok\r\n"), busyAt.Add(750*time.Millisecond))
+	if !l.isBlackoutHeld(ended.Add(l.cfg.InputBlackout + 100*time.Millisecond)) {
+		t.Fatal("hold not counted from the busy text")
+	}
+	if l.isBlackoutHeld(busyAt.Add(l.cfg.InputBlackout)) {
+		t.Fatal("hold outlasts InputBlackout after the busy text")
+	}
+}
