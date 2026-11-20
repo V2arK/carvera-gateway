@@ -1,11 +1,11 @@
 # carvera-gateway
 
 A Raspberry Pi service designed to own a Carvera Air's only USB serial link (stock
-firmware 1.0.8) and let several controller apps (Carvera Community Controller, the official
-Makera controllers on desktop and Android) connect to it over TCP 2222 at the same time. It
-is designed so that every client sees live status and can command, halt and transfer
-files, and it advertises itself on UDP 3333 like a machine so the apps can find it in
-their device lists.
+firmware 1.0.8 or Carvera Community Firmware 2.2.0c) and let several controller apps
+(Carvera Community Controller, the official Makera controllers on desktop and Android)
+connect to it over TCP 2222 at the same time. It is designed so that every client sees
+live status and can command, halt and transfer files, and it advertises itself on UDP 3333
+like a machine so the apps can find it in their device lists.
 
 Status: the gateway has run against a Carvera Air (firmware 1.0.8); the frame format, the
 frame loss its write gate prevents and the firmware behaviour seen through it are recorded
@@ -14,8 +14,10 @@ under "Verified on hardware" in [docs/protocol.md](docs/protocol.md) and
 docs/protocol.md (`internal/fakemachine`). The features added since (plan Tasks 11-15:
 origin logging and the priority re-send wait, the serial trace, shared diagnose reads,
 downloads during a job with copies of uploaded files, and the Community Controller patch)
-are not yet verified on hardware or with the real controller apps. Treat the behaviour
-above as intended until the hardware gate below has passed.
+are not yet verified on hardware or with the real controller apps, and neither is the
+Community Firmware support (plan Tasks 16-24), which is tested only against the fake
+firmware's Community Firmware mode. Treat the behaviour above as intended until the
+hardware gates below have passed.
 
 Design: [docs/design.md](docs/design.md). Protocol reference: [docs/protocol.md](docs/protocol.md).
 
@@ -73,6 +75,57 @@ Point the Pi's own Controller at `127.0.0.1` (port 2222). Remote controllers eit
 
 Logs: `journalctl -u carvera-gateway -f`
 
+## Firmware
+
+Both stock firmware 1.0.8 and Carvera Community Firmware 2.2.0c are supported. Nothing is
+configured: the gateway tells them apart from the machine's status replies (Community
+Firmware adds a `G:` field) and logs the result, for example
+`machine firmware kind=community`, within about a second of opening the port. It checks
+again after every gap in status replies, so reflashing the machine while the gateway runs
+is noticed once the machine answers again. Until it knows the firmware, it takes the
+careful path: lines wait up to about 1.2 s after the port opens, and realtime bytes (halt,
+feed hold, jog stop) are never delayed.
+
+On Community Firmware the machine stops reading everything, including halt and status
+requests, while it finishes certain steps if a line reaches it during one. The gateway
+never sends lines of its own there and holds client lines where it can see such a step,
+but it cannot see them all. What this means in practice:
+
+- During a job, press halt before sending anything else. A line sent while a job runs
+  (an MDI command, a feed or spindle override, abort, suspend or resume, or a controller
+  connecting and asking for the version) can delay halt until the move being executed
+  ends, which can be tens of seconds for a long slow move.
+- A line sent during an automatic tool change, probing, homing or a dwell that a job file
+  or the machine's button started delays halt until that step ends.
+- `abort` during a job: the machine first finishes its queued moves (state `Wait`, about
+  12 s on hardware), and the gateway logs `abort accepted`. Pressing abort again is not
+  sent again; the controller is told `abort already in progress: the machine finishes its
+  queued moves; halt stops at once`. Halt still stops at once. A suspend or resume pressed
+  while an abort is under way is refused the same way.
+- A priority line (abort, suspend, resume) that has to wait gets an immediate reply
+  `<word> queued until ...; halt stops at once`, so the button does not look dead. While
+  the machine shows `Alarm` they are not sent at all: unlock with `$X` first.
+- After an upload or download that did not finish (cancelled, refused or failed), the
+  machine ignores all input for about a second. Halt acts within 0.2 s after that second;
+  a feed hold or jog stop sent in it is sent again when the gateway's wait ends. Status may
+  pause for about 1.6 s ("Waiting on Comms"), and the firmware is detected again.
+- Continuous jog starts only when the machine is `Idle`. With the spindle on, or after
+  `$X` while an axis still rests on a hard limit switch (status `Home`), a continuous-jog
+  press is refused; use step jog or `$H` there. Step jog and `$H` work in both cases.
+- After a very short tap of continuous jog, a new press within about 1 s may not move.
+  The controller is told the jog ended, so release and press again.
+- A line lost on the wire ends without a `transaction timed out` warning in the journal,
+  unlike on stock firmware.
+
+On both firmwares the gateway never sends a line that would change the serial link: a
+`baud` command with a rate, any G-code line with `M485` (also inside `buffer`), or
+`config-set` of `protocol` or of a key starting with `uart`. The controller gets
+`error: not allowed through the gateway: it would change the serial link`. The list is
+not complete: `dfu`, `break`, an `M485.1` inside a job file, or a hand-edited
+`config.txt` (`protocol smoothie`, a `uart.baud_rate`) still cut the link until the SD
+card is fixed. Uploads are refused with `error: Machine is busy.` while a job may be
+active.
+
 ## Hardware gate
 
 Before enabling the service, in order:
@@ -88,6 +141,84 @@ Before enabling the service, in order:
 6. Connect two controllers at the same moment (for example the Pi and the laptop): both
    finish their connect sequence (model, version, config download, time, ftype,
    diagnose) and the journal shows no `transaction timed out`.
+
+## Hardware gate: last run on stock 1.0.8 (before flashing)
+
+This is the last chance to test stock firmware on hardware. Deploy this build with the
+serial trace on (`sudo systemctl edit carvera-gateway`, then an empty `ExecStart=` line
+and `ExecStart=/usr/local/bin/carvera-gateway -trace /var/lib/carvera-gateway/serial.trace`)
+and keep the machine as in the gate above: spindle off, no tool, Z raised.
+
+1. Start the gateway: the journal shows `machine firmware kind=stock` within 1 s. If it
+   never appears, the machine's status frames fail the gateway's CRC check; stop and
+   report it.
+2. Repeat items 3 and 4 of the gate above.
+3. Start a job, then press abort once: the trace shows one `abort` frame, the journal
+   shows `abort accepted`, and no `priority line not confirmed` warning follows.
+4. Start a job again and press abort five times quickly: the trace shows one `abort`
+   frame.
+5. Before flashing, download `config.txt` and check it has `protocol makera` or no
+   `protocol` line: with `protocol smoothie` the machine would send no framed status at
+   all after the flash.
+
+## Hardware gate: after flashing Community Firmware 2.2.0c
+
+Run with the serial trace on (as above), spindle off, no tool, Z raised, work
+coordinates only (never `G53`). The test job files are kept in `~/Downloads` on the
+laptop. Steps 1-12 keep their numbers because review notes cite them. Record the results
+(pass or fail, and every measured time) in
+`.superpowers/sdd/2026-11-17-carvera-gateway/progress.md`.
+
+1. The journal shows `machine firmware kind=community` within 1 s of start; status
+   frames in the trace carry `|G:`.
+2. The Pi's and the laptop's Community Controllers connect: version `2.2.0c`, the config
+   download completes, and both show live status.
+3. Step jog each axis: it moves; the trace shows `$J ...` followed by `?`, never an
+   `echo gw` frame; no `transaction timed out`. Each line's reply in the trace comes
+   before the next client line is written.
+4. Continuous jog on the Pi: it moves while held and stops within about 0.5 s of release;
+   no line is written between `$J -c` and `^Y`; the laptop's status keeps updating. Tap
+   the jog button as briefly as possible ten times: no motion after any release, and a
+   normal press-and-hold after the ten taps (wait about 1 s) still jogs, because the app
+   got its `^Y` for every refused tap. Continuous jog from the phone, then turn the
+   phone's Wi-Fi off: motion stops within about 0.5 s.
+5. `config-set sd <harmless key> <same value>`, then download `config.txt` and compare
+   it with the copy from before: no stray `echo` line.
+6. Switch state: the trace shows `*` written and an 82 frame answered, also while a job
+   plays; the patched app updates its switches. Compare one `*` reply with one console
+   `diagnose` reply: the same fields in the same order.
+7. Start a job with "go to path origin" and "margin" ticked (`buffer M495 ...` then
+   `play`): no line is written after `play` until the job runs; the laptop's status is
+   never older than 1.5 s during the M495; halt during the margin trace stops the machine
+   at once (`ERROR: Abort during cycle`, journal `halt confirmed by=halt text`); `$X`
+   clears it.
+8. Run `gw-motion2.nc` and send `$F S120` from the laptop during the job: one line in the
+   trace, no marker. Then run a job with one 20 s move at low feed: send `$F S100` from
+   the laptop, press halt 1 s later, and record the halt latency from the trace (expected:
+   until that move ends, as stated under "Firmware" above).
+9. During a job press abort three times within 2 s, then halt after 3 s: one `abort`
+   frame in the trace; state `Wait`; journal `abort accepted`; the halt text arrives
+   within 0.5 s of the halt write.
+10. After the job: status shows `P:...,0,...`; a new controller connects and its config
+    download is relayed from the machine (a machine B0 in the trace).
+11. Upload from the laptop while a job plays: refused at once (no B0 in the trace).
+12. MDI `baud 921600`: the reply is `error: not allowed through the gateway...` and
+    nothing is written.
+13. During a job send `suspend` from the Pi and `abort` from the laptop one second later,
+    then halt: the trace shows the `abort` not written until the `suspend` is confirmed
+    (the laptop got the `queued until` text); halt acts as soon as the suspend's own wait
+    ends.
+14. `cat` a file longer than 200 bytes from the laptop while the Pi watches its MDI log:
+    the whole file reaches the laptop and no stray text appears on the Pi.
+15. Hard-limit recovery is covered by the fake firmware only (`TestLimitRecoveryThroughGateway`,
+    `TestLimitRecoveryEndToEnd`): tripping a hard limit on purpose needs soft limits off
+    and a move into the switch, which is not safe to stage. If one trips in normal use,
+    `$X` then a jog off the switch must work through the gateway; record it.
+16. Cancelled upload delay: start an upload of a large file from the laptop and cancel it
+    in the app. From the trace, measure D, the time from the gateway's B5 to the
+    machine's `Info: Upload canceled by Controller!`. If D is more than 1 s, the gateway's
+    1.2 s wait after a cancelled upload ends before the machine listens again; report it,
+    since the wait should then end only on that text (at most 3.2 s).
 
 ## Known limitations
 

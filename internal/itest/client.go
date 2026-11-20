@@ -38,6 +38,10 @@ const (
 	viewLen      = 6
 	// heldPreview is how much of each payload a failure message shows.
 	heldPreview = 40
+	// jogStopByte (Ctrl+Y) stops a continuous jog; jogKeepAliveByte
+	// (Ctrl+Z) keeps it going.
+	jogStopByte      = 0x19
+	jogKeepAliveByte = 0x1A
 )
 
 var (
@@ -65,6 +69,8 @@ type Client struct {
 	isClosing bool
 	// changed is closed and replaced whenever frames, raw or isEOF change.
 	changed chan struct{}
+	// sent holds the payload of every A2 and B0 frame sent, in order.
+	sent []string
 }
 
 // Dial connects to addr; the connection is closed when the test ends.
@@ -136,9 +142,21 @@ func (c *Client) Probe() []byte {
 
 // Send writes one frame.
 func (c *Client) Send(f frame.Frame) {
+	if f.Type == frame.TypeCtrlMulti || f.Type == frame.TypeFileStart {
+		c.mu.Lock()
+		c.sent = append(c.sent, string(f.Payload))
+		c.mu.Unlock()
+	}
 	// A write error means the gateway closed the connection; the caller's
 	// next Expect reports what is missing.
 	_, _ = c.conn.Write(frame.Encode(f))
+}
+
+// Sent returns the payload of every A2 and B0 frame sent, in order.
+func (c *Client) Sent() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.sent...)
 }
 
 // SendSplit writes one frame in pieces of chunk bytes, pausing between them.
@@ -328,4 +346,78 @@ func (c *Client) recvTransferType(want byte) (frame.Frame, error) {
 		return f, fmt.Errorf("%w: %#x, want %#x", errUnexpected, f.Type, want)
 	}
 	return f, err
+}
+
+// ContinuousJog is Community Controller's continuous-jog button
+// (CC/Controller.py:1703-1712,1797-1837,2083-2096): a press is sent only
+// while neither continuous_jog_active nor _continuous_jog_stopping is set,
+// and only a received ^Y (or the firmware's stop-request texts) clears them,
+// so a tap that never gets its ^Y leaves the button dead.
+type ContinuousJog struct {
+	c          *Client
+	isActive   bool
+	isStopping bool
+}
+
+// ContinuousJog returns the button of this client.
+func (c *Client) ContinuousJog() *ContinuousJog { return &ContinuousJog{c: c} }
+
+// Press sends line unless a jog is still active or stopping, and reports
+// whether it sent it.
+func (j *ContinuousJog) Press(line string) bool {
+	j.sync()
+	if j.isActive || j.isStopping {
+		return false
+	}
+	j.isActive = true
+	j.c.Send(frame.Frame{Type: frame.TypeCtrlMulti, Payload: []byte(line)})
+	return true
+}
+
+// Poll is the app's status poll: `?`, followed by the keepalive 0x1A while
+// a jog is active and not stopping.
+func (j *ContinuousJog) Poll() {
+	j.sync()
+	j.c.Send(frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{'?'}})
+	if j.isActive && !j.isStopping {
+		j.c.Send(frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{jogKeepAliveByte}})
+	}
+}
+
+// Release sends the jog stop 0x19 once per active jog.
+func (j *ContinuousJog) Release() {
+	j.sync()
+	if !j.isActive || j.isStopping {
+		return
+	}
+	j.isStopping = true
+	j.c.Send(frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{jogStopByte}})
+}
+
+// IsCleared reports whether the button would send the next press.
+func (j *ContinuousJog) IsCleared() bool {
+	j.sync()
+	return !j.isActive && !j.isStopping
+}
+
+// sync takes every received text that clears the button's flags.
+func (j *ContinuousJog) sync() {
+	for {
+		if _, err := j.c.take(clearsContinuousJog, 0); err != nil {
+			return
+		}
+		j.isActive, j.isStopping = false, false
+	}
+}
+
+func clearsContinuousJog(f frame.Frame) bool {
+	if f.Type != frame.TypeText {
+		return false
+	}
+	for _, line := range strings.Split(string(f.Payload), "\n") {
+		if strings.HasPrefix(line, "^Y") || strings.Contains(line, "Stop request timeout") || strings.Contains(line, "Internal stop request reset") {
+			return true
+		}
+	}
+	return false
 }

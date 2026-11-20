@@ -6,7 +6,9 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -40,15 +42,91 @@ const (
 	// keepSettle covers the gateway writing its copy of an upload to disk
 	// after the machine's success text.
 	keepSettle = time.Second
+	// answerWithin is how soon a line queued behind a jog or config-set is
+	// answered once their end is seen.
+	answerWithin = time.Second
+	// abortDrain is how long the fake's abort waits in Wait.
+	abortDrain = 500 * time.Millisecond
+	// jogHold is how long a continuous jog button is held.
+	jogHold = time.Second
+	// quickTaps is how many quick taps precede the normal press, and
+	// tapLength the time between a tap's `$J -c` and its 0x19.
+	quickTaps = 3
+	tapLength = 2 * time.Millisecond
+	// stopSettle covers the stop byte reaching the link after the test
+	// sent it.
+	stopSettle = 100 * time.Millisecond
+	// m495Run is how long the buffered M495 blocks CFW's main loop.
+	m495Run = 3 * time.Second
+	// haltWithin is how soon a halt must act during the M495.
+	haltWithin = 300 * time.Millisecond
+	// jogStop and jogKeepAlive are the continuous-jog realtime bytes, and
+	// jogEnd the text that ends a continuous jog.
+	jogStop      = 0x19
+	jogKeepAlive = 0x1A
+	jogEnd       = "^Y"
+	// The gateway's log messages the tests look for.
+	txnTimeoutMessage    = "transaction timed out"
+	haltConfirmedMessage = "halt confirmed"
 )
 
 type harness struct {
 	m    *fakemachine.Machine
 	addr string
+	logs *logRecorder
+	// clients are the connections opened by dial.
+	clients []*itest.Client
+}
+
+// logRecorder keeps the messages of the gateway's Info and higher logs.
+type logRecorder struct {
+	mu   sync.Mutex
+	msgs []string
+}
+
+func (r *logRecorder) Enabled(_ context.Context, l slog.Level) bool { return l >= slog.LevelInfo }
+
+func (r *logRecorder) Handle(_ context.Context, rec slog.Record) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.msgs = append(r.msgs, rec.Message)
+	return nil
+}
+
+func (r *logRecorder) WithAttrs([]slog.Attr) slog.Handler { return r }
+func (r *logRecorder) WithGroup(string) slog.Handler      { return r }
+
+func (r *logRecorder) count(msg string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, m := range r.msgs {
+		if m == msg {
+			n++
+		}
+	}
+	return n
+}
+
+type firmwareCase struct {
+	name string
+	fw   fakemachine.Firmware
+}
+
+var bothFirmwares = []firmwareCase{{"stock", fakemachine.Stock108}, {"community", fakemachine.Community220}}
+
+// forBothFirmwares runs test once per modelled firmware. The fake's
+// realistic receive model (the 16-byte FIFO) exists for stock only, so
+// isRealistic is set for the stock run alone.
+func forBothFirmwares(t *testing.T, test func(t *testing.T, fw fakemachine.Firmware, isRealistic bool)) {
+	for _, c := range bothFirmwares {
+		t.Run(c.name, func(t *testing.T) { test(t, c.fw, c.fw == fakemachine.Stock108) })
+	}
 }
 
 // newHarness runs gateway.Run against a fake machine, as the binary does
 // against the serial port, and waits until the gateway has fresh status.
+// On Community Firmware the test ends with requireNoGatewayFreeze.
 func newHarness(t *testing.T, opts fakemachine.Options, tune ...func(*machine.Config)) *harness {
 	t.Helper()
 	m := fakemachine.New(opts)
@@ -69,8 +147,9 @@ func newHarness(t *testing.T, opts fakemachine.Options, tune ...func(*machine.Co
 	stateDir := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
+	logs := &logRecorder{}
 	go func() {
-		done <- gateway.Run(ctx, gateway.Config{Name: "test", Port: 2222, StateDir: stateDir, Link: cfg}, open, ln, slog.New(slog.DiscardHandler))
+		done <- gateway.Run(ctx, gateway.Config{Name: "test", Port: 2222, StateDir: stateDir, Link: cfg}, open, ln, slog.New(logs))
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -84,11 +163,40 @@ func newHarness(t *testing.T, opts fakemachine.Options, tune ...func(*machine.Co
 		}
 		m.Close()
 	})
-	h := &harness{m: m, addr: ln.Addr().String()}
+	h := &harness{m: m, addr: ln.Addr().String(), logs: logs}
+	if opts.Firmware == fakemachine.Community220 {
+		// Registered after the shutdown above, so it runs first, with the
+		// fake's record complete.
+		t.Cleanup(func() { requireNoGatewayFreeze(t, h) })
+	}
 	// Clients' `?` get no reply until a status is cached; two machine polls
 	// mean the first one has been answered.
 	h.waitFor(t, "machine polls", func() bool { return h.received(isA1('?')) >= 2 })
 	return h
+}
+
+// dial connects a probed client that requireNoGatewayFreeze knows of.
+func (h *harness) dial(t *testing.T) *itest.Client {
+	t.Helper()
+	c := dialProbed(t, h.addr)
+	h.clients = append(h.clients, c)
+	return c
+}
+
+// requireNoGatewayFreeze fails the test if a line the gateway wrote on its
+// own was held by a CFW blocking step (design.md "Testing"): every line the
+// fake held must be one a test client sent.
+func requireNoGatewayFreeze(t *testing.T, h *harness) {
+	t.Helper()
+	var sent []string
+	for _, c := range h.clients {
+		sent = append(sent, c.Sent()...)
+	}
+	for _, f := range h.m.Freezes() {
+		if !slices.Contains(sent, f.Cause) {
+			t.Errorf("the firmware held %q, which no client sent, with %d A1 behind it", f.Cause, f.A1)
+		}
+	}
 }
 
 func (h *harness) waitFor(t *testing.T, what string, cond func() bool) {
@@ -134,6 +242,11 @@ func textPrefix(prefix string) func(frame.Frame) bool {
 	}
 }
 
+// testConfig is a config.txt that spans several transfer packets.
+func testConfig() []byte {
+	return bytes.Repeat([]byte("sd.config_line 1\n"), configSize/len("sd.config_line 1\n"))
+}
+
 func dialProbed(t *testing.T, addr string) *itest.Client {
 	t.Helper()
 	c := itest.Dial(t, addr)
@@ -144,8 +257,12 @@ func dialProbed(t *testing.T, addr string) *itest.Client {
 }
 
 func TestThreeClientsSeeLiveStatus(t *testing.T) {
-	h := newHarness(t, fakemachine.Options{RealisticRx: true})
-	clients := []*itest.Client{dialProbed(t, h.addr), dialProbed(t, h.addr), dialProbed(t, h.addr)}
+	forBothFirmwares(t, testThreeClientsSeeLiveStatus)
+}
+
+func testThreeClientsSeeLiveStatus(t *testing.T, fw fakemachine.Firmware, isRealistic bool) {
+	h := newHarness(t, fakemachine.Options{Firmware: fw, RealisticRx: isRealistic})
+	clients := []*itest.Client{h.dial(t), h.dial(t), h.dial(t)}
 
 	counts := make([]int, len(clients))
 	before := h.received(isA1('?'))
@@ -176,9 +293,13 @@ func TestThreeClientsSeeLiveStatus(t *testing.T) {
 }
 
 func TestHandoffWithoutReconnect(t *testing.T) {
-	h := newHarness(t, fakemachine.Options{})
-	laptop := dialProbed(t, h.addr)
-	pi := dialProbed(t, h.addr)
+	forBothFirmwares(t, func(t *testing.T, fw fakemachine.Firmware, _ bool) { testHandoffWithoutReconnect(t, fw) })
+}
+
+func testHandoffWithoutReconnect(t *testing.T, fw fakemachine.Firmware) {
+	h := newHarness(t, fakemachine.Options{Firmware: fw})
+	laptop := h.dial(t)
+	pi := h.dial(t)
 
 	steps := []struct {
 		c    *itest.Client
@@ -210,9 +331,13 @@ func TestHandoffWithoutReconnect(t *testing.T) {
 }
 
 func TestCommunityConnectSequence(t *testing.T) {
-	config := bytes.Repeat([]byte("sd.config_line 1\n"), configSize/len("sd.config_line 1\n"))
-	h := newHarness(t, fakemachine.Options{Files: map[string][]byte{configPath: config}, RealisticRx: true})
-	clients := []*itest.Client{dialProbed(t, h.addr), dialProbed(t, h.addr)}
+	forBothFirmwares(t, testCommunityConnectSequence)
+}
+
+func testCommunityConnectSequence(t *testing.T, fw fakemachine.Firmware, isRealistic bool) {
+	config := testConfig()
+	h := newHarness(t, fakemachine.Options{Firmware: fw, Files: map[string][]byte{configPath: config}, RealisticRx: isRealistic})
+	clients := []*itest.Client{h.dial(t), h.dial(t)}
 
 	steps := []struct {
 		line  string
@@ -259,16 +384,20 @@ func TestCommunityConnectSequence(t *testing.T) {
 // connects while a job runs gets config.txt from the gateway's copy instead
 // of the firmware's busy refusal.
 func TestCommunityConnectDuringJob(t *testing.T) {
-	config := bytes.Repeat([]byte("sd.config_line 1\n"), configSize/len("sd.config_line 1\n"))
-	h := newHarness(t, fakemachine.Options{Files: map[string][]byte{configPath: config}})
-	first := dialProbed(t, h.addr)
+	forBothFirmwares(t, func(t *testing.T, fw fakemachine.Firmware, _ bool) { testCommunityConnectDuringJob(t, fw) })
+}
+
+func testCommunityConnectDuringJob(t *testing.T, fw fakemachine.Firmware) {
+	config := testConfig()
+	h := newHarness(t, fakemachine.Options{Firmware: fw, Files: map[string][]byte{configPath: config}})
+	first := h.dial(t)
 	if _, err := first.Download(configPath); err != nil {
 		t.Fatalf("download while idle: %v", err)
 	}
 	first.Send(a2("play /sd/gcodes/job.nc"))
 	first.Expect(t, textPrefix("Playing /sd/gcodes/job.nc"), eventually)
 
-	late := dialProbed(t, h.addr)
+	late := h.dial(t)
 	for _, line := range []string{"model", "version"} {
 		late.Send(a2(line))
 		late.Expect(t, textPrefix(line+" = "), eventually)
@@ -292,11 +421,15 @@ func TestCommunityConnectDuringJob(t *testing.T) {
 // started: it hears which file plays and downloads it from the gateway's
 // copy, without the machine being asked for it during the job.
 func TestOtherAppOpensJobStartedElsewhere(t *testing.T) {
+	forBothFirmwares(t, testOtherAppOpensJobStartedElsewhere)
+}
+
+func testOtherAppOpensJobStartedElsewhere(t *testing.T, fw fakemachine.Firmware, isRealistic bool) {
 	const jobPath = "/sd/gcodes/job.nc"
 	job := bytes.Repeat([]byte("G1 X10 Y10 F500\n"), 2000)
-	h := newHarness(t, fakemachine.Options{RealisticRx: true}, func(c *machine.Config) { c.SyncClients = true })
-	pi := dialProbed(t, h.addr)
-	laptop := dialProbed(t, h.addr)
+	h := newHarness(t, fakemachine.Options{Firmware: fw, RealisticRx: isRealistic}, func(c *machine.Config) { c.SyncClients = true })
+	pi := h.dial(t)
+	laptop := h.dial(t)
 	laptop.Send(a2("version"))
 	laptop.Expect(t, textPrefix("version = "), eventually)
 
@@ -317,13 +450,212 @@ func TestOtherAppOpensJobStartedElsewhere(t *testing.T) {
 	if !bytes.Equal(got, job) {
 		t.Fatalf("laptop got %d bytes, differs from the %d uploaded", len(got), len(job))
 	}
-	isDownload := func(f frame.Frame) bool {
-		return f.Type == frame.TypeFileStart && strings.HasPrefix(string(f.Payload), "download ")
-	}
-	if n := h.received(isDownload); n != 0 {
+	if n := h.received(isDownloadB0); n != 0 {
 		t.Fatalf("machine got %d download B0, want none during the job", n)
 	}
 	if h.m.State() != "Run" {
 		t.Fatalf("machine state %s, want the job still running", h.m.State())
 	}
+}
+
+// TestJogAndConfigSetOnBothFirmwares: a step jog and config-set end on
+// stock's marker and on CFW's status end, so the line queued behind them is
+// answered at once; on CFW no marker frame is written.
+func TestJogAndConfigSetOnBothFirmwares(t *testing.T) {
+	forBothFirmwares(t, func(t *testing.T, fw fakemachine.Firmware, _ bool) {
+		h := newHarness(t, fakemachine.Options{Firmware: fw})
+		c := h.dial(t)
+		c.Send(a2("$J X1 F100"))
+		c.Send(a2("config-set sd a b"))
+		c.Expect(t, textPrefix("sd: a has been set to b"), answerWithin)
+		c.Send(a2("get wcs"))
+		c.Expect(t, textPrefix("[current WCS"), answerWithin)
+		c.Expect(t, textPrefix("[G54:"), answerWithin)
+		if h.m.Jogs() != 1 {
+			t.Fatalf("fake started %d jogs, want 1", h.m.Jogs())
+		}
+		if fw == fakemachine.Community220 {
+			if n := h.received(func(f frame.Frame) bool { return strings.Contains(string(f.Payload), "echo gw") }); n != 0 {
+				t.Fatalf("fake got %d marker frames on CFW", n)
+			}
+		}
+		if n := h.logs.count(txnTimeoutMessage); n != 0 {
+			t.Fatalf("gateway logged %q %d times", txnTimeoutMessage, n)
+		}
+	})
+}
+
+// TestDownloadAfterJobOnCFW: after an abort CFW keeps P: with is_playing 0,
+// which must not read as a job, so a controller connecting then gets
+// config.txt from the machine, not from the gateway's copy.
+func TestDownloadAfterJobOnCFW(t *testing.T) {
+	config := testConfig()
+	h := newHarness(t, fakemachine.Options{Firmware: fakemachine.Community220, Files: map[string][]byte{configPath: config}, AbortDrain: abortDrain})
+	pi := h.dial(t)
+	pi.Send(a2("play /sd/gcodes/job.nc"))
+	pi.Expect(t, textPrefix("Playing /sd/gcodes/job.nc"), eventually)
+	pi.Send(a2("abort"))
+	pi.Expect(t, textPrefix("Aborted playing or paused file."), eventually)
+	h.waitFor(t, "Idle after the abort", func() bool { return h.m.State() == "Idle" })
+
+	laptop := h.dial(t)
+	before := h.received(isDownloadB0)
+	for _, line := range []string{"model", "version"} {
+		laptop.Send(a2(line))
+		laptop.Expect(t, textPrefix(line+" = "), eventually)
+	}
+	got, err := laptop.Download(configPath)
+	if err != nil {
+		t.Fatalf("download after the job: %v", err)
+	}
+	if !bytes.Equal(got, config) {
+		t.Fatalf("config is %d bytes, differs from the machine's %d", len(got), len(config))
+	}
+	if n := h.received(isDownloadB0) - before; n != 1 {
+		t.Fatalf("machine got %d download B0, want the download relayed once", n)
+	}
+	laptop.Send(a2("time"))
+	laptop.Expect(t, textPrefix("time = "), eventually)
+}
+
+// TestContinuousJogThroughGateway is Community Controller's continuous jog:
+// `$J -c`, then `?` and the keepalive with every status poll, then 0x19.
+// Another client keeps getting status throughout.
+func TestContinuousJogThroughGateway(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Firmware: fakemachine.Community220})
+	jogger := h.dial(t)
+	watcher := h.dial(t)
+	askVersion(t, jogger)
+	jogger.Send(a2("$J -c X1 F1000"))
+	h.waitFor(t, "jog at the fake", func() bool { return h.m.Jogs() == 1 })
+	tick := time.NewTicker(clientPoll)
+	defer tick.Stop()
+	for start := time.Now(); time.Since(start) < jogHold; <-tick.C {
+		jogger.Send(a1('?'))
+		jogger.Send(a1(jogKeepAlive))
+		watcher.Send(a1('?'))
+		watcher.Expect(t, isType(frame.TypeStatus), clientPoll)
+	}
+	jogger.Send(a1(jogStop))
+	jogger.Expect(t, textPrefix(jogEnd), eventually)
+	if how, _ := h.m.LastJogEnd(); how != "stop" {
+		t.Fatalf("jog ended by %q, want the stop byte", how)
+	}
+	watcher.Send(a1('?'))
+	watcher.Expect(t, isType(frame.TypeStatus), clientPoll)
+}
+
+// TestJobStartWithBufferedM495 is a job started with "go to path origin" and
+// "margin": the buffered M495 blocks CFW's main loop when `play` runs it, and
+// the gateway must not write a line of its own into it, so status stays
+// fresh and a halt acts at once.
+func TestJobStartWithBufferedM495(t *testing.T) {
+	const m495 = "M495 X0Y0P1"
+	h := newHarness(t, fakemachine.Options{
+		Firmware: fakemachine.Community220,
+		Script:   map[string]fakemachine.Reply{m495: {Delay: m495Run, Frames: []frame.Frame{frame.Text("ok\r\n")}}},
+	})
+	pi := h.dial(t)
+	laptop := h.dial(t)
+	pi.Send(a2("buffer " + m495))
+	pi.Expect(t, textPrefix("Command buffered: "+m495), eventually)
+	pi.Send(a2("play /sd/gcodes/job.nc"))
+	pi.Expect(t, textPrefix("Playing /sd/gcodes/job.nc"), eventually)
+	tick := time.NewTicker(clientPoll)
+	defer tick.Stop()
+	// The server answers `?` only from status younger than 1.5 s.
+	for start := time.Now(); time.Since(start) < statusWindow; <-tick.C {
+		for _, c := range []*itest.Client{pi, laptop} {
+			c.Send(a1('?'))
+			c.Expect(t, isType(frame.TypeStatus), clientPoll)
+		}
+	}
+	halted := time.Now()
+	laptop.Send(a1(haltByte))
+	laptop.Expect(t, textPrefix("ERROR: Abort during cycle"), haltWithin)
+	h.waitFor(t, "halt confirmed", func() bool { return h.logs.count(haltConfirmedMessage) == 1 })
+	if d := time.Since(halted); d > haltWithin {
+		t.Fatalf("halt confirmed %v after 0x18, want within %v", d, haltWithin)
+	}
+	if n := h.m.FrozenA1(); n != 0 {
+		t.Fatalf("%d A1 frames waited behind held lines", n)
+	}
+}
+
+// TestLimitRecoveryEndToEnd: after a hard limit and `$X` the machine shows
+// Home while the axis rests on the switch; a jog off it must go through.
+func TestLimitRecoveryEndToEnd(t *testing.T) {
+	forBothFirmwares(t, func(t *testing.T, fw fakemachine.Firmware, _ bool) {
+		h := newHarness(t, fakemachine.Options{Firmware: fw})
+		c := h.dial(t)
+		// A client gets no broadcast before its first frame.
+		askVersion(t, c)
+		h.m.TripLimit('X')
+		c.Expect(t, func(f frame.Frame) bool {
+			return f.Type == frame.TypeText && strings.Contains(string(f.Payload), "Hard limit +X")
+		}, eventually)
+		c.Send(a2("$X"))
+		c.Expect(t, textPrefix("[Caution: Unlocked]"), eventually)
+		h.waitFor(t, "Home on the latched limit", func() bool { return h.m.State() == "Home" })
+		c.Send(a2("$J X-1 F100"))
+		h.waitFor(t, "Idle off the switch", func() bool { return h.m.State() == "Idle" })
+		h.waitFor(t, "Idle status at the client", func() bool {
+			c.Send(a1('?'))
+			return strings.HasPrefix(string(c.Expect(t, isType(frame.TypeStatus), clientPoll).Payload), "<Idle|")
+		})
+	})
+}
+
+// TestQuickTapThenJog: Community Controller sends no new `$J -c` until it
+// gets ^Y for the last one, so every tap the gateway refuses or removes
+// must still end with ^Y, or the jog button stays dead.
+func TestQuickTapThenJog(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Firmware: fakemachine.Community220})
+	c := h.dial(t)
+	askVersion(t, c)
+	button := c.ContinuousJog()
+	var released time.Time
+	for i := range quickTaps {
+		if !button.Press("$J -c X1 F1000") {
+			t.Fatalf("tap %d not sent: the previous tap got no ^Y", i)
+		}
+		time.Sleep(tapLength)
+		button.Release()
+		released = time.Now()
+		h.waitFor(t, "^Y for the tap", button.IsCleared)
+	}
+	// A press within JogStopMemory of a tap whose 0x19 overtook its own
+	// `$J -c` is refused, and one within 500 ms of a 0x19 written with no
+	// jog running is skipped by the firmware; both end with ^Y.
+	time.Sleep(time.Until(released.Add(machine.DefaultConfig().JogStopMemory + stopSettle)))
+	jogs := h.m.Jogs()
+	if !button.Press("$J -c X-1 F1000") {
+		t.Fatal("the press after the taps was not sent")
+	}
+	tick := time.NewTicker(clientPoll)
+	defer tick.Stop()
+	for start := time.Now(); time.Since(start) < jogHold; <-tick.C {
+		button.Poll()
+	}
+	if n := h.m.Jogs() - jogs; n != 1 {
+		t.Fatalf("the press started %d jogs, want 1", n)
+	}
+	button.Release()
+	h.waitFor(t, "^Y for the press", button.IsCleared)
+	if how, _ := h.m.LastJogEnd(); how != "stop" {
+		t.Fatalf("the press ended by %q, want the stop byte", how)
+	}
+}
+
+// askVersion is the start of a controller's connect sequence. Its answer
+// also means the A2 hold after the gateway's port open has ended, which a
+// continuous jog would otherwise spend its 400 ms queue limit in.
+func askVersion(t *testing.T, c *itest.Client) {
+	t.Helper()
+	c.Send(a2("version"))
+	c.Expect(t, textPrefix("version = "), eventually)
+}
+
+func isDownloadB0(f frame.Frame) bool {
+	return f.Type == frame.TypeFileStart && strings.HasPrefix(string(f.Payload), "download ")
 }
