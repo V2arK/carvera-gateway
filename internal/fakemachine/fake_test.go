@@ -614,6 +614,41 @@ func TestFakeLimitWhilePlayingAbortsJob(t *testing.T) {
 	}
 }
 
+func TestFakeHaltWhilePlayingAbortsJob(t *testing.T) {
+	// Each firmware's own order: stock runs ON_HALT, which aborts the job,
+	// before it prints the halt text (FW/.../SerialConsole.cpp:349-357,
+	// FW/.../Player.cpp:104-111); CFW prints first
+	// (22/.../SerialConsole.cpp:243-254, 22/.../Player.cpp:144-150,777-781).
+	want := map[Firmware][]string{
+		Stock108:     {"Aborted by halt\n", "ALARM: Abort during cycle\r\n"},
+		Community220: {"ERROR: Abort during cycle\r\n", "Aborted by halt\n"},
+	}
+	for _, fw := range firmwares {
+		t.Run(fw.name, func(t *testing.T) {
+			m, h := newMachine(t, Options{Firmware: fw.fw})
+			m.StartJob("/sd/gcodes/a.nc")
+			h.rt(0x18)
+			for _, text := range want[fw.fw] {
+				h.expect(frame.TypeText, text)
+			}
+			h.expectSilence()
+		})
+	}
+}
+
+func TestFakeStockHaltEndsHold(t *testing.T) {
+	m, h := newMachine(t, Options{RealisticRx: true})
+	m.HoldConsole(time.Hour)
+	h.rt(0x18)
+	h.expect(frame.TypeText, "ALARM: Abort during cycle\r\n")
+	start := time.Now()
+	h.cmd("version")
+	h.expect(frame.TypeText, "version = 1.0.8\n")
+	if el := time.Since(start); el > quickReply {
+		t.Fatalf("line after the halt ran after %v, want within %v", el, quickReply)
+	}
+}
+
 func TestFakeStockAlreadySuspended(t *testing.T) {
 	m, h := newMachine(t, Options{})
 	m.StartJob("/sd/gcodes/a.nc")

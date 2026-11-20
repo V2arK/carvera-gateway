@@ -288,8 +288,6 @@ func (m *Machine) release() {
 // 22/.../Player.cpp:144-160): a playing job is aborted with `Aborted by
 // halt`, and on CFW a drain left waiting prints `Suspend cleared`. Stock's
 // job is still playing during its abort drain (FW/.../Player.cpp:506-525).
-// A plain stock 0x18 while a job plays prints nothing here: the fake has not
-// modelled that case and the stock wire record depends on it.
 func (m *Machine) playerOnHalt(isLimit bool, before string) {
 	cfw := m.isCFW()
 	if cfw {
@@ -300,7 +298,7 @@ func (m *Machine) playerOnHalt(isLimit bool, before string) {
 	isStockPlaying := m.isPlaying || before == "Run" || before == "Pause"
 	var text string
 	switch {
-	case cfw && m.isPlaying, !cfw && (isDraining || (isLimit && isStockPlaying)):
+	case cfw && m.isPlaying, !cfw && (isDraining || m.isPlaying || (isLimit && isStockPlaying)):
 		m.isPlaying = false
 		m.hasLastProgress = cfw
 		text = "Aborted by halt\n"
@@ -317,8 +315,9 @@ func (m *Machine) playerOnHalt(isLimit bool, before string) {
 // haltSteps ends the steps a halt ends: drains and a continuous jog print
 // their halt texts after the player's (FW/.../Player.cpp:519-523,
 // 22/.../Player.cpp:777-781,1328-1330, 22/.../SimpleShell.cpp:2955,3016);
-// dwells and holds just return. A halted scripted line's frames are dropped:
-// whether the firmware still answers the line is not verified.
+// dwells and holds (HoldConsole, on both firmwares) just return. A halted
+// scripted line's frames are dropped: whether the firmware still answers the
+// line is not verified.
 func (m *Machine) haltSteps() {
 	isStopped := false
 	if s := m.step; s != nil {
@@ -339,10 +338,10 @@ func (m *Machine) haltSteps() {
 		}
 		isStopped = m.step == nil
 	}
+	m.mu.Lock()
+	m.holdUntil = time.Time{}
+	m.mu.Unlock()
 	if m.isCFW() {
-		m.mu.Lock()
-		m.holdUntil = time.Time{}
-		m.mu.Unlock()
 		isStopped = true
 	}
 	if isStopped {
