@@ -814,3 +814,32 @@ func TestConfigForgetOnLzUpload(t *testing.T) {
 		t.Fatal("copy kept after a config.txt.lz upload")
 	}
 }
+
+func TestUploadRefusedDuringJob(t *testing.T) {
+	isUploadB0 := func(f frame.Frame) bool {
+		return f.Type == frame.TypeFileStart && strings.HasPrefix(string(f.Payload), "upload ")
+	}
+	for _, fw := range []struct {
+		name string
+		fw   fakemachine.Firmware
+	}{{"stock", fakemachine.Stock108}, {"cfw", fakemachine.Community220}} {
+		for name, setJob := range map[string]func(m *fakemachine.Machine){
+			"job":   func(m *fakemachine.Machine) { m.StartJob(jobPath) },
+			"Pause": func(m *fakemachine.Machine) { m.SetState("Pause") },
+		} {
+			t.Run(fw.name+"/"+name, func(t *testing.T) {
+				h := newHarness(t, fakemachine.Options{Firmware: fw.fw})
+				c := h.dial()
+				setJob(h.m)
+				h.waitFor("job status", func() bool { return h.cache.State() != "Idle" })
+				if err := c.Upload("/sd/gcodes/r.nc", []byte("G0X0\n")); !errors.Is(err, itest.ErrCancelled) {
+					t.Fatalf("Upload during a job = %v, want refused with B5", err)
+				}
+				c.Expect(t, textPrefix("error: Machine is busy."), eventually)
+				if n := h.received(isUploadB0); n != 0 {
+					t.Fatalf("machine got %d upload B0, want none", n)
+				}
+			})
+		}
+	}
+}

@@ -3,6 +3,7 @@ package machine
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/V2arK/carvera-gateway/internal/frame"
@@ -44,6 +45,10 @@ type Session struct {
 	// known to end within seconds (a config.txt download the gateway may
 	// finish on its own), so lines queue behind it instead of being refused.
 	isQueueAllowed bool
+	// isCompleted is set, on the Run goroutine, once the machine sent B4:
+	// the transfer ended with the B4 exchange, which starts no input
+	// blackout.
+	isCompleted bool
 }
 
 type openReq struct {
@@ -156,6 +161,9 @@ func (l *Link) endSession() {
 	l.session = nil
 	l.holding.Store(false)
 	l.sessionEnded = time.Now()
+	if !s.isCompleted {
+		l.startBlackout(l.sessionEnded)
+	}
 	l.diagSessionEnded()
 	l.failSessionWrites()
 	if !s.isEnded {
@@ -172,6 +180,9 @@ func (l *Link) routeSession(f frame.Frame, wire []byte) {
 	case f.Type == frame.TypeText && !proto.IsBroadcastText(f.Payload), isTransferFrame(f.Type):
 		if f.Type == frame.TypeFileEnd || f.Type == frame.TypeFileCancel {
 			l.session.isMachineDone = true
+		}
+		if f.Type == frame.TypeFileEnd {
+			l.session.isCompleted = true
 		}
 		select {
 		case l.session.in <- f:
@@ -250,4 +261,97 @@ func (s *Session) Close(cancelMachine bool) {
 		}
 		s.l.endSession()
 	})
+}
+
+// Input-blackout hold (docs/design.md "Community Firmware support", rule 5).
+// After a transfer that ends without success Community Firmware drops every
+// received byte for 1 s (22/modules/communication/SerialConsole.cpp:124-126;
+// 22/modules/utils/player/Player.cpp:1654-1656,2024-2026,2152-2154,2441-2443),
+// and on its error paths prints the closing text right after
+// (Player.cpp:2024-2027,2441-2444). A2 lines, priority lines and B0 grants
+// wait for that text or for InputBlackout; A1 bytes are never held.
+
+const (
+	// closingTextAfter is how long after the session end any text counts as
+	// the closing text: text printed from the idle loop during the blackout
+	// comes earlier.
+	closingTextAfter = 900 * time.Millisecond
+	// blackoutBusyText is printed by a download refused busy before its
+	// blackout (Player.cpp:2140-2154), so the blackout counts from it.
+	blackoutBusyText = "error: Machine is busy."
+	// closingErrorPrefix starts the firmware's error closing texts; the
+	// mid-transfer retry texts (Player.cpp:1901-1910) end in retrySuffix and
+	// do not close the transfer.
+	closingErrorPrefix = "Error:"
+	retrySuffix        = "retry..."
+	blackoutHoldReason = "the machine reads input again"
+)
+
+// closingTexts are what the firmware prints after its blackout
+// (Player.cpp:1733,1823,1996,2024-2027,2441-2444); `Error: too many retry
+// error!` (:1811) is one of the Error: texts.
+var closingTexts = []string{
+	"Info: Upload canceled by Controller!",
+	"Info: Upload canceled by remote!",
+	"Info: Download canceled by Controller!",
+	"Info: Machine receive file too many retry error!",
+}
+
+// blackoutHold is the input-blackout hold, owned by the Run goroutine.
+type blackoutHold struct {
+	// from is when the session ended or the opening B5 was written.
+	from time.Time
+	// until is when the hold ends if no closing text comes first.
+	until time.Time
+	// isOpen is cleared by the closing text.
+	isOpen bool
+	// replay holds the `!`, `~` and 0x19 written while the hold ran, in
+	// order, to be written again when it ends (gate.go replayRealtime).
+	replay []replayByte
+}
+
+// replayByte is a realtime byte written during the hold and its sender.
+type replayByte struct {
+	b      byte
+	origin Origin
+}
+
+// startBlackout starts the hold at the end of a session that did not end
+// with the B4 exchange, or at the B5 written at a port open.
+func (l *Link) startBlackout(at time.Time) {
+	l.blackout.from = at
+	l.blackout.until = at.Add(l.cfg.InputBlackout)
+	l.blackout.isOpen = true
+}
+
+// isBlackoutHeld reports whether the hold applies now: on Community
+// Firmware and while the kind is unknown; stock declares the blackout but
+// never uses it.
+func (l *Link) isBlackoutHeld(now time.Time) bool {
+	return l.firmware != proto.FirmwareStock && l.blackout.isOpen && now.Before(l.blackout.until)
+}
+
+// noteBlackoutText ends the hold on the closing text, and restarts it from
+// the busy text the firmware prints before a download's blackout.
+func (l *Link) noteBlackoutText(payload []byte, now time.Time) {
+	if !l.blackout.isOpen || !now.Before(l.blackout.until) {
+		return
+	}
+	text := strings.TrimSpace(string(payload))
+	switch {
+	case strings.HasPrefix(text, blackoutBusyText):
+		l.blackout.until = now.Add(l.cfg.InputBlackout)
+	case isClosingText(text), now.Sub(l.blackout.from) >= closingTextAfter:
+		l.blackout.isOpen = false
+		l.log.Debug("input blackout over: closing text", "text", text)
+	}
+}
+
+func isClosingText(text string) bool {
+	for _, c := range closingTexts {
+		if strings.HasPrefix(text, c) {
+			return true
+		}
+	}
+	return strings.HasPrefix(text, closingErrorPrefix) && !strings.HasSuffix(text, retrySuffix)
 }

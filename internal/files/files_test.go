@@ -125,6 +125,7 @@ type harness struct {
 	config  *ConfigCopy
 	uploads *UploadCopies
 	sink    *recSink
+	cache   *status.Cache
 	// toMachine and fromMachine log what crossed the port, including
 	// frames the fake then discarded.
 	toMachine, fromMachine *frameLog
@@ -146,6 +147,7 @@ func newHarness(t *testing.T, opts fakemachine.Options) *harness {
 	}
 	log := slog.New(slog.DiscardHandler)
 	cache := &status.Cache{}
+	h.cache = cache
 	h.link = machine.New(open, cfg, cache, h.sink, log)
 	h.config = NewConfigCopy(t.TempDir(), log)
 	h.uploads = NewUploadCopies(t.TempDir(), log)
@@ -960,5 +962,26 @@ func TestConfigDownloadRefusedSilently(t *testing.T) {
 	}
 	if h.sink.deliveredText(1, "error: Machine is busy.") {
 		t.Fatal("the machine's busy text reached the client")
+	}
+}
+
+func TestUploadRefusedWhileJobMayBeActive(t *testing.T) {
+	for _, state := range []string{"Run", "Pause", "Alarm"} {
+		t.Run(state, func(t *testing.T) {
+			h := newHarness(t, fakemachine.Options{})
+			h.m.SetState(state)
+			h.waitFor(eventually, state+" status", func() bool { return h.cache.State() == state })
+			c := newUploadClient(testData(100), 8192)
+			isStarted, err := h.relay.Upload(context.Background(), 1, c, uploadB0(uploadPath))
+			if err != nil || isStarted {
+				t.Fatalf("Upload = %v, %v; want refused in protocol", isStarted, err)
+			}
+			if c.gotType(frame.TypeFileCancel) != 1 || !c.gotText("error: Machine is busy.") {
+				t.Fatalf("client got %v, want B5 and the busy text", c.frames())
+			}
+			if n := h.toMachine.count(isType(frame.TypeFileStart)); n != 0 {
+				t.Fatalf("machine got %d B0, want none", n)
+			}
+		})
 	}
 }

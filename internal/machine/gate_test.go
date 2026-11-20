@@ -10,6 +10,7 @@ import (
 
 	"github.com/V2arK/carvera-gateway/internal/fakemachine"
 	"github.com/V2arK/carvera-gateway/internal/frame"
+	"github.com/V2arK/carvera-gateway/internal/proto"
 )
 
 // Gate timings from docs/design.md "Serial writes", stated here so the tests
@@ -522,4 +523,213 @@ func TestLinesNotStarvedByKeepaliveStream(t *testing.T) {
 		t.Fatalf("version got %d replies, want 1", n)
 	}
 	checkOneUnconsumed(t, h)
+}
+
+// Tests for the input-blackout hold (docs/design.md "Community Firmware
+// support", rule 5).
+
+const (
+	// fakeBlackout is the fake's input blackout, the firmware's 1 s.
+	fakeBlackout = time.Second
+	// cancelSDDelay is the time the fake spends deleting a cancelled
+	// upload's files before its blackout.
+	cancelSDDelay = 300 * time.Millisecond
+	// realtimeWithin bounds an A1 byte the hold must not delay: the gate's
+	// out-of-band wait for a pending status reply plus pacing.
+	realtimeWithin = designOOBWaitMax + 3*gateSlack
+)
+
+// designBlackout runs the link with the design's InputBlackout.
+func designBlackout(c *Config) { c.InputBlackout = DefaultConfig().InputBlackout }
+
+// refusedDownload makes the CFW fake refuse a download as busy, which
+// starts its input blackout, and returns when the session ended.
+func refusedDownload(h *harness) time.Time {
+	h.t.Helper()
+	s := h.openWhenFree(1)
+	if err := s.Send(frame.Frame{Type: frame.TypeFileStart, Payload: []byte("download /sd/gcodes/a.nc\n")}); err != nil {
+		h.t.Fatalf("Send B0: %v", err)
+	}
+	f, err := s.Recv(eventually)
+	if err != nil || f.Type != frame.TypeFileCancel {
+		h.t.Fatalf("Recv after B0: %x %v, want the machine's B5", f.Type, err)
+	}
+	s.Close(false)
+	return time.Now()
+}
+
+// pressAfter sends realtime byte b d after at and returns when it did.
+func (h *harness) pressAfter(at time.Time, d time.Duration, b byte) time.Time {
+	time.Sleep(time.Until(at.Add(d)))
+	pressed := time.Now()
+	h.link.Realtime(testOrigin, b)
+	return pressed
+}
+
+// checkWrittenWithin fails unless the n-th write of b followed from within d.
+func checkWrittenWithin(t *testing.T, h *harness, b byte, n int, from time.Time, d time.Duration) time.Time {
+	t.Helper()
+	h.waitFor(eventually, fmt.Sprintf("write %d of %#x", n+1, b), func() bool { return h.wire.count(isA1(b)) > n })
+	at, _ := h.writeTime(isA1(b), n)
+	if at.Sub(from) > d {
+		t.Fatalf("%#x written %v after %v, want within %v", b, at.Sub(from), from, d)
+	}
+	return at
+}
+
+func TestAbortDuringUploadReachesCFW(t *testing.T) {
+	// InputBlackout outlasts the fake's SD delay and blackout, so only the
+	// closing text can end the hold.
+	h := newHarness(t, cfwOptions(fakemachine.Options{Blackout: fakeBlackout, CancelSDDelay: cancelSDDelay, RetryIdle: time.Minute}),
+		func(c *Config) { c.InputBlackout = 2 * time.Second })
+	h.waitKind(proto.FirmwareCommunity)
+	s := h.openWhenFree(1)
+	if err := s.Send(frame.Frame{Type: frame.TypeFileStart, Payload: []byte("upload /sd/gcodes/a.nc\n")}); err != nil {
+		t.Fatalf("Send B0: %v", err)
+	}
+	h.link.Priority(Origin{Client: 2}, "abort")
+	h.waitFor(eventually, "session cancelled", func() bool { return h.wire.count(isCancel) == 2 })
+	h.waitFor(eventually, "closing text", func() bool { return h.sink.count(textIs("Info: Upload canceled by Controller!")) == 1 })
+	closing := h.firstAt(textIs("Info: Upload canceled by Controller!"), "closing text")
+	h.waitFor(eventually, "abort confirmed", func() bool { return h.sink.count(broadcastText("Not currently playing")) == 1 })
+	at, _ := h.wroteAt(isA2("abort"))
+	if at.Before(closing) {
+		t.Fatalf("abort written %v before the closing text", closing.Sub(at))
+	}
+	if n := h.wire.count(isA2("abort")); n != 1 {
+		t.Fatalf("link wrote abort %d times, want 1", n)
+	}
+}
+
+func TestHaltDuringBlackoutRepeatsUntilConfirmed(t *testing.T) {
+	h := newJobHarness(t, bothFirmwares[1], fakemachine.Options{Blackout: fakeBlackout}, designBlackout)
+	ended := refusedDownload(h)
+	pressed := h.pressAfter(ended, 100*time.Millisecond, haltByte)
+	first := checkWrittenWithin(t, h, haltByte, 0, pressed, realtimeWithin)
+	confirmed := h.waitHaltConfirmed()
+	if !slices.Contains(h.m.DroppedA1(), haltByte) {
+		t.Fatalf("fake dropped %q, want the first 0x18", h.m.DroppedA1())
+	}
+	// A tick skips while its 0x18 still waits out an unanswered `?` (the
+	// blackout drops those too), and each second's tick writes B5 first.
+	at := h.writeTimes(isA1(haltByte))
+	for i := 1; i < len(at); i++ {
+		if gap := at[i].Sub(at[i-1]); gap > 2*haltResend+designOOBWaitMax+gateSlack {
+			t.Fatalf("0x18 re-sent %v after the previous one, want every %v", gap, haltResend)
+		}
+	}
+	// The fake reads again fakeBlackout after its B5, which went out just
+	// before the session ended.
+	if d := confirmed.Sub(ended.Add(fakeBlackout)); d > haltResend+haltConfirmWithin {
+		t.Fatalf("halt confirmed %v after the blackout, want on the first re-send after it", d)
+	}
+	if confirmed.Sub(first) < fakeBlackout-200*time.Millisecond {
+		t.Fatalf("halt confirmed %v after the first 0x18, inside the blackout", confirmed.Sub(first))
+	}
+}
+
+func TestFeedHoldDuringBlackoutRepeatedAtEnd(t *testing.T) {
+	h := newJobHarness(t, bothFirmwares[1], fakemachine.Options{Blackout: fakeBlackout}, designBlackout)
+	ended := refusedDownload(h)
+	pressed := h.pressAfter(ended, 100*time.Millisecond, feedHold)
+	checkWrittenWithin(t, h, feedHold, 0, pressed, realtimeWithin)
+	again := checkWrittenWithin(t, h, feedHold, 1, ended, DefaultConfig().InputBlackout+writtenAtOnce)
+	if again.Before(ended.Add(fakeBlackout)) {
+		t.Fatalf("feed hold written again %v after the session, inside the blackout", again.Sub(ended))
+	}
+	if !slices.Contains(h.m.DroppedA1(), feedHold) {
+		t.Fatalf("fake dropped %q, want the first feed hold", h.m.DroppedA1())
+	}
+	h.waitFor(eventually, "fake in Hold", func() bool { return h.m.State() == "Hold" })
+}
+
+func TestRealtimeReplayKeepsOrder(t *testing.T) {
+	t.Run("transfer", func(t *testing.T) {
+		h := newJobHarness(t, bothFirmwares[1], fakemachine.Options{Blackout: fakeBlackout}, designBlackout)
+		ended := refusedDownload(h)
+		for _, b := range []byte{feedHold, cycleStart, feedHold} {
+			h.pressAfter(time.Now(), 30*time.Millisecond, b)
+		}
+		h.waitFor(eventually, "fake in Hold", func() bool { return h.m.State() == "Hold" })
+		time.Sleep(time.Until(ended.Add(DefaultConfig().InputBlackout)) + silence)
+		if n := h.wire.count(isA1(feedHold)); n != 3 {
+			t.Fatalf("link wrote ! %d times, want 2 and one repeat", n)
+		}
+		if n := h.wire.count(isA1(cycleStart)); n != 1 {
+			t.Fatalf("link wrote ~ %d times, want 1: a later ! supersedes it", n)
+		}
+	})
+	t.Run("port open", func(t *testing.T) {
+		h := newHarness(t, cfwOptions(fakemachine.Options{}), designBlackout)
+		opened, _ := h.wroteAt(isCancel)
+		h.m.StartJob(testJobPath)
+		h.link.Realtime(testOrigin, feedHold)
+		h.link.Realtime(testOrigin, cycleStart)
+		h.waitFor(eventually, "~ repeated", func() bool { return h.wire.count(isA1(cycleStart)) == 2 })
+		if at, _ := h.writeTime(isA1(cycleStart), 1); at.Before(opened.Add(DefaultConfig().InputBlackout)) {
+			t.Fatalf("~ repeated %v after the port opened, inside the hold", at.Sub(opened))
+		}
+		time.Sleep(silence)
+		if n := h.wire.count(isA1(feedHold)); n != 1 {
+			t.Fatalf("link wrote ! %d times, want 1: the later ~ supersedes it", n)
+		}
+		if s := h.m.State(); s == "Hold" {
+			t.Fatalf("fake in %s, want it running", s)
+		}
+	})
+}
+
+func TestRetryTextDoesNotEndHold(t *testing.T) {
+	h := newHarness(t, cfwOptions(fakemachine.Options{Blackout: fakeBlackout, RetryIdle: time.Minute}),
+		func(c *Config) { c.InputBlackout = 2 * time.Second })
+	h.waitKind(proto.FirmwareCommunity)
+	s := h.openWhenFree(1)
+	if err := s.Send(frame.Frame{Type: frame.TypeFileStart, Payload: []byte("upload /sd/gcodes/a.nc\n")}); err != nil {
+		t.Fatalf("Send B0: %v", err)
+	}
+	s.Close(true)
+	h.waitFor(eventually, "client B5", func() bool { return h.wire.count(isCancel) == 2 })
+	h.m.Emit(frame.Text("Error: Wrong data len:5!,retry...\r\n"))
+	move := h.link.Submit(2, "G0 X1")
+	h.waitFor(eventually, "closing text", func() bool { return h.sink.count(textIs("Info: Upload canceled by Controller!")) == 1 })
+	closing := h.firstAt(textIs("Info: Upload canceled by Controller!"), "closing text")
+	h.waitClosed(move, eventually, "G0 X1")
+	if at, _ := h.wroteAt(isA2("G0 X1")); at.Before(closing) {
+		t.Fatalf("G0 X1 written %v before the closing text", closing.Sub(at))
+	}
+}
+
+func TestHaltRightAfterPortOpen(t *testing.T) {
+	for _, fw := range bothFirmwares {
+		t.Run(fw.name, func(t *testing.T) {
+			h := newHarness(t, fakemachine.Options{Firmware: fw.fw}, designBlackout)
+			opened, _ := h.wroteAt(isCancel)
+			pressed := h.pressAfter(opened, 100*time.Millisecond, haltByte)
+			checkWrittenWithin(t, h, haltByte, 0, pressed, cancelGap+realtimeWithin)
+		})
+	}
+}
+
+func TestPortOpenHoldsLinesWhileKindUnknown(t *testing.T) {
+	inputBlackout := DefaultConfig().InputBlackout
+	t.Run("cfw", func(t *testing.T) {
+		h := newHarness(t, cfwOptions(fakemachine.Options{}), designBlackout)
+		opened, _ := h.wroteAt(isCancel)
+		h.waitClosed(h.link.Submit(1, "G0 X1"), eventually, "G0 X1")
+		if at, _ := h.wroteAt(isA2("G0 X1")); at.Sub(opened) < inputBlackout {
+			t.Fatalf("first A2 written %v after the opening B5, want at least %v", at.Sub(opened), inputBlackout)
+		}
+	})
+	t.Run("stock", func(t *testing.T) {
+		// Stock never drops input after a B5, so the hold ends when the kind
+		// is known.
+		h := newHarness(t, fakemachine.Options{}, designBlackout)
+		opened, _ := h.wroteAt(isCancel)
+		h.waitClosed(h.link.Submit(1, "G0 X1"), eventually, "G0 X1")
+		statuses := h.statusTimes()
+		at, _ := h.wroteAt(isA2("G0 X1"))
+		if len(statuses) < 2 || at.Before(statuses[1]) || at.Sub(opened) >= inputBlackout {
+			t.Fatalf("first A2 written %v after the opening B5 (statuses %v), want after the kind and before %v", at.Sub(opened), statuses, inputBlackout)
+		}
+	})
 }

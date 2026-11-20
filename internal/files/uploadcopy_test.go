@@ -3,6 +3,7 @@ package files
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/V2arK/carvera-gateway/internal/fakemachine"
 	"github.com/V2arK/carvera-gateway/internal/frame"
 )
 
@@ -410,5 +412,25 @@ func TestUploadCopyWriteFailureRemovesTempFile(t *testing.T) {
 	w.write(3, data[16384:])
 	if w.complete() {
 		t.Fatal("writer complete after a failed write")
+	}
+}
+
+func TestUploadCopyKeptWhenSuccessTextHasNewline(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Firmware: fakemachine.Community220})
+	data := testData(1000)
+	// The B0 ends in `\n`, which Community Firmware echoes in its success
+	// text before the `.`.
+	if err := h.upload(newUploadClient(data, 8192), 1); err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	waitKept(t, h.uploads, uploadPath)
+	h.m.StartJob(uploadPath)
+	h.waitFor(eventually, "Run status", func() bool { return h.cache.State() == "Run" })
+	cl := newDownloadClient()
+	if _, err := h.relay.Download(context.Background(), 2, cl, downloadB0(uploadPath)); !errors.Is(err, ErrRefused) {
+		t.Fatalf("Download during the job = %v, want ErrRefused", err)
+	}
+	if served := serveCopy(t, h.uploads, uploadPath); !bytes.Equal(served.file, data) {
+		t.Fatalf("served %d bytes, want the %d uploaded", len(served.file), len(data))
 	}
 }

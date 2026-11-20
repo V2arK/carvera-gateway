@@ -9,6 +9,7 @@ import (
 
 	"github.com/V2arK/carvera-gateway/internal/fakemachine"
 	"github.com/V2arK/carvera-gateway/internal/frame"
+	"github.com/V2arK/carvera-gateway/internal/proto"
 )
 
 // Tests for what the gate holds back after out-of-band frames, lost status
@@ -141,4 +142,182 @@ func TestOpenBusyWhilePriorityResendPending(t *testing.T) {
 		t.Fatalf("Open after the re-send loop ended: %v", err)
 	}
 	s.Close(false)
+}
+
+// Tests for the Community Firmware holds: a drain in Wait, a blocking line
+// in flight, and what is never held (docs/design.md "Community Firmware
+// support", "Holds").
+
+const (
+	// testDrain is how long the fake's abort or suspend drain lasts.
+	testDrain = 2 * time.Second
+	// writtenAtOnce bounds a line the gate must not hold: a poll may be
+	// pending ahead of it.
+	writtenAtOnce = 300 * time.Millisecond
+)
+
+// writeUntracked writes text as an A2 the link does not know of, as an
+// abort sent before a gateway restart would be.
+func (h *harness) writeUntracked(text string) {
+	h.t.Helper()
+	h.link.do(func() {
+		if _, err := h.link.conn.port.Write(frame.Encode(frame.Frame{Type: frame.TypeCtrlMulti, Payload: []byte(text)})); err != nil {
+			h.t.Errorf("write %q: %v", text, err)
+		}
+	})
+}
+
+// waitLeftState waits until the fake no longer reports state and returns
+// when it saw that.
+func (h *harness) waitLeftState(state string) time.Time {
+	h.t.Helper()
+	h.waitFor(eventually, "fake leaves "+state, func() bool { return h.m.State() != state })
+	return time.Now()
+}
+
+func TestCFWHoldsLinesInWait(t *testing.T) {
+	h := newJobHarness(t, bothFirmwares[1], fakemachine.Options{AbortDrain: testDrain})
+	h.writeUntracked("abort")
+	h.waitState(waitState)
+	move := h.link.Submit(1, "G0 X1")
+	h.link.Priority(Origin{Client: 2}, "resume")
+	h.waitFor(100*time.Millisecond, "queued reply", func() bool {
+		return h.sink.count(deliveredText(2, "resume queued until the machine leaves Wait")) == 1
+	})
+	left := h.waitLeftState(waitState)
+	h.waitClosed(move, eventually, "G0 X1")
+	h.waitFor(eventually, "resume written", func() bool { return h.wire.count(isA2("resume")) == 1 })
+	for _, text := range []string{"G0 X1", "resume"} {
+		if at, _ := h.wroteAt(isA2(text)); at.Before(left) {
+			t.Fatalf("%s written %v before the fake left Wait", text, left.Sub(at))
+		}
+	}
+	if f := h.m.Freezes(); len(f) != 0 {
+		t.Fatalf("freezes %+v, want none", f)
+	}
+}
+
+func TestHeldPriorityNotWrittenIntoSuspendDrain(t *testing.T) {
+	h := newJobHarness(t, bothFirmwares[1], fakemachine.Options{AbortDrain: testDrain})
+	h.link.Priority(Origin{Client: 2}, "suspend")
+	h.link.Priority(Origin{Client: 3}, "resume")
+	h.waitFor(100*time.Millisecond, "resume queued", func() bool { return h.sink.count(deliveredText(3, "resume queued until")) == 1 })
+	// The suspend's reply comes before its drain shows in status.
+	h.waitFor(eventually, "suspend reply", func() bool { return h.sink.count(broadcastText("Suspending")) == 1 })
+	left := h.waitLeftState(waitState)
+	h.waitFor(eventually, "resume reply", func() bool { return h.sink.count(broadcastText("Playing file resumed")) == 1 })
+	if at, _ := h.wroteAt(isA2("resume")); at.Before(left) {
+		t.Fatalf("resume written %v before the suspend drain ended", left.Sub(at))
+	}
+	if f := h.m.Freezes(); len(f) != 0 {
+		t.Fatalf("freezes %+v, want none", f)
+	}
+}
+
+func TestCFWHoldsPriorityBehindBlockingLine(t *testing.T) {
+	h := newHarness(t, cfwOptions(fakemachine.Options{Script: map[string]fakemachine.Reply{"$H": okReply(testDrain)}}))
+	h.waitKind(proto.FirmwareCommunity)
+	homing := h.link.Submit(1, "$H")
+	h.waitFor(eventually, "$H at the fake", func() bool { return h.received(isA2("$H")) == 1 })
+	h.link.Priority(Origin{Client: 2}, "suspend")
+	homed := h.closedAt(homing, eventually, "$H")
+	h.waitFor(eventually, "suspend written", func() bool { return h.wire.count(isA2("suspend")) == 1 })
+	if at, _ := h.wroteAt(isA2("suspend")); at.Before(homed.Add(-gateSlack)) {
+		t.Fatalf("suspend written %v before $H ended", homed.Sub(at))
+	}
+	if f := h.m.Freezes(); len(f) != 0 {
+		t.Fatalf("freezes %+v, want none", f)
+	}
+}
+
+// lineWrittenAtOnce submits text and fails unless the link writes it
+// within writtenAtOnce; on stock it may carry the end marker.
+func lineWrittenAtOnce(t *testing.T, h *harness, text string) <-chan struct{} {
+	t.Helper()
+	isLine := func(f frame.Frame) bool { return isA2(text)(f) || hasA2Prefix(text+"\n")(f) }
+	n := h.wire.count(isLine)
+	sent := time.Now()
+	done := h.link.Submit(1, text)
+	h.waitFor(eventually, text+" written", func() bool { return h.wire.count(isLine) > n })
+	if at, _ := h.writeTime(isLine, n); at.Sub(sent) > writtenAtOnce {
+		t.Fatalf("%s written %v after it was sent, want within %v", text, at.Sub(sent), writtenAtOnce)
+	}
+	return done
+}
+
+func TestLimitRecoveryThroughGateway(t *testing.T) {
+	for _, fw := range bothFirmwares {
+		t.Run(fw.name, func(t *testing.T) {
+			h := newHarness(t, fakemachine.Options{Firmware: fw.fw})
+			h.waitKind(fw.kind)
+			trip := func() {
+				t.Helper()
+				h.m.TripLimit('X')
+				h.waitState(alarmState)
+				h.waitClosed(h.link.Submit(1, "$X"), eventually, "$X")
+				h.waitState("Home")
+			}
+			trip()
+			h.waitClosed(lineWrittenAtOnce(t, h, "$J X-1 F100"), eventually, "$J")
+			h.waitState(idleState)
+			trip()
+			replies := h.sink.count(deliveredText(1, "ok"))
+			h.waitClosed(lineWrittenAtOnce(t, h, "$H"), eventually, "$H")
+			if n := h.sink.count(deliveredText(1, "ok")); n != replies+1 {
+				t.Fatalf("$H got %d ok replies, want 1", n-replies)
+			}
+			h.waitState(idleState)
+			trip()
+			h.waitClosed(h.link.Submit(2, "$J -c X-1"), eventually, "$J -c")
+			wantBusyThenJogEnd(t, h, 2)
+			if n := h.wire.count(isA2("$J -c X-1")); n != 0 {
+				t.Fatalf("link wrote $J -c %d times while Home, want 0", n)
+			}
+		})
+	}
+}
+
+func TestCFWDoesNotHoldInTool(t *testing.T) {
+	h := newHarness(t, cfwOptions(fakemachine.Options{}))
+	h.waitKind(proto.FirmwareCommunity)
+	h.m.SetState("Tool")
+	h.waitState("Tool")
+	h.waitClosed(lineWrittenAtOnce(t, h, "M490.2"), eventually, "M490.2")
+}
+
+func TestStockDoesNotHoldInWait(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	h.waitKind(proto.FirmwareStock)
+	h.m.SetState(waitState)
+	h.waitState(waitState)
+	h.waitClosed(lineWrittenAtOnce(t, h, "G0 X1"), eventually, "G0 X1")
+}
+
+func TestHeldLineRefusedAfterQueueLimit(t *testing.T) {
+	const waitFor = 12 * time.Second
+	queueLimit := DefaultConfig().QueueMaxWait
+	h := newHarness(t, cfwOptions(fakemachine.Options{}))
+	h.waitKind(proto.FirmwareCommunity)
+	h.m.SetState(waitState)
+	h.waitState(waitState)
+	sent := time.Now()
+	move := h.link.Submit(1, "G0 X1")
+	h.link.Priority(Origin{Client: 2}, "resume")
+	h.waitClosed(move, queueLimit+time.Second, "G0 X1")
+	h.waitFor(time.Second, "resume refused", func() bool { return h.sink.count(deliveredText(2, BusyText)) == 1 })
+	for _, c := range []uint64{1, 2} {
+		at := h.firstAt(deliveredText(c, BusyText), "busy reply")
+		if d := at.Sub(sent); d < queueLimit || d > queueLimit+writtenAtOnce {
+			t.Fatalf("client %d refused %v after sending, want %v", c, d, queueLimit)
+		}
+	}
+	time.Sleep(time.Until(sent.Add(waitFor)))
+	h.m.SetState(idleState)
+	h.waitState(idleState)
+	time.Sleep(silence)
+	for _, text := range []string{"G0 X1", "resume"} {
+		if n := h.wire.count(isA2(text)); n != 0 {
+			t.Fatalf("link wrote %s %d times, want 0", text, n)
+		}
+	}
 }

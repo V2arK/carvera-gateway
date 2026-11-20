@@ -100,6 +100,12 @@ type Config struct {
 	// refuses that client's next continuous jog: a quick tap's release can
 	// reach the link before its own press.
 	JogStopMemory time.Duration
+	// InputBlackout is how long A2 lines, priority lines and B0 grants wait
+	// after a transfer that ended without success, and after the B5 at each
+	// port open, unless the firmware's closing text comes first: Community
+	// Firmware then drops every received byte for 1 s
+	// (22/modules/communication/SerialConsole.cpp:124-126).
+	InputBlackout time.Duration
 }
 
 // DefaultConfig returns the timings from the design.
@@ -122,6 +128,7 @@ func DefaultConfig() Config {
 		CatQuiet:           300 * time.Millisecond,
 		JogQueueMax:        400 * time.Millisecond,
 		JogStopMemory:      time.Second,
+		InputBlackout:      1200 * time.Millisecond,
 	}
 }
 
@@ -231,6 +238,12 @@ type Link struct {
 	// nothing about a line written after its `?`.
 	lastLineSeq   uint64
 	lastStatusSeq uint64
+	// drainSeq is the write sequence of the last abort or suspend: until a
+	// status answers a `?` written after it, a drain it started may not show
+	// yet (gate.go isDrainHeld).
+	drainSeq uint64
+	// blackout is the input-blackout hold (session.go).
+	blackout blackoutHold
 }
 
 // conn is one opened port and its reader goroutine.
@@ -394,6 +407,9 @@ func (l *Link) tryOpen() {
 		return
 	}
 	l.lastOOB = time.Now()
+	// The kind is unknown now, and a firmware that was in a transfer drops
+	// input for 1 s after this B5 on Community Firmware.
+	l.startBlackout(l.lastOOB)
 	l.up.Store(true)
 	l.diagLinkOpened()
 	l.log.Info("machine link up")
@@ -481,6 +497,7 @@ func (l *Link) closeConn() {
 	l.proofFloor, l.isProofFloorPending = 0, false
 	l.poll = pollState{}
 	l.oob = nil
+	l.blackout.replay = nil
 	l.failSessionWrites()
 	l.forgetFirmware()
 	// No status will say when the job ends, and after a reopen it may have
@@ -630,6 +647,7 @@ func (l *Link) route(it frame.Item) {
 			l.onText(f.Payload)
 		}
 		l.noteJobText(f.Payload, it.Wire, now)
+		l.noteBlackoutText(f.Payload, now)
 		l.checkVersion(f.Payload)
 		l.confirmPriority(f.Payload)
 		// Halt text before this halt's 0x18 went out (another client's

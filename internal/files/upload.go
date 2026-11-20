@@ -100,9 +100,13 @@ type transfer struct {
 }
 
 // begin checks b0 and opens a session. A nil transfer with a nil error
-// means the client was already answered. A download is lent the link only
-// while no job may be active; refused, it returns ErrRefused, having sent
-// the client nothing.
+// means the client was already answered. The link is lent only while no job
+// may be active (docs/design.md "Downloads while a job runs"): a refused
+// download returns ErrRefused, having sent the client nothing, and a
+// refused upload is answered busy, its B0 never written. The firmware
+// refuses an upload unless its motion queue is idle, which it also is at
+// moments inside a job, and Community Firmware then drops all input for 1 s
+// (22/modules/utils/player/Player.cpp:1644-1658).
 func (r *Relay) begin(ctx context.Context, clientID uint64, c ClientIO, b0 frame.Frame, wantOp string) (*transfer, error) {
 	log := r.log.With("client", clientID)
 	op, path, ok := proto.ParseB0(b0.Payload)
@@ -112,15 +116,15 @@ func (r *Relay) begin(ctx context.Context, clientID uint64, c ClientIO, b0 frame
 		return nil, fmt.Errorf("%w: B0 %q", errProtocol, b0.Payload)
 	}
 	log = log.With("op", op, "path", path)
-	open := r.link.Open
-	if op == opDownload {
-		open = r.link.OpenIdle
-	}
-	s, err := open(ctx, clientID)
+	s, err := r.link.OpenIdle(ctx, clientID)
 	switch {
-	case errors.Is(err, machine.ErrJobActive):
+	case errors.Is(err, machine.ErrJobActive) && op == opDownload:
 		log.Info("download refused: a job may be running")
 		return nil, ErrRefused
+	case errors.Is(err, machine.ErrJobActive):
+		log.Info("upload refused: a job may be running")
+		RefuseBusy(c, log)
+		return nil, nil
 	case errors.Is(err, machine.ErrBusy) && op == opDownload:
 		log.Info("transfer refused: link busy")
 		return nil, ErrRefused
@@ -365,12 +369,13 @@ type upload struct {
 func (r *Relay) Upload(ctx context.Context, clientID uint64, c ClientIO, b0 frame.Frame) (bool, error) {
 	_, path, _ := proto.ParseB0(b0.Payload)
 	p := NormalizePath(path, true)
-	// The firmware truncates the file when the B0 reaches it.
-	r.uploads.Forget(p)
 	t, err := r.begin(ctx, clientID, c, b0, opUpload)
 	if t == nil {
 		return false, err
 	}
+	// The firmware truncates the file when the B0 reaches it; a refused
+	// upload never reaches it, so the copy of a playing file stays.
+	r.uploads.Forget(p)
 	u := &upload{transfer: t, path: p, copies: r.uploads}
 	runErr := u.run(b0)
 	if runErr != nil {

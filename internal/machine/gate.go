@@ -134,7 +134,9 @@ func (l *Link) writeNext(now time.Time) bool {
 	l.expireQueue(now)
 	l.expireDiagRead(now)
 	l.dropStaleOOB()
+	l.expireHeldPriority(now)
 	l.releaseHeldPriority()
+	l.replayRealtime(now)
 	if l.conn == nil || now.Before(l.quietUntil) {
 		return false
 	}
@@ -181,7 +183,7 @@ func (l *Link) writeNext(now time.Time) bool {
 		return false
 	}
 	if l.cur != nil || l.unanswered != nil || now.Before(l.sessionEnded.Add(l.cfg.AfterSessionGap)) ||
-		l.isStatusLost || now.Before(l.statusResync) {
+		l.isStatusLost || now.Before(l.statusResync) || l.isLineHeld(now) {
 		return false
 	}
 	// It also waits for an out-of-band frame's handler, which may still be
@@ -229,6 +231,80 @@ func (l *Link) isHeadReady(t *txn, now time.Time) bool {
 	return isFresh && l.lastStatusSeq > l.lastLineSeq && l.cache.State() == idleState
 }
 
+// isLineHeld reports a hold of A2 lines and B0 grants on Community Firmware
+// or an unknown kind: the input blackout, or a drain (docs/design.md
+// "Community Firmware support", "Holds").
+func (l *Link) isLineHeld(now time.Time) bool {
+	return l.isBlackoutHeld(now) || l.isDrainHeld(now)
+}
+
+// isDrainHeld reports an abort or suspend draining the motion queue in
+// Wait, the only state that blocks the main loop for a known step (only
+// abort and suspend set it, 22/modules/utils/player/Player.cpp:771,1323,
+// and both drains end on their own or on a halt). Home is not held: it also
+// shows a latched hard limit after $X, which only a jog or $H can clear
+// (22/libs/Kernel.cpp:254-269, 22/modules/tools/endstops/Endstops.cpp:543-560,600-628,1756-1759).
+// Tool is not held either: the Air's manual tool change waits there
+// without blocking the main loop, and M490.2 ends it
+// (22/libs/Kernel.cpp:265,298, 22/modules/tools/atc/ATCHandler.cpp:2652-2656).
+//
+// A suspend prints its reply before it sets Wait (Player.cpp:1321-1323), so
+// until a status answers a `?` written after the last abort or suspend, the
+// drain it may have started is held too; on Community Firmware that `?` is
+// decoded only after the line was taken up.
+func (l *Link) isDrainHeld(now time.Time) bool {
+	if l.firmware == proto.FirmwareStock {
+		return false
+	}
+	if l.lastStatusSeq < l.drainSeq {
+		return true
+	}
+	_, isFresh := l.cache.Get(now, l.cfg.StatusMaxAge)
+	return isFresh && l.cache.State() == waitState
+}
+
+// replayRealtime writes again, once the input-blackout hold has ended, the
+// `!`, `~` and 0x19 written while it ran, which the firmware may have
+// dropped. Only the last `!` or `~` counts, and a 0x19 is written only if
+// it can still end a jog (realtime).
+func (l *Link) replayRealtime(now time.Time) {
+	r := l.blackout.replay
+	if len(r) == 0 || l.isBlackoutHeld(now) {
+		return
+	}
+	l.blackout.replay = nil
+	last := -1
+	for i, rb := range r {
+		if rb.b != jogStop {
+			last = i
+		}
+	}
+	for i, rb := range r {
+		if (rb.b == jogStop && !l.isJogStopWanted(now)) || (rb.b != jogStop && i != last) {
+			continue
+		}
+		origin := rb.origin
+		l.queueOOB(&oobFrame{
+			f:        frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{rb.b}},
+			isUrgent: rb.b != cycleStart,
+			kind:     "realtime byte after the input blackout",
+			origin:   &origin,
+		})
+	}
+}
+
+// noteReplay records a realtime byte written while the input-blackout hold
+// runs; the halt loop re-sends 0x18 on its own.
+func (l *Link) noteReplay(o *oobFrame, now time.Time) {
+	if o.f.Type != frame.TypeCtrlSingle || o.origin == nil || !l.isBlackoutHeld(now) {
+		return
+	}
+	switch b := o.f.Payload[0]; b {
+	case feedHold, cycleStart, jogStop:
+		l.blackout.replay = append(l.blackout.replay, replayByte{b: b, origin: *o.origin})
+	}
+}
+
 func (l *Link) dropStaleOOB() {
 	l.oob = slices.DeleteFunc(l.oob, func(o *oobFrame) bool { return o.isStale != nil && o.isStale() })
 }
@@ -244,6 +320,7 @@ func (l *Link) writeOOB(i int) bool {
 	}
 	if l.write(o.f, oobOrigin(o.origin)) {
 		l.lastOOB = time.Now()
+		l.noteReplay(o, l.lastOOB)
 		if o.sent != nil {
 			o.sent()
 		}
@@ -345,6 +422,12 @@ func (l *Link) armGate(now time.Time) {
 			consider(l.sessionEnded.Add(l.cfg.AfterSessionGap))
 			consider(l.lineHold)
 			consider(l.statusResync)
+		}
+		if len(l.queue) != 0 || l.pendingOpen != nil || l.heldPriority != nil || len(l.blackout.replay) != 0 {
+			consider(l.blackout.until)
+		}
+		if h := l.heldPriority; h != nil {
+			consider(h.heldAt.Add(heldPriorityLimit(h, l.cfg)))
 		}
 	}
 	if next.IsZero() {

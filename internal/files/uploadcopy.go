@@ -355,7 +355,9 @@ func downloadSuccessText(p string) string { return "Info: download success: " + 
 func (c *UploadCopies) NoteText(payload []byte) {
 	switch {
 	case bytes.HasPrefix(payload, []byte(uploadSuccessPrefix)):
-		p := strings.TrimSuffix(string(payload[len(uploadSuccessPrefix):]), successPathEnd)
+		// Community Firmware echoes the B0's trailing `\n` before the `.`
+		// (22/modules/utils/player/Player.cpp:2045-2065).
+		p := strings.TrimRight(strings.TrimSuffix(string(payload[len(uploadSuccessPrefix):]), successPathEnd), "\r\n")
 		go c.keep(p)
 	case bytes.HasPrefix(payload, []byte(decompartPrefix)):
 		go c.extend()

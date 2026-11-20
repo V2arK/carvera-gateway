@@ -33,6 +33,7 @@ const (
 	// testPriorityResend shortens the priority re-send wait of the harness's
 	// link; tests of the real 2.5 s wait set DefaultConfig's value.
 	testPriorityResend = 500 * time.Millisecond
+	testInputBlackout  = 10 * time.Millisecond
 )
 
 // testOrigin is the client behind realtime bytes and priority lines sent
@@ -307,6 +308,9 @@ func newHarness(t *testing.T, opts fakemachine.Options, tune ...func(*Config)) *
 	cfg := DefaultConfig()
 	cfg.Reopen = 100 * time.Millisecond
 	cfg.PriorityResend = testPriorityResend
+	// Short, so tests not about the input-blackout hold do not wait it out
+	// after each port open; those about it set their own.
+	cfg.InputBlackout = testInputBlackout
 	for _, f := range tune {
 		f(&cfg)
 	}

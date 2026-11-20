@@ -25,6 +25,7 @@ const (
 	cancelGap  = 50 * time.Millisecond
 	alarmState = "Alarm"
 	feedHold   = '!'
+	cycleStart = '~'
 	// gatewayOrigin is the logged origin of frames the link writes on its
 	// own account.
 	gatewayOrigin = "gateway"
@@ -82,8 +83,10 @@ type priorityLine struct {
 	// isCleared is set when a confirmed halt dropped the line: even its
 	// first write is then no longer wanted.
 	isCleared bool
-	// heldFor says what a held line waits for, in its sender's reply.
+	// heldFor says what a held line waits for, in its sender's reply, and
+	// heldAt when it started waiting.
 	heldFor string
+	heldAt  time.Time
 }
 
 // Realtime writes a single A1 byte ahead of all queued work. Feed hold, cycle
@@ -323,6 +326,7 @@ func (l *Link) checkHaltStatus(now time.Time) {
 const (
 	abortWord   = "abort"
 	suspendWord = "suspend"
+	resumeWord  = "resume"
 	waitState   = "Wait"
 	pauseState  = "Pause"
 	// abortAcceptedMessage logs an abort the firmware took up: it set Wait
@@ -332,6 +336,7 @@ const (
 	// .superpowers/sdd/2026-11-17-carvera-gateway/hw-abort-report.md).
 	abortAcceptedMessage        = "abort accepted; firmware is finishing queued moves"
 	priorityNotConfirmedMessage = "priority line not confirmed"
+	heldPriorityDroppedMessage  = "held priority line dropped: its hold did not end"
 	priorityHaltStopsText       = "; halt stops at once\n"
 )
 
@@ -366,6 +371,11 @@ func (l *Link) priority(o Origin, text string) {
 		l.refusePriority(np, inProgressText(abortWord), "abort held")
 		return
 	}
+	if l.session != nil {
+		// The cancel may start the input-blackout hold, which then holds
+		// the line.
+		l.cancelSessionFor("priority line")
+	}
 	if reason := l.priorityHold(); reason != "" || l.heldPriority != nil {
 		l.holdPriority(np, reason)
 		return
@@ -385,17 +395,23 @@ func isDuplicatePriority(pending, p *priorityLine) bool {
 // priorityHold returns why a new priority line must wait, or "" when it may
 // be written. On Community Firmware, and while the kind is unknown, only one
 // priority line is at the firmware at a time: a second one decoded while
-// the first drains freezes halt. A blocking line in flight holds it too: the
-// firmware takes it up only after that step, frozen meanwhile.
+// the first drains freezes halt. A blocking line in flight, a drain and the
+// input blackout hold it too: the firmware takes it up only after that
+// step, frozen meanwhile, or drops it in the blackout.
 func (l *Link) priorityHold() string {
 	if l.firmware == proto.FirmwareStock {
 		return ""
 	}
-	if p := l.pendingPriority; p != nil {
-		return "the previous " + p.word + " is taken up"
-	}
-	if l.isBlockingLineInFlight() {
+	now := time.Now()
+	switch {
+	case l.pendingPriority != nil:
+		return "the previous " + l.pendingPriority.word + " is taken up"
+	case l.isBlockingLineInFlight():
 		return firstWord(l.cur.text) + " ends"
+	case l.isBlackoutHeld(now):
+		return blackoutHoldReason
+	case l.isDrainHeld(now):
+		return "the machine leaves Wait"
 	}
 	return ""
 }
@@ -418,6 +434,7 @@ func (l *Link) holdPriority(p *priorityLine, reason string) {
 		l.refusePriority(old, old.word+" not sent: replaced by a later "+p.word+priorityHaltStopsText, "replaced by a later line")
 	}
 	p.heldFor = reason
+	p.heldAt = time.Now()
 	l.heldPriority = p
 	l.log.Info("holding priority line", "line", p.text, "client", p.origin.Client, "until", reason)
 	l.sink.Deliver(p.origin.Client, frame.Encode(frame.Text(p.word+" queued until "+reason+priorityHaltStopsText)))
@@ -444,6 +461,32 @@ func (l *Link) releaseHeldPriority() {
 	}
 	l.log.Info("releasing held priority line", "line", h.text, "client", h.origin.Client)
 	l.writePriority(h)
+}
+
+// heldPriorityLimit is how long a held line may wait: a resume that came
+// late would start motion the operator no longer expects, so it gets the
+// queue limit; an abort or suspend still stops the job, so it waits as long
+// as the blocking line that may hold it (docs/design.md "Holds").
+func heldPriorityLimit(p *priorityLine, cfg Config) time.Duration {
+	if p.word == resumeWord {
+		return cfg.QueueMaxWait
+	}
+	return proto.LongLimit
+}
+
+// expireHeldPriority refuses a held resume busy after its limit and drops a
+// held abort or suspend after its own with a warning.
+func (l *Link) expireHeldPriority(now time.Time) {
+	h := l.heldPriority
+	if h == nil || now.Sub(h.heldAt) < heldPriorityLimit(h, l.cfg) {
+		return
+	}
+	l.heldPriority = nil
+	if h.word == resumeWord {
+		l.refusePriority(h, BusyText, "held too long")
+		return
+	}
+	l.log.Warn(heldPriorityDroppedMessage, "line", h.text, "client", h.origin.Client, "waited", now.Sub(h.heldAt), "for", h.heldFor)
 }
 
 func (l *Link) refusePriority(p *priorityLine, text, reason string) {
@@ -480,9 +523,6 @@ func (l *Link) isHaltedStatus(now time.Time) bool {
 // isDuplicatePriority): it is the operator's current intent, and re-sending an
 // earlier unconfirmed resume after a suspend would undo it.
 func (l *Link) writePriority(p *priorityLine) {
-	if l.session != nil {
-		l.cancelSessionFor("priority line")
-	}
 	if old := l.pendingPriority; old != nil && old.word == suspendWord && p.word == abortWord {
 		p.replacedSuspend = true
 	}
@@ -524,6 +564,9 @@ func (l *Link) queuePriority(p *priorityLine) {
 			}
 			if p.word == suspendWord {
 				l.lastSuspendWrite = now
+			}
+			if p.word == abortWord || p.word == suspendWord {
+				l.drainSeq = l.wseq
 			}
 			from := now
 			if l.lineHold.After(from) {
