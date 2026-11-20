@@ -949,7 +949,8 @@ func TestConfigDownloadRefusedSilently(t *testing.T) {
 		t.Fatalf("client got %v, want nothing", got)
 	}
 	h.m.SetState("Idle")
-	s, err := h.link.Open(context.Background(), 999)
+	h.waitFor(eventually, "Idle status", func() bool { return h.cache.State() == "Idle" })
+	s, err := h.link.OpenIdle(context.Background(), 999)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

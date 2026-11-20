@@ -575,7 +575,7 @@ func TestRefusedUploadGetsNoFollowUp(t *testing.T) {
 	b := h.dial()
 	// Another transfer holds the link, so A's upload is refused before the
 	// machine sees its B0.
-	s, err := h.link.Open(context.Background(), 999)
+	s, err := h.link.OpenIdle(context.Background(), 999)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -677,7 +677,7 @@ func TestConfigFallbackDuringOtherTransfer(t *testing.T) {
 	h := newHarness(t, fakemachine.Options{Files: map[string][]byte{configPath: configData}})
 	h.rememberConfig(configData)
 	c := h.dial()
-	s, err := h.link.Open(context.Background(), 999)
+	s, err := h.link.OpenIdle(context.Background(), 999)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}

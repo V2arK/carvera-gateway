@@ -295,6 +295,12 @@ func (w *waitLog) WithAttrs([]slog.Attr) slog.Handler { return w }
 
 func (w *waitLog) WithGroup(string) slog.Handler { return w }
 
+// Open is OpenIdle without the job check, so tests of the grant rules need
+// not first show an idle machine with no job.
+func (l *Link) Open(ctx context.Context, clientID uint64) (*Session, error) {
+	return l.openReq(ctx, &openReq{client: clientID, reply: make(chan openResult, 1)})
+}
+
 func newHarness(t *testing.T, opts fakemachine.Options, tune ...func(*Config)) *harness {
 	t.Helper()
 	h := &harness{

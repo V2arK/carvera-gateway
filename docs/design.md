@@ -165,7 +165,7 @@ support" says so and wins:
   halt text (`ALARM: Abort during cycle` or `HALTED`; Community Firmware prints
   `ERROR: Abort during cycle`) or a status whose state is `Alarm`
   from a `?` written after the `0x18`; halt text that arrives before the `0x18` went out
-  says nothing about it. While the confirmation loop runs, `Open` returns `ErrBusy`.
+  says nothing about it. While the confirmation loop runs, `OpenIdle` returns `ErrBusy`.
   The loop also stops when any client sends `$X` or `M999` (the operator has seen the halt
   and is unlocking), and concurrent halts share one loop. Until one
   arrives it writes `0x18` again every 200 ms, for at most 30 s, and every 1 s it writes B5
@@ -747,7 +747,7 @@ and would freeze status and halt for the rest of the step. A1 bytes are never he
   refused busy after 10 s too, because it would start motion late; a held `abort` or
   `suspend` waits up to 120 s, then is dropped with a warning and its sender gets 90
   `<word> not sent: the machine did not become ready; halt stops at once\n`; a grant
-  waits within `Open`'s 5 s. A priority line held by either hold gets the same immediate
+  waits within `OpenIdle`'s 5 s. A priority line held by either hold gets the same immediate
   reply as one held by the one-line rule (`<word> queued until …; halt stops at once`),
   so the button does not look dead. A held priority line is dropped when any client
   queues `play` (like pending re-sends; its sender gets 90 `<word> not sent: a new job

@@ -41,9 +41,11 @@ type TextObserver func(payload []byte)
 // SetTextObserver sets who sees machine text; call it before Run.
 func (l *Link) SetTextObserver(o TextObserver) { l.onText = o }
 
-// OpenIdle is Open for a download or an upload: it also returns
-// ErrJobActive, at once or when the link would be granted, while a job may
-// be active.
+// OpenIdle lends the link to clientID for a download or an upload. It
+// returns ErrJobActive, at once or when the link would be granted, while a
+// job may be active; ErrBusy at once if another session exists, a halt is
+// being confirmed, a priority line is pending, or a blocking (120 s) command
+// is in flight; and ErrBusy after 5 s if the gate keeps holding the grant.
 func (l *Link) OpenIdle(ctx context.Context, clientID uint64) (*Session, error) {
 	return l.openReq(ctx, &openReq{client: clientID, reply: make(chan openResult, 1), isIdleOnly: true})
 }

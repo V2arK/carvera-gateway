@@ -56,7 +56,8 @@ type openReq struct {
 	client uint64
 	reply  chan openResult
 	timer  *time.Timer
-	// isIdleOnly refuses the request while a job may be active (OpenIdle).
+	// isIdleOnly refuses the request while a job may be active (OpenIdle);
+	// only tests of the grant rules leave it unset.
 	isIdleOnly bool
 }
 
@@ -70,14 +71,6 @@ func (r *openReq) finish(s *Session, err error) {
 		r.timer.Stop()
 	}
 	r.reply <- openResult{s: s, err: err}
-}
-
-// Open lends the link to clientID for a transfer. It returns ErrBusy at once
-// if another session exists, a halt is being confirmed, a priority line is
-// still being re-sent, or a blocking (120 s) command is in flight, and after
-// 5 s if the link stays busy.
-func (l *Link) Open(ctx context.Context, clientID uint64) (*Session, error) {
-	return l.openReq(ctx, &openReq{client: clientID, reply: make(chan openResult, 1)})
 }
 
 func (l *Link) openReq(ctx context.Context, req *openReq) (*Session, error) {
