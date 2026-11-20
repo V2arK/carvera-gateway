@@ -97,6 +97,7 @@ func TestPriorityConfirmed(t *testing.T) {
 		{"suspend", "Suspending , waiting for queue to empty...\n", true},
 		{"suspend", "Suspended, waiting\n", true},
 		{"suspend", "Suspend cleared\n", false},
+		{"suspend", "Can not suspend when not playing file!\n", true},
 		{"resume", "Resuming playing...\n", true},
 		{"resume", "Playing file resumed\n", true},
 		{"resume", "Not suspended\n", true},
@@ -111,13 +112,17 @@ func TestPriorityConfirmed(t *testing.T) {
 }
 
 func TestIsHaltConfirmation(t *testing.T) {
-	for _, s := range []string{"ALARM: Abort during cycle\r\n", "HALTED, M999 or $X to exit HALT state\r\n"} {
+	for _, s := range []string{
+		"ALARM: Abort during cycle\r\n", "HALTED, M999 or $X to exit HALT state\r\n", "ERROR: Abort during cycle\r\n",
+	} {
 		if !IsHaltConfirmation([]byte(s)) {
 			t.Errorf("IsHaltConfirmation(%q) = false", s)
 		}
 	}
-	if IsHaltConfirmation([]byte("ALARM: Hard limit X\n")) {
-		t.Error("hard limit treated as halt confirmation")
+	for _, s := range []string{"ALARM: Hard limit X\n", "ERROR: error in gcode. See MDI for more details\n"} {
+		if IsHaltConfirmation([]byte(s)) {
+			t.Errorf("IsHaltConfirmation(%q) = true", s)
+		}
 	}
 }
 
@@ -126,7 +131,7 @@ func TestIsBroadcastText(t *testing.T) {
 		"ALARM: Hard limit X\n", "HALTED, M999 or $X to exit HALT state\r\n", "echo: hi\r\n",
 		"Done ATC\n", "[PRB:1.0,2.0,3.0:1]\n", "Suspending , waiting for queue to empty...\n",
 		"Playing file resumed\n", "Not currently playing\r\n", "Resuming\n", "Not suspended\n",
-		"Already suspended\n",
+		"Already suspended\n", "Can not suspend when not playing file!\n",
 	} {
 		if !IsBroadcastText([]byte(s)) {
 			t.Errorf("IsBroadcastText(%q) = false", s)

@@ -2,6 +2,7 @@ package machine
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"time"
 
@@ -98,6 +99,10 @@ func (l *Link) expireStatus(now time.Time) {
 		l.unanswered = nil
 		l.isStatusLost = true
 		l.forgetFirmware()
+		// The next replies may answer the expired `?`, matched to a later
+		// one: none proves anything about a priority line until a `?`
+		// written after the first of them is answered.
+		l.proofFloor, l.isProofFloorPending = math.MaxUint64, false
 	}
 }
 
@@ -109,6 +114,7 @@ func (l *Link) noteStatusAfterLoss(now time.Time) {
 	if l.isStatusLost {
 		l.isStatusLost = false
 		l.statusResync = now.Add(statusResyncGap)
+		l.isProofFloorPending = true
 	}
 }
 
@@ -128,6 +134,7 @@ func (l *Link) writeNext(now time.Time) bool {
 	l.expireQueue(now)
 	l.expireDiagRead(now)
 	l.dropStaleOOB()
+	l.releaseHeldPriority()
 	if l.conn == nil || now.Before(l.quietUntil) {
 		return false
 	}
@@ -154,8 +161,9 @@ func (l *Link) writeNext(now time.Time) bool {
 	// status reply, the transaction before it, and the text the firmware
 	// prints after a transfer.
 	// A grant also waits out a pending priority re-send, which must not land
-	// inside the transfer.
-	isOpenWaiting := l.pendingOpen != nil && l.halt == nil && l.pendingPriority == nil
+	// inside the transfer, a draining abort (a B0 then is useless on stock
+	// and freezes halt on Community Firmware) and a held priority line.
+	isOpenWaiting := l.pendingOpen != nil && l.halt == nil && l.pendingPriority == nil && l.heldPriority == nil
 	// The gateway's own diagnose read goes only when no client line waits.
 	isReadDue := false
 	if !isOpenWaiting && len(l.queue) == 0 {
@@ -271,6 +279,10 @@ func (l *Link) writePoll() bool {
 	l.poll = pollState{}
 	if l.write(frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{'?'}}, trace.OriginGateway) {
 		l.unanswered = &pollRecord{seq: l.wseq, at: time.Now()}
+		if l.isProofFloorPending {
+			l.isProofFloorPending = false
+			l.proofFloor = l.wseq
+		}
 	}
 	return true
 }

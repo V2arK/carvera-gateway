@@ -180,6 +180,12 @@ type Link struct {
 	// is when lines may go again after the next status reply.
 	isStatusLost bool
 	statusResync time.Time
+	// proofFloor is the lowest `?` sequence whose reply may prove anything
+	// about a priority line; after a status loss it is set to the first
+	// `?` written after the first reply that follows the loss
+	// (isProofFloorPending until then).
+	proofFloor          uint64
+	isProofFloorPending bool
 	// quietUntil holds every write after a B5 while the firmware leaves its
 	// transfer; sessionEnded starts the after-session gap.
 	quietUntil   time.Time
@@ -193,8 +199,13 @@ type Link struct {
 	// longEnded is when the last blocking (120 s) transaction ended.
 	longEnded time.Time
 	halt      *haltLoop
-	// pendingPriority is the last priority line, re-sent until confirmed.
-	pendingPriority *priorityLine
+	// pendingPriority is the priority line written and not yet confirmed
+	// or dropped (a draining abort included); heldPriority waits for a
+	// hold to end (realtime.go). lastSuspendWrite is when a suspend was
+	// last written: a Wait soon after may be its drain.
+	pendingPriority  *priorityLine
+	heldPriority     *priorityLine
+	lastSuspendWrite time.Time
 	// diag is the shared diagnose cache (diag.go).
 	diag diagState
 	// job tracks whether a job may be running and what it plays (job.go).
@@ -467,6 +478,7 @@ func (l *Link) closeConn() {
 	// waiting for the gate can go out on it.
 	l.unanswered = nil
 	l.isStatusLost = false
+	l.proofFloor, l.isProofFloorPending = 0, false
 	l.poll = pollState{}
 	l.oob = nil
 	l.failSessionWrites()
@@ -477,14 +489,14 @@ func (l *Link) closeConn() {
 	l.job.announce = nil
 }
 
-// dropAll ends work that cannot outlive the port. Pending priority re-sends
-// are dropped: after a reconnect the operator sees the link-loss ALARM and
-// decides again. The halt loop is kept and resumes after a reopen, because
+// dropAll ends work that cannot outlive the port. Pending and held priority
+// lines are dropped: after a reconnect the operator sees the link-loss ALARM
+// and decides again. The halt loop is kept and resumes after a reopen, because
 // stopping the machine is still owed.
 func (l *Link) dropAll() {
 	l.endSession()
 	l.abortTxns()
-	l.pendingPriority = nil
+	l.pendingPriority, l.heldPriority = nil, nil
 }
 
 // shutdown stops accepting work, runs what was already accepted (with the
@@ -603,6 +615,7 @@ func (l *Link) route(it frame.Item) {
 		l.noteFirmware(f.Payload, it.Wire)
 		l.noteStatusAfterLoss(now)
 		l.noteJobStatus(f.Payload, now)
+		l.notePriorityStatus(answered, now)
 		l.checkHaltStatus(now)
 		l.noteStatusDiag(f.Payload)
 		l.endOnStatus(answered)

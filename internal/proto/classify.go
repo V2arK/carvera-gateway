@@ -55,9 +55,12 @@ func ParseB0(payload []byte) (op string, path string, ok bool) {
 	return op, path, true
 }
 
+// priorityConfirmations: both firmwares print `Can not suspend` when no file
+// plays (FW/modules/utils/player/Player.cpp:875-877,
+// 22/modules/utils/player/Player.cpp:1316-1319).
 var priorityConfirmations = map[string][]string{
 	"abort":   {"Aborted", "Not currently playing"},
-	"suspend": {"Suspending", "Suspended,", "Already suspended"},
+	"suspend": {"Suspending", "Suspended,", "Already suspended", "Can not suspend"},
 	"resume":  {"Resuming", "Playing file resumed", "Not suspended"},
 }
 
@@ -76,9 +79,12 @@ func PriorityConfirmed(line string, payload []byte) bool {
 	return false
 }
 
-// IsHaltConfirmation reports whether payload is the firmware's halt text.
+// IsHaltConfirmation reports whether payload is the firmware's halt text;
+// Community Firmware prints it as an ERROR
+// (22/modules/communication/SerialConsole.cpp:243-249).
 func IsHaltConfirmation(payload []byte) bool {
 	return bytes.HasPrefix(payload, []byte("ALARM: Abort during cycle")) ||
+		bytes.HasPrefix(payload, []byte("ERROR: Abort during cycle")) ||
 		bytes.HasPrefix(payload, []byte("HALTED"))
 }
 
@@ -88,7 +94,7 @@ func IsHaltConfirmation(payload []byte) bool {
 var broadcastPrefixes = []string{
 	"ALARM", "ERROR", "HALTED", "echo:", "Done ATC", "Done printing", "[PRB:",
 	"Aborted", "Not currently playing", "Suspend", "Playing file resumed", "Job restarted",
-	"Resuming", "Not suspended", "Already suspended",
+	"Resuming", "Not suspended", "Already suspended", "Can not suspend",
 }
 
 // IsBroadcastText reports whether 90 text goes to every client even inside

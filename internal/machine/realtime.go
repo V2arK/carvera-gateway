@@ -2,6 +2,7 @@ package machine
 
 import (
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/V2arK/carvera-gateway/internal/frame"
@@ -53,11 +54,36 @@ type haltLoop struct {
 	lastB5 time.Time
 }
 
-// priorityLine is the abort/suspend/resume awaiting its confirmation text.
+// priorityLine is an abort, suspend or resume awaiting its confirmation.
 type priorityLine struct {
 	text   string
 	origin Origin
 	writes int
+	// word is the line's command word, lower case.
+	word string
+	// firstSeq and lastSeq are the write sequences of its first and last
+	// write, and lastAt the time of the last: a status proves something
+	// about the line only if its `?` was written after it.
+	firstSeq, lastSeq uint64
+	lastAt            time.Time
+	// stateBefore is the cached state at the first write; a Wait that was
+	// already there says nothing about an abort.
+	stateBefore string
+	// replacedSuspend marks an abort that replaced a pending suspend or came
+	// within PriorityResend of a suspend write: a Wait may be that
+	// suspend's drain.
+	replacedSuspend bool
+	// isDraining marks an abort the firmware took up (Wait), still waiting
+	// for its queued moves.
+	isDraining bool
+	// isQueued is set while a write waits for the gate, so a second proof
+	// does not queue another.
+	isQueued bool
+	// isCleared is set when a confirmed halt dropped the line: even its
+	// first write is then no longer wanted.
+	isCleared bool
+	// heldFor says what a held line waits for, in its sender's reply.
+	heldFor string
 }
 
 // Realtime writes a single A1 byte ahead of all queued work. Feed hold, cycle
@@ -266,6 +292,7 @@ func (l *Link) confirmHalt(reason string) {
 	l.log.Info("halt confirmed", "by", reason)
 	l.endHaltedTxn()
 	l.halt = nil
+	l.clearPriorityLines()
 	l.diagHaltConfirmed()
 }
 
@@ -293,9 +320,24 @@ func (l *Link) checkHaltStatus(now time.Time) {
 	}
 }
 
-// Priority writes abort, suspend or resume from clientID ahead of the queue
+const (
+	abortWord   = "abort"
+	suspendWord = "suspend"
+	waitState   = "Wait"
+	pauseState  = "Pause"
+	// abortAcceptedMessage logs an abort the firmware took up: it set Wait
+	// and prints nothing until every queued move has run
+	// (FW/modules/utils/player/Player.cpp:504-556, FW/modules/robot/Conveyor.cpp:130-149,
+	// 22/modules/utils/player/Player.cpp:734-806; on hardware about 12 s,
+	// .superpowers/sdd/2026-11-17-carvera-gateway/hw-abort-report.md).
+	abortAcceptedMessage        = "abort accepted; firmware is finishing queued moves"
+	priorityNotConfirmedMessage = "priority line not confirmed"
+	priorityHaltStopsText       = "; halt stops at once\n"
+)
+
+// Priority writes abort, suspend or resume from a client ahead of the queue
 // without waiting for the in-flight transaction, then re-sends it until
-// confirmed.
+// confirmed (docs/design.md "Realtime and priority").
 func (l *Link) Priority(o Origin, text string) {
 	l.post(l.prio, func() { l.priority(o, text) })
 }
@@ -308,13 +350,127 @@ func (l *Link) priority(o Origin, text string) {
 		l.sink.Deliver(o.Client, frame.Encode(frame.Text(lineLostText)))
 		return
 	}
+	np := &priorityLine{text: text, word: priorityWord(text), origin: o}
+	if l.isHaltedStatus(time.Now()) {
+		// A halted firmware ignores player commands until $X
+		// (FW/modules/utils/player/Player.cpp:278, 22/modules/utils/player/Player.cpp:521).
+		l.refusePriority(np, np.word+" not sent: the machine is halted; unlock with $X first\n", "machine halted")
+		return
+	}
+	if p := l.pendingPriority; p != nil && l.isDuplicate(p, np) {
+		l.refusePriority(np, inProgressText(p.word), "already in progress")
+		return
+	}
+	if reason := l.priorityHold(); reason != "" || l.heldPriority != nil {
+		l.holdPriority(np, reason)
+		return
+	}
+	l.writePriority(np)
+}
+
+// isDuplicate reports a line that a pending one makes pointless: any line
+// while an abort is pending (unconfirmed or draining), and a suspend while
+// a suspend is. On stock a repeat only prints `Not currently playing` or
+// `Already suspended!` after the drain; on Community Firmware a second line
+// decoded during the drain would freeze halt for the rest of it.
+func (l *Link) isDuplicate(pending, p *priorityLine) bool {
+	return pending.word == abortWord || (pending.word == suspendWord && p.word == suspendWord)
+}
+
+// priorityHold returns why a new priority line must wait, or "" when it may
+// be written. On Community Firmware, and while the kind is unknown, only one
+// priority line is at the firmware at a time: a second one decoded while
+// the first drains freezes halt. A blocking line in flight holds it too: the
+// firmware takes it up only after that step, frozen meanwhile.
+func (l *Link) priorityHold() string {
+	if l.firmware == proto.FirmwareStock {
+		return ""
+	}
+	if p := l.pendingPriority; p != nil {
+		return "the previous " + p.word + " is taken up"
+	}
+	if l.isBlockingLineInFlight() {
+		return firstWord(l.cur.text) + " ends"
+	}
+	return ""
+}
+
+// isBlockingLineInFlight reports a client's 120 s line (homing, a dwell,
+// probing) in flight on Community Firmware or an unknown kind, during which
+// the main loop runs nothing else.
+func (l *Link) isBlockingLineInFlight() bool {
+	return l.firmware != proto.FirmwareStock && l.cur != nil && !l.cur.isGateway && l.cur.rule.IsBlocking()
+}
+
+// holdPriority keeps p until its hold ends; a newer line replaces a held
+// one. The sender learns at once, so the button does not look dead.
+func (l *Link) holdPriority(p *priorityLine, reason string) {
+	if old := l.heldPriority; old != nil {
+		if reason == "" {
+			reason = old.heldFor
+		}
+		l.log.Info("held priority line replaced", "line", old.text, "client", old.origin.Client, "by", p.text)
+	}
+	p.heldFor = reason
+	l.heldPriority = p
+	l.log.Info("holding priority line", "line", p.text, "client", p.origin.Client, "until", reason)
+	l.sink.Deliver(p.origin.Client, frame.Encode(frame.Text(p.word+" queued until "+reason+priorityHaltStopsText)))
+}
+
+// releaseHeldPriority writes the held line once nothing holds it. pump
+// runs it before any queued client line, and out-of-band frames go first,
+// so it reaches the firmware ahead of them. A halt being confirmed keeps it
+// held: the halt then drops it.
+func (l *Link) releaseHeldPriority() {
+	h := l.heldPriority
+	if h == nil || l.conn == nil || l.halt != nil || l.priorityHold() != "" {
+		return
+	}
+	l.heldPriority = nil
+	if p := l.pendingPriority; p != nil && l.isDuplicate(p, h) {
+		l.refusePriority(h, inProgressText(p.word), "already in progress")
+		return
+	}
+	l.log.Info("releasing held priority line", "line", h.text, "client", h.origin.Client)
+	l.writePriority(h)
+}
+
+func (l *Link) refusePriority(p *priorityLine, text, reason string) {
+	l.log.Info("priority line not written", "reason", reason, "client", p.origin.Client, "line", p.text)
+	l.sink.Deliver(p.origin.Client, frame.Encode(frame.Text(text)))
+}
+
+func inProgressText(word string) string {
+	return word + " already in progress: the machine finishes its queued moves" + priorityHaltStopsText
+}
+
+func priorityWord(text string) string { return strings.ToLower(firstWord(text)) }
+
+func firstWord(text string) string {
+	fields := strings.Fields(text)
+	if len(fields) == 0 {
+		return ""
+	}
+	return fields[0]
+}
+
+// isHaltedStatus reports a fresh status showing Alarm.
+func (l *Link) isHaltedStatus(now time.Time) bool {
+	_, isFresh := l.cache.Get(now, l.cfg.StatusMaxAge)
+	return isFresh && l.cache.State() == alarmState
+}
+
+// writePriority makes p the pending line and hands its first write to the
+// gate. On stock a new line replaces the pending one (never an abort,
+// isDuplicate): it is the operator's current intent, and re-sending an
+// earlier unconfirmed resume after a suspend would undo it.
+func (l *Link) writePriority(p *priorityLine) {
 	if l.session != nil {
 		l.cancelSessionFor("priority line")
 	}
-	// The newest priority line is the operator's current intent: re-sending
-	// an earlier unconfirmed resume after a suspend (or anything after an
-	// abort) would undo it. Only this line is re-sent from now on.
-	p := &priorityLine{text: text, origin: o}
+	if old := l.pendingPriority; old != nil && old.word == suspendWord && p.word == abortWord {
+		p.replacedSuspend = true
+	}
 	l.pendingPriority = p
 	// A diagnose the client sends next must not get a frame from before
 	// its own abort, suspend or resume.
@@ -324,20 +480,35 @@ func (l *Link) priority(o Origin, text string) {
 
 // queuePriority hands one write of p to the gate. A re-send no longer
 // wanted when the gate opens (confirmed, superseded, or dropped by play) is
-// not written; the first write always is. Every write restarts the line
-// hold, counted from the later of the write and the hold so far: the
-// firmware runs back-to-back priority lines one after another, each busy
-// with its handler and reply, so a line or B0 written 40 ms after only the
-// last write still lands while the firmware is deaf.
+// not written; the first write always is, unless a halt cleared the line.
+// Every write restarts the line hold, counted from the later of the write
+// and the hold so far: the firmware runs back-to-back priority lines one
+// after another, each busy with its handler and reply, so a line or B0
+// written 40 ms after only the last write still lands while the firmware is
+// deaf.
 func (l *Link) queuePriority(p *priorityLine) {
+	p.isQueued = true
 	l.queueOOB(&oobFrame{
 		f:       frame.Frame{Type: frame.TypeCtrlMulti, Payload: []byte(p.text)},
 		kind:    "priority line",
 		origin:  &p.origin,
-		isStale: func() bool { return p.writes > 0 && l.pendingPriority != p },
+		isStale: func() bool { return p.isCleared || (p.writes > 0 && l.pendingPriority != p) },
 		sent: func() {
+			now := time.Now()
+			p.isQueued = false
 			p.writes++
-			from := time.Now()
+			p.lastSeq, p.lastAt = l.wseq, now
+			if p.writes == 1 {
+				p.firstSeq = l.wseq
+				p.stateBefore = l.cache.State()
+				if p.word == abortWord && !l.lastSuspendWrite.IsZero() && now.Sub(l.lastSuspendWrite) < l.cfg.PriorityResend {
+					p.replacedSuspend = true
+				}
+			}
+			if p.word == suspendWord {
+				l.lastSuspendWrite = now
+			}
+			from := now
 			if l.lineHold.After(from) {
 				from = l.lineHold
 			}
@@ -347,18 +518,33 @@ func (l *Link) queuePriority(p *priorityLine) {
 	})
 }
 
+// armPriority starts the stock re-send timer for p's latest write. On stock
+// a status proves nothing about a line (the firmware answers `?` while the
+// line waits behind a move), so re-sends follow the timer there.
 func (l *Link) armPriority(p *priorityLine) {
+	writes := p.writes
 	time.AfterFunc(l.cfg.PriorityResend, func() {
-		l.post(l.prio, func() { l.resendPriority(p) })
+		l.post(l.prio, func() { l.priorityTimerDue(p, writes) })
 	})
 }
 
-func (l *Link) resendPriority(p *priorityLine) {
-	if l.pendingPriority != p {
+func (l *Link) priorityTimerDue(p *priorityLine, writes int) {
+	if l.pendingPriority != p || p.writes != writes || p.isDraining || p.isQueued {
 		return
 	}
+	if l.firmware != proto.FirmwareStock {
+		// Re-sends follow status proof here (notePriorityStatus); a timer
+		// re-send could land in a drain and freeze halt. Look again later,
+		// in case the kind turns out to be stock.
+		l.armPriority(p)
+		return
+	}
+	l.resendPriority(p)
+}
+
+func (l *Link) resendPriority(p *priorityLine) {
 	if p.writes >= priorityMaxWrites {
-		l.log.Warn("priority line not confirmed", "line", p.text, "writes", p.writes)
+		l.log.Warn(priorityNotConfirmedMessage, "line", p.text, "writes", p.writes)
 		l.pendingPriority = nil
 		return
 	}
@@ -368,13 +554,90 @@ func (l *Link) resendPriority(p *priorityLine) {
 	l.queuePriority(p)
 }
 
-// confirmPriority stops re-sending the priority line that payload confirms.
-// Routing needs nothing extra: every confirmation is broadcast-class text.
-func (l *Link) confirmPriority(payload []byte) {
-	if p := l.pendingPriority; p != nil && proto.PriorityConfirmed(p.text, payload) {
-		l.pendingPriority = nil
-		l.diagTrigger("priority line confirmed")
+// notePriorityStatus applies a status reply to the pending priority line.
+// answered is the `?` it answers (nil for a late reply, which proves
+// nothing). Only a reply to a `?` written after the line's last write is
+// proof, and after a status loss only one to a `?` at or after proofFloor:
+// the firmware may still be answering the expired `?`.
+//
+// An abort is accepted by Wait: it sets Wait and prints only after the
+// queued moves have run (FW/modules/utils/player/Player.cpp:504-556,
+// 22/modules/utils/player/Player.cpp:734-806) — unless Wait was there before
+// it or may be a suspend's drain (22/modules/utils/player/Player.cpp:1311-1335).
+//
+// On Community Firmware, and while the kind is unknown, an unconfirmed line
+// is re-sent only on proof showing a state other than Wait: that `?` was
+// decoded only after the line was taken up or lost, and every priority
+// handler prints, or sets Wait, before it waits
+// (22/modules/utils/player/Player.cpp:734-775,1311-1323,1369-1376). While the
+// kind is unknown a status proves nothing on stock, so the stock wait
+// applies too.
+func (l *Link) notePriorityStatus(answered *pollRecord, now time.Time) {
+	p := l.pendingPriority
+	if p == nil || answered == nil || p.writes == 0 || answered.seq < l.proofFloor {
+		return
 	}
+	state := l.cache.State()
+	isProof := answered.seq > p.lastSeq
+	if p.isDraining {
+		if isProof && state != waitState {
+			l.log.Info("abort finished: the machine left Wait", "state", state)
+			l.pendingPriority = nil
+			l.diagTrigger("abort finished")
+		}
+		return
+	}
+	if p.word == abortWord && answered.seq > p.firstSeq && state == waitState &&
+		p.stateBefore != waitState && p.stateBefore != pauseState && !p.replacedSuspend {
+		p.isDraining = true
+		l.log.Info(abortAcceptedMessage, "client", p.origin.Client)
+		l.diagTrigger("abort accepted")
+		l.dropHeldBehindAbort()
+		return
+	}
+	if !isProof || state == waitState || p.isQueued || l.firmware == proto.FirmwareStock || l.isBlockingLineInFlight() {
+		return
+	}
+	if l.firmware == proto.FirmwareUnknown && now.Sub(p.lastAt) < l.cfg.PriorityResend {
+		return
+	}
+	l.resendPriority(p)
+}
+
+// dropHeldBehindAbort answers a held line that an abort taken up made
+// pointless.
+func (l *Link) dropHeldBehindAbort() {
+	if h := l.heldPriority; h != nil {
+		l.heldPriority = nil
+		l.refusePriority(h, inProgressText(abortWord), "abort in progress")
+	}
+}
+
+// confirmPriority ends the pending priority line that payload confirms;
+// `Aborted …` also ends a draining abort. Routing needs nothing extra:
+// every confirmation is broadcast-class text.
+func (l *Link) confirmPriority(payload []byte) {
+	p := l.pendingPriority
+	if p == nil || !proto.PriorityConfirmed(p.text, payload) {
+		return
+	}
+	l.pendingPriority = nil
+	l.diagTrigger("priority line confirmed")
+	if p.word == abortWord {
+		l.dropHeldBehindAbort()
+	}
+}
+
+// clearPriorityLines drops the pending and held priority lines without a
+// warning after a confirmed halt: the firmware then ignores player commands
+// (FW/modules/utils/player/Player.cpp:278, 22/modules/utils/player/Player.cpp:521).
+func (l *Link) clearPriorityLines() {
+	for _, p := range []*priorityLine{l.pendingPriority, l.heldPriority} {
+		if p != nil {
+			p.isCleared = true
+		}
+	}
+	l.pendingPriority, l.heldPriority = nil, nil
 }
 
 // cancelSessionFor makes the link take back a transfer session: the owner's

@@ -228,6 +228,8 @@ type harness struct {
 	oobWaits []time.Duration
 	// warnings holds the message of every Warn or Error record, in order.
 	warnings []string
+	// messages holds the message of every Info or higher record, in order.
+	messages []string
 }
 
 // originRecord is one origin log record: the frame kind and either the
@@ -244,6 +246,11 @@ type waitLog struct{ h *harness }
 func (w *waitLog) Enabled(context.Context, slog.Level) bool { return true }
 
 func (w *waitLog) Handle(_ context.Context, r slog.Record) error {
+	if r.Level >= slog.LevelInfo {
+		w.h.mu.Lock()
+		w.h.messages = append(w.h.messages, r.Message)
+		w.h.mu.Unlock()
+	}
 	if r.Level >= slog.LevelWarn {
 		w.h.mu.Lock()
 		w.h.warnings = append(w.h.warnings, r.Message)
@@ -396,6 +403,19 @@ func (h *harness) warningCount(message string) int {
 	defer h.mu.Unlock()
 	n := 0
 	for _, m := range h.warnings {
+		if m == message {
+			n++
+		}
+	}
+	return n
+}
+
+// logCount counts the Info or higher records with message.
+func (h *harness) logCount(message string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	n := 0
+	for _, m := range h.messages {
 		if m == message {
 			n++
 		}
@@ -630,6 +650,8 @@ func TestLinkPriorityBypassesQueue(t *testing.T) {
 	// The fake holds the abort reply behind $H's, so re-sends may add
 	// replies; every one of them must be broadcast.
 	h := newHarness(t, fakemachine.Options{Script: map[string]fakemachine.Reply{"$H": okReply(2 * time.Second)}})
+	// While the kind is unknown a priority line waits for a blocking line.
+	h.waitKind(proto.FirmwareStock)
 	homing := h.link.Submit(1, "$H")
 	h.link.Submit(1, "version")
 	h.waitFor(eventually, "$H at the fake", func() bool { return h.received(isA2("$H")) == 1 })

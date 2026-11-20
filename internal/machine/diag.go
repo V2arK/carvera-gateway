@@ -217,7 +217,10 @@ func (l *Link) diagTrigger(reason string) {
 // on its own (zero: only on another event).
 func (l *Link) diagReadDue(now time.Time) (bool, time.Time) {
 	d := &l.diag
-	if l.conn == nil || l.session != nil || l.halt != nil || l.pendingPriority != nil || len(d.clients) == 0 {
+	// A pending priority line (a draining abort too) or a held one waits
+	// for the firmware's console: a read now would land behind it.
+	if l.conn == nil || l.session != nil || l.halt != nil || l.pendingPriority != nil || l.heldPriority != nil ||
+		len(d.clients) == 0 {
 		return false, time.Time{}
 	}
 	if d.read != nil {

@@ -136,8 +136,9 @@ func (l *Link) enqueue(t *txn) {
 		l.halt = nil
 	}
 	if proto.IsPlayLine(t.text) {
-		// A new job makes any pending abort/suspend/resume re-send wrong.
-		l.pendingPriority = nil
+		// A new job makes any pending abort/suspend/resume re-send, or a
+		// held one, wrong.
+		l.pendingPriority, l.heldPriority = nil, nil
 	}
 	if l.conn == nil {
 		l.log.Warn("dropping line while the machine link is down", "client", t.client, "line", t.text)
