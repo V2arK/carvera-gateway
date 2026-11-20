@@ -491,3 +491,126 @@ func TestFakeBusyHandlerIsDeaf(t *testing.T) {
 		t.Fatalf("fake read the frame that overflowed the FIFO %d times, want 0", n)
 	}
 }
+
+// firmwares runs a test once per modelled firmware.
+var firmwares = []struct {
+	name string
+	fw   Firmware
+	halt string
+}{
+	{"stock", Stock108, "ALARM: Abort during cycle\r\n"},
+	{"community", Community220, "ERROR: Abort during cycle\r\n"},
+}
+
+func TestFakeLimitLatch(t *testing.T) {
+	limitText := map[Firmware]string{Stock108: "ALARM: Hard limit +X\n", Community220: "ERROR: Hard limit +X\n"}
+	for _, fw := range firmwares {
+		for _, recovery := range []string{"$J X-1", "$H"} {
+			t.Run(fw.name+" "+recovery, func(t *testing.T) {
+				m, h := newMachine(t, Options{Firmware: fw.fw})
+				m.TripLimit('X')
+				h.expect(frame.TypeText, limitText[fw.fw])
+				if s := m.State(); s != "Alarm" {
+					t.Fatalf("state after the limit hit = %q, want Alarm", s)
+				}
+				h.cmd("$X")
+				h.expect(frame.TypeText, "[Caution: Unlocked]\nok\n")
+				if s := h.status(); !strings.HasPrefix(s, "<Home|") {
+					t.Fatalf("status after $X on a latched limit = %q, want Home", s)
+				}
+				h.cmd(recovery)
+				if recovery == "$H" {
+					h.expect(frame.TypeText, "ok\r\n")
+				}
+				waitState(t, m, "Idle", time.Second)
+				if recovery != "$H" && m.Jogs() != 1 {
+					t.Fatalf("Jogs() = %d, want the jog off the switch", m.Jogs())
+				}
+			})
+		}
+	}
+}
+
+func TestFakeAbortDrainsQueue(t *testing.T) {
+	const drain = 300 * time.Millisecond
+	for _, fw := range firmwares {
+		t.Run(fw.name, func(t *testing.T) {
+			m, h := newMachine(t, Options{Firmware: fw.fw, AbortDrain: drain})
+			m.StartJob("/sd/gcodes/a.nc")
+			start := time.Now()
+			h.cmd("abort")
+			waitState(t, m, "Wait", quickReply)
+			s := h.status()
+			p := progress(s)
+			switch fw.fw {
+			case Stock108:
+				if len(p) != 3 {
+					t.Fatalf("stock status in the drain = %q, want P: with 3 values", s)
+				}
+			case Community220:
+				if len(p) != 5 || p[3] != "0" {
+					t.Fatalf("CFW status in the drain = %q, want is_playing 0", s)
+				}
+			}
+			h.expect(frame.TypeText, "Aborted playing or paused file. \r\n")
+			if el := time.Since(start); el < drain-50*time.Millisecond {
+				t.Fatalf("abort text after %v, want after the %v drain", el, drain)
+			}
+			if st := m.State(); st != "Idle" {
+				t.Fatalf("state after the drain = %q, want Idle", st)
+			}
+		})
+	}
+}
+
+func TestFakeHaltDuringAbortDrain(t *testing.T) {
+	const drain = 500 * time.Millisecond
+	for _, fw := range firmwares {
+		t.Run(fw.name, func(t *testing.T) {
+			m, h := newMachine(t, Options{Firmware: fw.fw, AbortDrain: drain})
+			m.StartJob("/sd/gcodes/a.nc")
+			start := time.Now()
+			h.cmd("abort")
+			waitState(t, m, "Wait", quickReply)
+			h.rt(0x18)
+			// The idle loop prints the halt text; the abort handler's drain
+			// then returns and prints its own (22/.../Player.cpp:777-781).
+			h.expect(frame.TypeText, fw.halt)
+			h.expect(frame.TypeText, "Aborted by halt\n")
+			time.Sleep(drain - time.Since(start))
+			h.expectSilence()
+			if s := m.State(); s != "Alarm" {
+				t.Fatalf("state after the halted drain = %q, want Alarm", s)
+			}
+		})
+	}
+}
+
+func TestFakeStatusDelay(t *testing.T) {
+	const delay = 300 * time.Millisecond
+	start := time.Now()
+	_, h := newMachine(t, Options{StatusDelay: delay})
+	h.rt('?')
+	h.expectSilence()
+	time.Sleep(delay - time.Since(start))
+	h.rt('?')
+	h.expect(frame.TypeStatus, idleStatus)
+}
+
+func TestFakeSuspendWithoutJob(t *testing.T) {
+	for _, fw := range firmwares {
+		t.Run(fw.name, func(t *testing.T) {
+			_, h := newMachine(t, Options{Firmware: fw.fw})
+			h.cmd("suspend")
+			h.expect(frame.TypeText, "Can not suspend when not playing file!\n")
+		})
+	}
+}
+
+func TestFakeStockRejectsCFWOnlyLines(t *testing.T) {
+	_, h := newMachine(t, Options{})
+	h.cmd("$J -c X1")
+	h.expect(frame.TypeText, "error:bad axis -\n")
+	h.cmd("$F S100")
+	h.expect(frame.TypeText, "error:Invalid statement\n")
+}

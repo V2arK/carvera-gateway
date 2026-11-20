@@ -1,5 +1,6 @@
 // Package fakemachine is a test-only model of the serial side of a Carvera
-// Air running stock firmware 1.0.8, as described in docs/protocol.md.
+// Air running stock firmware 1.0.8, as described in docs/protocol.md, or
+// Community Firmware 2.2.0c (cfw.go, design.md "Community Firmware support").
 package fakemachine
 
 import (
@@ -36,6 +37,9 @@ type Reply struct {
 
 // Options configures a Machine. Zero values give stock behaviour.
 type Options struct {
+	// Firmware is the firmware modelled; zero is stock 1.0.8.
+	Firmware Firmware
+	// Version is the `version` reply; empty means the firmware's own.
 	Version string
 	Files   map[string][]byte
 	// Script replaces the built-in reply (and its state change) for an
@@ -62,6 +66,25 @@ type Options struct {
 	// RxTick is how often output reaches the host under RealisticRx; zero
 	// means 16 ms × TimeScale, negative delivers each frame once sent.
 	RxTick time.Duration
+
+	// AbortDrain is how long an abort of a playing job waits in state Wait
+	// for the motion queue to empty before it prints its text; zero ends it
+	// at once.
+	AbortDrain time.Duration
+	// StatusDelay: no `?` is answered until this long after New or Replug.
+	StatusDelay time.Duration
+	// JogKeepAlive (CFW) ends a continuous jog this long after its last
+	// 0x1A; zero means 400 ms.
+	JogKeepAlive time.Duration
+	// FeedBlock (CFW): while a job plays, the player blocks the main loop
+	// this long feeding each file line into the full motion queue.
+	FeedBlock time.Duration
+	// Blackout (CFW) is how long the firmware drops all input after a
+	// transfer that ends without success; zero means 1 s × TimeScale.
+	Blackout time.Duration
+	// CancelSDDelay (CFW) is the time a cancelled upload spends closing and
+	// deleting its files before the blackout.
+	CancelSDDelay time.Duration
 }
 
 // Machine is the fake. All methods are safe for concurrent use.
@@ -86,6 +109,21 @@ type Machine struct {
 	isPlaying   bool
 	// holdUntil keeps console lines from running, like a dwell.
 	holdUntil time.Time
+	fw        Firmware
+	version   string
+	// isHalted is the firmware's halted flag, set by 0x18 or a limit hit
+	// and cleared by $X, $H or M999.
+	isHalted bool
+	// limitAxis is the axis whose hard limit is latched, 0 for none.
+	limitAxis byte
+	// hasLastProgress keeps CFW's P: after a job ends (cfw.go).
+	hasLastProgress bool
+	statusFrom      time.Time
+	freezes         []Freeze
+	droppedA1       []byte
+	requests        []string
+	jogs            int
+	lastJogEnd      string
 
 	// txEnd is when the transmitter is free again and outAt the model time
 	// output starts at while the run goroutine handles an event; both are
@@ -102,6 +140,8 @@ type Machine struct {
 	deferred     []string
 	retry        *time.Timer
 	noticeTimer  *time.Timer
+	ctl          chan func()
+	cfwRun
 }
 
 type input struct {
@@ -122,24 +162,35 @@ type consoleEntry struct {
 
 // New starts a fake machine in state Idle with a plugged-in port.
 func New(opts Options) *Machine {
-	if opts.Version == "" {
-		opts.Version = defaultVersion
+	if opts.RealisticRx && opts.Firmware == Community220 {
+		panic("fakemachine: RealisticRx models the stock receive path only")
 	}
 	if opts.RetryIdle == 0 {
 		opts.RetryIdle = defaultRetryIdle
+	}
+	if opts.JogKeepAlive == 0 {
+		opts.JogKeepAlive = defaultJogKeepAlive
+	}
+	if opts.Blackout == 0 {
+		opts.Blackout = scaleDuration(cfwBlackout, max(opts.TimeScale, 1))
 	}
 	m := &Machine{
 		opts:        opts,
 		in:          make(chan input, inputQueueLen),
 		done:        make(chan struct{}),
 		state:       "Idle",
+		fw:          opts.Firmware,
+		version:     versionOf(opts, opts.Firmware),
 		diag:        defaultDiag(),
 		files:       make(map[string][]byte, len(opts.Files)),
 		retry:       time.NewTimer(time.Hour),
 		noticeTimer: time.NewTimer(time.Hour),
+		ctl:         make(chan func()),
 	}
 	m.retry.Stop()
 	m.noticeTimer.Stop()
+	m.stepTimer = time.NewTimer(time.Hour)
+	m.stepTimer.Stop()
 	if opts.RealisticRx {
 		if m.opts.TimeScale == 0 {
 			m.opts.TimeScale = 1
@@ -187,6 +238,7 @@ func (m *Machine) Replug() {
 		m.link.close()
 	}
 	m.link = newLink(m.rxTick())
+	m.statusFrom = time.Now().Add(m.opts.StatusDelay)
 	m.wg.Add(2)
 	go func(l *link) { defer m.wg.Done(); l.writeLoop() }(m.link)
 	go func(l *link) { defer m.wg.Done(); m.readLoop(l) }(m.link)
@@ -324,6 +376,7 @@ func (m *Machine) run() {
 	defer m.wg.Done()
 	defer m.retry.Stop()
 	defer m.noticeTimer.Stop()
+	defer m.stepTimer.Stop()
 	var pass <-chan time.Time
 	if m.rx != nil {
 		defer m.rx.timer.Stop()
@@ -343,6 +396,10 @@ func (m *Machine) run() {
 			m.retryIdle()
 		case <-m.noticeTimer.C:
 			m.finishCancel()
+		case <-m.stepTimer.C:
+			m.stepDue()
+		case fn := <-m.ctl:
+			fn()
 		}
 		if m.rx != nil {
 			m.rxSchedule()
@@ -351,6 +408,9 @@ func (m *Machine) run() {
 }
 
 func (m *Machine) accept(in input) {
+	if m.unheard(in) {
+		return
+	}
 	// The SD-open window comes first: a frame the firmware never read
 	// cannot also be the one a FIFO overrun loses.
 	if in.at.Before(m.discardUntil) || m.consumeDrop(in.f) {
@@ -365,7 +425,14 @@ func (m *Machine) accept(in input) {
 	m.mu.Lock()
 	m.received = append(m.received, in.f)
 	m.mu.Unlock()
+	if m.holdBehind(in) {
+		return
+	}
+	m.decode(in)
+}
 
+// decode handles a received frame once the firmware gets to it.
+func (m *Machine) decode(in input) {
 	if m.xfer != nil {
 		m.transferFrame(in)
 		return
@@ -389,6 +456,14 @@ func (m *Machine) accept(in input) {
 			return
 		}
 		m.countDiagnoses(in.f.Payload)
+		if m.isCFW() {
+			// One frame is one console line, `\n` included
+			// (22/modules/communication/SerialConsole.cpp:259-270).
+			if len(in.f.Payload) != 0 {
+				m.handleLine(string(in.f.Payload), in.at)
+			}
+			return
+		}
 		// B0 is queued exactly like an A2 console line (§2).
 		m.processLines(strings.Split(string(in.f.Payload), "\n"), in.at)
 	default:
@@ -414,27 +489,24 @@ func (m *Machine) consumeDrop(f frame.Frame) bool {
 
 // realtime handles A1 bytes (SerialConsole.cpp:159-175).
 func (m *Machine) realtime(b byte) {
+	if m.isCFW() && m.cfwRealtime(b) {
+		return
+	}
 	m.mu.Lock()
 	state := m.state
 	switch b {
 	case '?':
-		status := fmt.Sprintf(statusFormat, state)
-		if m.isPlaying {
-			status = strings.Replace(status, "|C:", playingField+"|C:", 1)
+		if time.Now().Before(m.statusFrom) {
+			m.mu.Unlock()
+			return
 		}
+		status := m.statusLocked()
 		m.mu.Unlock()
 		m.send(frame.Frame{Type: frame.TypeStatus, Payload: []byte(status)})
 		return
 	case 0x18:
-		// Halt prints in every state, but Tool/Pause/Sleep/Wait outrank
-		// Alarm in the reported state (Kernel.cpp:229-253).
-		switch state {
-		case "Tool", "Pause", "Sleep", "Wait":
-		default:
-			m.state = "Alarm"
-		}
 		m.mu.Unlock()
-		m.send(frame.Text("ALARM: Abort during cycle\r\n"))
+		m.halt(m.haltText())
 		return
 	case '!':
 		if state == "Idle" || state == "Run" {
@@ -448,15 +520,44 @@ func (m *Machine) realtime(b byte) {
 	m.mu.Unlock()
 }
 
+// statusLocked renders the 81 reply.
+func (m *Machine) statusLocked() string {
+	if m.fw == Community220 {
+		return m.cfwStatusLocked()
+	}
+	status := fmt.Sprintf(statusFormat, m.state)
+	if m.isPlaying {
+		status = strings.Replace(status, "|C:", playingField+"|C:", 1)
+	}
+	return status
+}
+
+// halt models a halt (0x18 or a limit hit) that prints text.
+func (m *Machine) halt(text string) {
+	m.mu.Lock()
+	m.isHalted = true
+	// Halt prints in every state, but Tool/Pause/Sleep/Wait outrank
+	// Alarm in the reported state (Kernel.cpp:229-253).
+	switch m.state {
+	case "Tool", "Pause", "Sleep", "Wait":
+	default:
+		m.state = "Alarm"
+	}
+	m.mu.Unlock()
+	m.send(frame.Text(text))
+	m.haltSteps()
+}
+
 // processLines runs console lines in order, like the firmware's console
-// queue (SerialConsole.cpp:212-228). Lines that arrive while a transfer or
-// its cancel notice is pending wait until it ends.
+// queue (SerialConsole.cpp:212-228). Lines that arrive while a transfer, its
+// cancel notice or a blocking step (an abort drain) is pending wait until it
+// ends.
 func (m *Machine) processLines(lines []string, at time.Time) {
 	for _, line := range lines {
 		if line == "" {
 			continue
 		}
-		if m.xfer != nil || m.notice != "" {
+		if m.xfer != nil || m.notice != "" || m.step != nil {
 			m.deferred = append(m.deferred, line)
 			continue
 		}
@@ -471,20 +572,33 @@ func (m *Machine) processLines(lines []string, at time.Time) {
 
 func (m *Machine) handleLine(line string, at time.Time) {
 	if r, ok := m.opts.Script[line]; ok {
+		if m.isCFW() {
+			m.runScripted(r)
+			return
+		}
 		m.reply(r.Delay, r.Frames...)
 		return
 	}
 	cmd, arg, _ := strings.Cut(line, " ")
+	m.recordRequest(line, cmd)
 	m.mu.Lock()
 	state := m.state
+	isHalted := m.isHalted
 	m.mu.Unlock()
+	if isHalted && playerCommands[cmd] {
+		// FW/modules/utils/player/Player.cpp:278, 22/modules/utils/player/Player.cpp:521.
+		return
+	}
+	if m.isCFW() && m.cfwLine(line, cmd, arg, state) {
+		return
+	}
 	switch {
 	case cmd == "upload":
 		m.startUpload(unescapePath(arg), at)
 	case cmd == "download":
 		m.startDownload(unescapePath(arg))
 	case line == "version":
-		m.reply(0, frame.Text("version = "+m.opts.Version+"\n"))
+		m.reply(0, frame.Text("version = "+m.versionReply()+"\n"))
 	case line == "model":
 		m.reply(0, frame.Text("model = CA1, C1, 0, 0\n"))
 	case line == "ftype":
@@ -500,13 +614,24 @@ func (m *Machine) handleLine(line string, at time.Time) {
 	case cmd == "ls":
 		m.reply(0, m.listing(arg)...)
 	case strings.HasPrefix(line, "$J"):
-		// A successful jog prints nothing (SimpleShell.cpp:354-357).
+		m.jog(line)
+	case strings.HasPrefix(line, "$F"), strings.HasPrefix(line, "$O"):
+		// Stock has no override commands (FW/.../SimpleShell.cpp:359-361).
+		m.reply(0, frame.Text("error:Invalid statement\n"))
 	case line == "$X":
-		if state == "Alarm" {
-			m.setState("Idle")
+		if state == "Alarm" || isHalted {
+			m.unlock()
 			m.reply(0, frame.Text("[Caution: Unlocked]\nok\n"))
 		}
 	case line == "$H" || strings.ContainsRune("GMTS", rune(line[0])):
+		switch line {
+		case "$H":
+			m.home()
+		case "M999":
+			if isHalted {
+				m.unlock()
+			}
+		}
 		m.applySwitches(line)
 		m.reply(0, frame.Text("ok\r\n"))
 	case cmd == "config-set":
@@ -516,6 +641,11 @@ func (m *Machine) handleLine(line string, at time.Time) {
 	case line == "abort":
 		m.abort(state)
 	case line == "suspend":
+		if !m.jobActive(state) {
+			// FW/.../Player.cpp:875-877, 22/.../Player.cpp:1316-1319.
+			m.reply(0, frame.Text("Can not suspend when not playing file!\n"))
+			return
+		}
 		m.setState("Pause")
 		m.reply(0, frame.Text("Suspending , waiting for queue to empty...\n"))
 	case line == "resume":
@@ -538,15 +668,43 @@ func (m *Machine) setState(s string) {
 	m.state = s
 }
 
-// abort models Player.cpp:504-556; Run and Pause stand for "playing".
+// abort models Player.cpp:504-556 (22/.../Player.cpp:734-806). With an
+// AbortDrain it waits in Wait for the queue to empty before its text; CFW
+// clears is_playing before that wait, stock only after it.
 func (m *Machine) abort(state string) {
-	if state != "Run" && state != "Pause" {
+	if !m.jobActive(state) {
 		m.reply(0, frame.Text("Not currently playing\r\n"))
 		return
 	}
-	m.setState("Idle")
-	m.SetPlaying(false)
-	m.reply(0, frame.Text("Aborted playing or paused file. \r\n"))
+	m.buffered = nil
+	m.mu.Lock()
+	if m.fw == Community220 {
+		m.isPlaying = false
+		m.hasLastProgress = true
+	}
+	m.mu.Unlock()
+	finish := func() {
+		m.setState("Idle")
+		m.SetPlaying(false)
+		m.reply(0, frame.Text("Aborted playing or paused file. \r\n"))
+	}
+	if m.opts.AbortDrain == 0 {
+		finish()
+		return
+	}
+	m.setState("Wait")
+	m.startStep(stepAbortDrain, m.opts.AbortDrain, finish)
+}
+
+// jobActive is the firmware's playing_file; Run and Pause stand for it on
+// stock, and CFW's is_playing counts too.
+func (m *Machine) jobActive(state string) bool {
+	if state == "Run" || state == "Pause" {
+		return true
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.fw == Community220 && m.isPlaying
 }
 
 func (m *Machine) configSet(arg string) {

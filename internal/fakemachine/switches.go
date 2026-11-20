@@ -1,9 +1,12 @@
 package fakemachine
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/V2arK/carvera-gateway/internal/frame"
 )
 
 // diagFields is the field order of the firmware's diagnose reply
@@ -87,7 +90,8 @@ func (m *Machine) SetPlaying(isPlaying bool) {
 // HoldConsole keeps queued console lines from running for d while frames
 // are still received and `?` answered, as during a G4 dwell, $H, a tool
 // change or probing (protocol.md "Firmware behaviour observed on
-// hardware"). RealisticRx only.
+// hardware"). RealisticRx, or CFW, where it is a blocking step that holds
+// the next A2 or B0 and everything behind it (cfw.go).
 func (m *Machine) HoldConsole(d time.Duration) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -169,9 +173,172 @@ func (m *Machine) ringUsed() int {
 func (m *Machine) countDiagnoses(payload []byte) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.fw == Community220 {
+		if string(payload) == "diagnose" {
+			m.diagnoses++
+		}
+		return
+	}
 	for line := range strings.SplitSeq(string(payload), "\n") {
 		if line == "diagnose" {
 			m.diagnoses++
 		}
 	}
+}
+
+// playerCommands are the console commands the player module handles; it
+// ignores them all while the firmware is halted.
+var playerCommands = map[string]bool{
+	"play": true, "progress": true, "abort": true, "suspend": true, "resume": true,
+	"goto": true, "buffer": true, "upload": true, "download": true,
+}
+
+// jogMove is a parsed `$J` line.
+type jogMove struct {
+	isContinuous bool
+	deltas       map[byte]float64
+}
+
+// parseJog follows the firmware's `$J` parser, which splits at spaces only
+// (FW/.../SimpleShell.cpp:1967-1995, 22/.../SimpleShell.cpp:2703-2790); on
+// error it returns the reply text. Stock takes only axes and F.
+func parseJog(line string, isCFW bool) (jogMove, string) {
+	j := jogMove{deltas: map[byte]float64{}}
+	tokens := strings.Split(line, " ")[1:]
+	for _, p := range tokens {
+		if p == "" {
+			continue
+		}
+		if isCFW && len(p) == 2 && p[0] == '-' {
+			switch upper(p[1]) {
+			case 'C':
+				j.isContinuous = true
+			case 'R':
+			default:
+				return j, fmt.Sprintf("error:illegal option %c\n", p[1])
+			}
+			continue
+		}
+		ax := upper(p[0])
+		if ax == 'F' || (isCFW && ax == 'S') {
+			continue
+		}
+		if !strings.ContainsRune("XYZABC", rune(ax)) {
+			return j, fmt.Sprintf("error:bad axis %c\n", ax)
+		}
+		j.deltas[ax] = leadingFloat(p[1:])
+	}
+	if isCFW && !j.moves() {
+		return j, "error:no delta jog specified\n"
+	}
+	return j, ""
+}
+
+func (j jogMove) moves() bool {
+	for _, d := range j.deltas {
+		if d != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func upper(c byte) byte {
+	if c >= 'a' && c <= 'z' {
+		return c - 'a' + 'A'
+	}
+	return c
+}
+
+// leadingFloat parses the number at the start of s like strtof, 0 if none.
+func leadingFloat(s string) float64 {
+	end := 0
+	for end < len(s) && strings.ContainsRune("+-.0123456789", rune(s[end])) {
+		end++
+	}
+	for ; end > 0; end-- {
+		if v, err := strconv.ParseFloat(s[:end], 64); err == nil {
+			return v
+		}
+	}
+	return 0
+}
+
+// jog runs a stock `$J`; a successful one prints nothing (SimpleShell.cpp:354-357).
+func (m *Machine) jog(line string) {
+	j, errText := parseJog(line, false)
+	if errText != "" {
+		m.reply(0, frame.Text(errText))
+		return
+	}
+	m.startJog(j)
+}
+
+// startJog counts a jog that moves and releases a latched limit when it
+// moves that axis off the switch.
+func (m *Machine) startJog(j jogMove) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.jogs++
+	if m.limitAxis != 0 && j.deltas[m.limitAxis] < 0 {
+		m.releaseLimitLocked()
+	}
+}
+
+// releaseLimitLocked ends a latched limit once the axis leaves the switch
+// (22/modules/tools/endstops/Endstops.cpp:543-560).
+func (m *Machine) releaseLimitLocked() {
+	m.limitAxis = 0
+	if m.state == "Home" {
+		m.state = "Idle"
+	}
+}
+
+// unlock clears the halt ($X, M999). A latched limit keeps the endstop
+// module busy, which status reports as Home (22/libs/Kernel.cpp:254-269,
+// 22/.../Endstops.cpp:1756-1759; FW/libs/Kernel.cpp:244-245,
+// FW/.../Endstops.cpp:1502-1504).
+func (m *Machine) unlock() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.isHalted = false
+	if m.limitAxis != 0 {
+		m.state = "Home"
+		return
+	}
+	m.state = "Idle"
+}
+
+// home models a completed $H: it clears a halt and a latched limit.
+func (m *Machine) home() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.isHalted = false
+	m.limitAxis = 0
+	if m.state == "Alarm" || m.state == "Home" {
+		m.state = "Idle"
+	}
+}
+
+// TripLimit models a hard limit hit on axis while moving: the halt text,
+// state Alarm and the limit latched until a jog or $H moves off it
+// (FW/modules/tools/endstops/Endstops.cpp:598, 22/.../Endstops.cpp:600-608).
+func (m *Machine) TripLimit(axis byte) {
+	m.do(func() {
+		m.mu.Lock()
+		m.limitAxis = axis
+		prefix := "ALARM"
+		if m.fw == Community220 {
+			prefix = "ERROR"
+		}
+		m.mu.Unlock()
+		m.halt(fmt.Sprintf("%s: Hard limit +%c\n", prefix, axis))
+	})
+}
+
+// Jogs counts the jogs that started moving.
+func (m *Machine) Jogs() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.jogs
 }

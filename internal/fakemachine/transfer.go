@@ -59,9 +59,21 @@ type transfer struct {
 	last   *frame.Frame
 }
 
-func (m *Machine) busy() bool {
+func (m *Machine) busy(isUpload bool) bool {
 	if m.State() != "Run" {
 		return false
+	}
+	if m.isCFW() {
+		// A refused upload sends B5 alone, a refused download B5 and the busy
+		// text; both then drop input for the blackout
+		// (22/modules/utils/player/Player.cpp:1644-1656,2140-2154).
+		frames := []frame.Frame{{Type: frame.TypeFileCancel, Payload: fwCancel}}
+		if !isUpload {
+			frames = append(frames, frame.Text("error: Machine is busy.\r\n"))
+		}
+		m.reply(0, frames...)
+		m.blackoutUntil = time.Now().Add(m.opts.Blackout)
+		return true
 	}
 	// Player.cpp:1160-1170 (upload) and :1515-1528 (download).
 	m.reply(0, frame.Frame{Type: frame.TypeFileCancel, Payload: fwCancel}, frame.Text("error: Machine is busy.\r\n"))
@@ -69,7 +81,7 @@ func (m *Machine) busy() bool {
 }
 
 func (m *Machine) startUpload(path string, at time.Time) {
-	if m.busy() {
+	if m.busy(true) {
 		return
 	}
 	m.xfer = &transfer{upload: true, path: path, phase: waitMD5}
@@ -78,12 +90,19 @@ func (m *Machine) startUpload(path string, at time.Time) {
 }
 
 func (m *Machine) startDownload(path string) {
-	if m.busy() {
+	if m.busy(false) {
 		return
 	}
 	m.mu.Lock()
-	data, ok := m.files[path]
+	data, ok := m.files[storedPath(path)]
 	m.mu.Unlock()
+	if !ok && m.isCFW() {
+		// B5 at once, then the blackout, then the text
+		// (22/.../Player.cpp:2186-2193,2433-2444).
+		m.reply(0, frame.Frame{Type: frame.TypeFileCancel, Payload: fwCancel})
+		m.closeAfterBlackout("Error: failed to open file ["+path[:min(len(path), openFailPathMax)]+"]!\r\n", m.opts.Blackout)
+		return
+	}
 	if !ok {
 		// Player.cpp:1544-1545,1676-1678: B5 at once, the text after the
 		// firmware's 1 s safe_delay_ms, with the path cut to 30 bytes.
@@ -164,8 +183,13 @@ func (m *Machine) requestOrFinish() {
 	// The fake stores .lz uploads as received instead of decompressing;
 	// the name and messages match Player.cpp:1444-1464,1094-1116.
 	path, isLZ := strings.CutSuffix(x.path, lzSuffix)
+	if i := strings.Index(x.path, lzSuffix); m.isCFW() && i >= 0 {
+		// CFW keeps the B0's `\n` in the path and cuts at the first ".lz"
+		// (22/.../Player.cpp:2044-2050).
+		path, isLZ = x.path[:i], true
+	}
 	m.mu.Lock()
-	m.files[path] = x.data
+	m.files[storedPath(path)] = x.data
 	m.mu.Unlock()
 	if isLZ {
 		m.send(frame.Text("#Info: decompart = 1\r\n"))
@@ -219,7 +243,21 @@ func (m *Machine) retryIdle() {
 
 // cancel leaves the transfer on a host B5 without echoing B5. The notice
 // follows after safe_delay_ms, during which the idle loop still answers A1.
+// CFW instead drops all input until the notice, after a cancelled upload has
+// also closed and deleted its files (22/.../Player.cpp:1819-1823,2003-2027,
+// 2400-2444).
 func (m *Machine) cancel() {
+	if m.isCFW() {
+		isUpload := m.xfer.upload
+		m.xfer = nil
+		m.retry.Stop()
+		if isUpload {
+			m.closeAfterBlackout("Info: Upload canceled by Controller!\r\n", m.opts.CancelSDDelay+m.opts.Blackout)
+			return
+		}
+		m.closeAfterBlackout("Info: Download canceled by Controller!\r\n", m.opts.Blackout)
+		return
+	}
 	if m.xfer.upload {
 		m.notice = "error: upload canceled\r\n"
 	} else {
@@ -229,6 +267,18 @@ func (m *Machine) cancel() {
 	m.retry.Stop()
 	m.noticeTimer.Reset(cancelNoticeDelay)
 }
+
+// closeAfterBlackout drops all input for d, then prints text (CFW).
+func (m *Machine) closeAfterBlackout(text string, d time.Duration) {
+	m.blackoutUntil = time.Now().Add(d)
+	m.notice = text
+	m.noticeTimer.Reset(d)
+}
+
+// storedPath is the file a transfer path names: CFW keeps a B0's trailing
+// `\n` in its path (22/libs/utils.cpp:124-150), which the fake drops for the
+// file store.
+func storedPath(path string) string { return strings.TrimRight(path, "\n") }
 
 func (m *Machine) finishCancel() {
 	if m.notice == "" {

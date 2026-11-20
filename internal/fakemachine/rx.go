@@ -194,9 +194,9 @@ func (m *Machine) rxAdvance(now time.Time) {
 func (m *Machine) rxPass(p time.Time) {
 	m.rx.clock = p
 	if !m.rx.isReadNext && len(m.rx.lines) != 0 && !m.consoleHeldAt(p) {
-		if m.xfer != nil || m.notice != "" {
-			// A line the firmware has not run yet waits for the transfer like
-			// one that arrived during it.
+		if m.xfer != nil || m.notice != "" || m.step != nil {
+			// A line the firmware has not run yet waits for the transfer or
+			// the drain like one that arrived during it.
 			m.deferred = append(m.deferred, m.rx.lines...)
 			m.rx.lines = nil
 			return
