@@ -735,8 +735,10 @@ and would freeze status and halt for the rest of the step. A1 bytes are never he
 - **Drain:** while the last status is younger than 1.5 s and shows `Wait` (only `abort`
   and `suspend` set it, `22/.../Player.cpp:771,1323`, and both drains end on their own or
   on a halt), no client line, priority line or transfer grant is written; nor until a
-  status answers a `?` written after the last `abort` or `suspend`, because CFW prints
-  `Suspending` before it sets `Wait` (`22/.../Player.cpp:1321-1323`).
+  status answers a `?` written after the last `abort` or `suspend` (after a status loss,
+  only a reply that counts as status proof), because CFW prints `Suspending` before it
+  sets `Wait` (`22/.../Player.cpp:1321-1323`). The continuous-jog rule uses the same
+  replies.
 - **A blocking line in flight:** (bounded by that line's 120 s limit, and cleared by a
   confirmed halt) while a client's 120 s transaction (`$H`, `G28`, `M6`,
   probing, `G4`, `M400`, …) is in flight, priority lines are held too (client lines and

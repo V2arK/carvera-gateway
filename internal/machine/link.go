@@ -244,8 +244,8 @@ type Link struct {
 	lastJogClient uint64
 	isLastJogOpen bool
 	// lastLineSeq is the write sequence of the last A2 line written, and
-	// lastStatusSeq that of the last `?` a status answered: a status says
-	// nothing about a line written after its `?`.
+	// lastStatusSeq that of the last `?` at or above proofFloor a status
+	// answered: a status says nothing about a line written after its `?`.
 	lastLineSeq   uint64
 	lastStatusSeq uint64
 	// drainSeq is the write sequence of the last abort or suspend: until a
@@ -636,7 +636,9 @@ func (l *Link) route(it frame.Item) {
 		// loss resets the kind first, so this reply counts towards the next.
 		l.expireStatus(now)
 		answered := l.unanswered
-		if answered != nil {
+		if answered != nil && answered.seq >= l.proofFloor {
+			// After a status loss a reply below the floor may answer the
+			// expired `?`: it must not release the drain hold or a jog.
 			l.lastStatusSeq = answered.seq
 		}
 		l.noteFirmware(f.Payload, it.Wire)

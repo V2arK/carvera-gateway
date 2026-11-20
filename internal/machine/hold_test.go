@@ -341,3 +341,30 @@ func TestHeldLineRefusedAfterQueueLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestStaleReplyAfterStatusLossKeepsDrainHeld(t *testing.T) {
+	l, _ := newLoggedBareLink(t)
+	routeStatus(l, cfwShapedStatus)
+	routeStatus(l, cfwShapedStatus)
+	l.drainSeq = 20
+	l.unanswered = &pollRecord{seq: 19, at: time.Now().Add(-l.cfg.StatusAnswerExpiry)}
+	l.expireStatus(time.Now())
+	// The first reply after the loss is matched to a `?` written after the
+	// abort, but may answer the expired one.
+	l.unanswered = &pollRecord{seq: 21, at: time.Now()}
+	routeStatus(l, cfwShapedStatus)
+	if !l.isDrainHeld(time.Now()) {
+		t.Fatal("drain hold released by the first reply after a status loss")
+	}
+	// The first `?` written after that reply sets the floor (writePoll); its
+	// reply counts.
+	if !l.isProofFloorPending {
+		t.Fatal("no proof floor pending after the first reply")
+	}
+	l.proofFloor, l.isProofFloorPending = 22, false
+	l.unanswered = &pollRecord{seq: 22, at: time.Now()}
+	routeStatus(l, cfwShapedStatus)
+	if l.isDrainHeld(time.Now()) {
+		t.Fatal("drain hold kept after a reply above the proof floor showing Idle")
+	}
+}
