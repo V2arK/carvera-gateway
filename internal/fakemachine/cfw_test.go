@@ -10,7 +10,7 @@ import (
 	"github.com/V2arK/carvera-gateway/internal/frame"
 )
 
-const cfwIdleStatus = "<Idle|MPos:0.0000,0.0000,0.0000,0.0000,0.0000|WPos:0.0000,0.0000,0.0000,0.0000,0.0000|R:0.0000|G:0|F:0.0,3000.0,100.0|S:0.0,0.0,100.0,0,24.5,31.0,0,0,0|T:1,0.000,-1,0|W:0.00|C:2,0,0,1>\n"
+const cfwIdleStatus = "<Idle|MPos:0.0000,0.0000,0.0000,0.0000,0.0000|WPos:0.0000,0.0000,0.0000,0.0000,0.0000|R:0.0000|G:0|F:0.0,3000.0,100.0|S:0.0,0.0,100.0,0,24.5,31.0,0,0,0|T:1,0.000,-1,0|W:0.00|C:2,0,0,1|PWM:0.000>\n"
 
 // quickReply bounds replies that must not wait behind a blocking step.
 const quickReply = 50 * time.Millisecond
@@ -468,5 +468,57 @@ func TestFakeRecordsTakeoverRequests(t *testing.T) {
 	h.expect(frame.TypeText, "ok\r\n")
 	if got := m.Requests(); len(got) != 2 || got[0] != "baud 921600" || got[1] != "M485.1" {
 		t.Fatalf("Requests() = %q", got)
+	}
+}
+
+func TestFakeCFWHaltDuringSuspendDrain(t *testing.T) {
+	// on_halt aborts the still-playing job first, then the suspend's drain
+	// returns (22/.../Player.cpp:148-149,805-806,1328-1329).
+	opts := cfwOptions()
+	opts.AbortDrain = time.Second
+	m, h := newMachine(t, opts)
+	m.StartJob("/sd/gcodes/a.nc")
+	h.cmd("suspend")
+	h.expect(frame.TypeText, "Suspending , waiting for queue to empty...\n")
+	waitState(t, m, "Wait", quickReply)
+	h.rt(0x18)
+	h.expect(frame.TypeText, "ERROR: Abort during cycle\r\n")
+	h.expect(frame.TypeText, "Aborted by halt\n")
+	h.expect(frame.TypeText, "Suspend aborted by halt\n")
+	if s := m.State(); s != "Alarm" {
+		t.Fatalf("state = %q, want Alarm", s)
+	}
+}
+
+func TestFakeCFWHaltEndsDwellAndHold(t *testing.T) {
+	cases := []struct {
+		name  string
+		block func(m *Machine, h *host)
+	}{
+		{"dwell", func(_ *Machine, h *host) { h.cmd("G4 S1") }},
+		{"hold", func(m *Machine, _ *host) { m.HoldConsole(time.Hour) }},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			opts := cfwOptions()
+			opts.Script = map[string]Reply{"G4 S1": {Delay: time.Second, Frames: []frame.Frame{frame.Text("ok\r\n")}}}
+			m, h := newMachine(t, opts)
+			c.block(m, h)
+			time.Sleep(200 * time.Millisecond)
+			// The halt is decoded because no line is held yet; once it
+			// returns the dwell, a line runs at once.
+			h.rt(0x18)
+			h.expect(frame.TypeText, "ERROR: Abort during cycle\r\n")
+			start := time.Now()
+			h.cmd("version")
+			h.expect(frame.TypeText, "version = 2.2.0c\n")
+			if el := time.Since(start); el > quickReply {
+				t.Fatalf("line after the halt ran after %v, want within %v", el, quickReply)
+			}
+			if got := m.Freezes(); len(got) != 0 {
+				t.Fatalf("Freezes() = %v, want none after the halt freed the main loop", got)
+			}
+			h.expectSilence()
+		})
 	}
 }

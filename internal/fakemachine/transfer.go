@@ -268,7 +268,11 @@ func (m *Machine) cancel() {
 	m.noticeTimer.Reset(cancelNoticeDelay)
 }
 
-// closeAfterBlackout drops all input for d, then prints text (CFW).
+// closeAfterBlackout drops all input for d, then prints text (CFW). For a
+// cancelled upload d includes CancelSDDelay; the firmware has its receive
+// interrupt off then, so up to 16 bytes wait in the UART FIFO and are read
+// when the blackout starts (22/.../Player.cpp:2007-2024). That FIFO is not
+// modelled: input sent during the SD delay is dropped too.
 func (m *Machine) closeAfterBlackout(text string, d time.Duration) {
 	m.blackoutUntil = time.Now().Add(d)
 	m.notice = text

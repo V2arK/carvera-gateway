@@ -565,6 +565,15 @@ func TestFakeAbortDrainsQueue(t *testing.T) {
 
 func TestFakeHaltDuringAbortDrain(t *testing.T) {
 	const drain = 500 * time.Millisecond
+	// Each firmware's own order: stock runs ON_HALT, whose re-entered abort
+	// prints first, before the halt text (FW/.../SerialConsole.cpp:349-357,
+	// FW/.../Player.cpp:104-111,519-523; protocol.md:319); CFW prints the
+	// halt text, then on_halt's `Suspend cleared`, then the drain returns
+	// (22/.../SerialConsole.cpp:243-254, 22/.../Player.cpp:152-159,805-806).
+	want := map[Firmware][]string{
+		Stock108:     {"Aborted by halt\n", "ALARM: Abort during cycle\r\n", "Aborted by halt\n"},
+		Community220: {"ERROR: Abort during cycle\r\n", "Suspend cleared\n", "Aborted by halt\n"},
+	}
 	for _, fw := range firmwares {
 		t.Run(fw.name, func(t *testing.T) {
 			m, h := newMachine(t, Options{Firmware: fw.fw, AbortDrain: drain})
@@ -573,15 +582,70 @@ func TestFakeHaltDuringAbortDrain(t *testing.T) {
 			h.cmd("abort")
 			waitState(t, m, "Wait", quickReply)
 			h.rt(0x18)
-			// The idle loop prints the halt text; the abort handler's drain
-			// then returns and prints its own (22/.../Player.cpp:777-781).
-			h.expect(frame.TypeText, fw.halt)
-			h.expect(frame.TypeText, "Aborted by halt\n")
+			for _, text := range want[fw.fw] {
+				h.expect(frame.TypeText, text)
+			}
 			time.Sleep(drain - time.Since(start))
 			h.expectSilence()
 			if s := m.State(); s != "Alarm" {
 				t.Fatalf("state after the halted drain = %q, want Alarm", s)
 			}
+		})
+	}
+}
+
+func TestFakeLimitWhilePlayingAbortsJob(t *testing.T) {
+	// The limit text comes first, then Player::on_halt aborts the job
+	// (FW/.../Endstops.cpp:594-605, FW/.../Player.cpp:104-111,519-523;
+	// 22/.../Endstops.cpp:600-608, 22/.../Player.cpp:144-150,777-781).
+	for _, fw := range firmwares {
+		t.Run(fw.name, func(t *testing.T) {
+			m, h := newMachine(t, Options{Firmware: fw.fw})
+			m.StartJob("/sd/gcodes/a.nc")
+			m.TripLimit('X')
+			prefix := map[Firmware]string{Stock108: "ALARM", Community220: "ERROR"}[fw.fw]
+			h.expect(frame.TypeText, prefix+": Hard limit +X\n")
+			h.expect(frame.TypeText, "Aborted by halt\n")
+			p := progress(h.status())
+			if isEnded := map[Firmware]bool{Stock108: p == nil, Community220: len(p) == 5 && p[3] == "0"}[fw.fw]; !isEnded {
+				t.Fatalf("P: after the limit hit = %v, want the job ended", p)
+			}
+		})
+	}
+}
+
+func TestFakeStockAlreadySuspended(t *testing.T) {
+	m, h := newMachine(t, Options{})
+	m.StartJob("/sd/gcodes/a.nc")
+	h.cmd("suspend")
+	h.expect(frame.TypeText, "Suspending , waiting for queue to empty...\n")
+	h.cmd("suspend")
+	h.expect(frame.TypeText, "Already suspended!\n")
+}
+
+func TestFakeAbortOfSuspendedJobSkipsDrain(t *testing.T) {
+	for _, fw := range firmwares {
+		t.Run(fw.name, func(t *testing.T) {
+			m, h := newMachine(t, Options{Firmware: fw.fw, AbortDrain: time.Hour})
+			m.StartJob("/sd/gcodes/a.nc")
+			m.SetState("Pause")
+			h.cmd("abort")
+			h.expect(frame.TypeText, "Aborted playing or paused file. \r\n")
+		})
+	}
+}
+
+func TestFakeJogUsageAndAxisRange(t *testing.T) {
+	for _, fw := range firmwares {
+		t.Run(fw.name, func(t *testing.T) {
+			_, h := newMachine(t, Options{Firmware: fw.fw})
+			h.cmd("$J")
+			f := h.next()
+			if f.Type != frame.TypeText || !strings.HasPrefix(string(f.Payload), "usage: $J ") {
+				t.Fatalf("got %02X %q, want the $J usage", f.Type, f.Payload)
+			}
+			h.cmd("$J C1")
+			h.expect(frame.TypeText, "error:axis out of range C\n")
 		})
 	}
 }

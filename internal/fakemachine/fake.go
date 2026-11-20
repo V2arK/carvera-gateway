@@ -506,7 +506,7 @@ func (m *Machine) realtime(b byte) {
 		return
 	case 0x18:
 		m.mu.Unlock()
-		m.halt(m.haltText())
+		m.halt(m.haltText(), false)
 		return
 	case '!':
 		if state == "Idle" || state == "Run" {
@@ -532,9 +532,15 @@ func (m *Machine) statusLocked() string {
 	return status
 }
 
-// halt models a halt (0x18 or a limit hit) that prints text.
-func (m *Machine) halt(text string) {
+// halt models a halt (0x18, or a limit hit when isLimit) that prints text.
+// Stock's idle loop runs ON_HALT before it prints the 0x18 text
+// (FW/modules/communication/SerialConsole.cpp:349-357); CFW prints first
+// (22/.../SerialConsole.cpp:243-254), and a limit hit prints before ON_HALT
+// on both (FW/.../Endstops.cpp:594-605, 22/.../Endstops.cpp:600-608).
+func (m *Machine) halt(text string, isLimit bool) {
 	m.mu.Lock()
+	isTextFirst := isLimit || m.fw == Community220
+	before := m.state
 	m.isHalted = true
 	// Halt prints in every state, but Tool/Pause/Sleep/Wait outrank
 	// Alarm in the reported state (Kernel.cpp:229-253).
@@ -544,7 +550,13 @@ func (m *Machine) halt(text string) {
 		m.state = "Alarm"
 	}
 	m.mu.Unlock()
-	m.send(frame.Text(text))
+	if isTextFirst {
+		m.send(frame.Text(text))
+	}
+	m.playerOnHalt(isLimit, before)
+	if !isTextFirst {
+		m.send(frame.Text(text))
+	}
 	m.haltSteps()
 }
 
@@ -641,6 +653,11 @@ func (m *Machine) handleLine(line string, at time.Time) {
 	case line == "abort":
 		m.abort(state)
 	case line == "suspend":
+		if state == "Pause" {
+			// FW/.../Player.cpp:870-873.
+			m.reply(0, frame.Text("Already suspended!\n"))
+			return
+		}
 		if !m.jobActive(state) {
 			// FW/.../Player.cpp:875-877, 22/.../Player.cpp:1316-1319.
 			m.reply(0, frame.Text("Can not suspend when not playing file!\n"))
@@ -688,7 +705,9 @@ func (m *Machine) abort(state string) {
 		m.SetPlaying(false)
 		m.reply(0, frame.Text("Aborted playing or paused file. \r\n"))
 	}
-	if m.opts.AbortDrain == 0 {
+	// A suspended job's queue is already empty, so the wait returns at once
+	// (FW/.../Player.cpp:515-519, 22/.../Player.cpp:770-774).
+	if m.opts.AbortDrain == 0 || state == "Pause" {
 		finish()
 		return
 	}

@@ -41,8 +41,10 @@ const (
 )
 
 // cfwStatusFormat adds R: and G: after WPos and a fourth T: value
-// (22/libs/Kernel.cpp:386-436); P: goes before C: (:458-466,509).
-const cfwStatusFormat = "<%s|MPos:0.0000,0.0000,0.0000,0.0000,0.0000|WPos:0.0000,0.0000,0.0000,0.0000,0.0000|R:0.0000|G:0|F:0.0,3000.0,100.0|S:0.0,0.0,100.0,0,24.5,31.0,0,0,0|T:1,0.000,-1,0|W:0.00%s|C:2,0,0,1>\n"
+// (22/libs/Kernel.cpp:386-436); P: goes before C: (:458-466,509) and PWM:
+// after it (:513-518). The `|H:<reason>` printed while halted (:501-506) is
+// not modelled, as on stock.
+const cfwStatusFormat = "<%s|MPos:0.0000,0.0000,0.0000,0.0000,0.0000|WPos:0.0000,0.0000,0.0000,0.0000,0.0000|R:0.0000|G:0|F:0.0,3000.0,100.0|S:0.0,0.0,100.0,0,24.5,31.0,0,0,0|T:1,0.000,-1,0|W:0.00%s|C:2,0,0,1|PWM:0.000>\n"
 
 // P: is played,pct,secs,is_playing,parsed; after a job ends or is aborted it
 // stays with is_playing 0 until the next play (22/.../Player.cpp:744-749,1068-1073,1142-1185).
@@ -65,7 +67,14 @@ type Freeze struct {
 type stepKind int
 
 const (
+	// stepBlock waits without checking for a halt: cat's delay and its
+	// chunks (22/.../SimpleShell.cpp:778-819).
 	stepBlock stepKind = iota
+	// stepScript is a scripted line and stepHold a HoldConsole: dwells,
+	// M400, homing and probing, whose waits end on a halt
+	// (22/modules/robot/Robot.cpp:636-638, 22/modules/robot/Conveyor.cpp:89-95).
+	stepScript
+	stepHold
 	stepFeed
 	stepAbortDrain
 	stepSuspendDrain
@@ -206,7 +215,7 @@ func (m *Machine) mainLoopBlocked() bool {
 		return true
 	}
 	if d := time.Until(m.consoleHoldEnd()); d > 0 {
-		m.startStep(stepBlock, d, nil)
+		m.startStep(stepHold, d, nil)
 		return true
 	}
 	m.mu.Lock()
@@ -275,17 +284,47 @@ func (m *Machine) release() {
 	}
 }
 
+// playerOnHalt models Player::on_halt (FW/.../Player.cpp:104-120,
+// 22/.../Player.cpp:144-160): a playing job is aborted with `Aborted by
+// halt`, and on CFW a drain left waiting prints `Suspend cleared`. Stock's
+// job is still playing during its abort drain (FW/.../Player.cpp:506-525).
+// A plain stock 0x18 while a job plays prints nothing here: the fake has not
+// modelled that case and the stock wire record depends on it.
+func (m *Machine) playerOnHalt(isLimit bool, before string) {
+	cfw := m.isCFW()
+	if cfw {
+		m.buffered = nil
+	}
+	isDraining := m.step != nil && m.step.kind == stepAbortDrain
+	m.mu.Lock()
+	isStockPlaying := m.isPlaying || before == "Run" || before == "Pause"
+	var text string
+	switch {
+	case cfw && m.isPlaying, !cfw && (isDraining || (isLimit && isStockPlaying)):
+		m.isPlaying = false
+		m.hasLastProgress = cfw
+		text = "Aborted by halt\n"
+	case cfw && m.state == "Wait":
+		m.state = "Alarm"
+		text = "Suspend cleared\n"
+	}
+	m.mu.Unlock()
+	if text != "" {
+		m.reply(0, frame.Text(text))
+	}
+}
+
 // haltSteps ends the steps a halt ends: drains and a continuous jog print
-// their halt texts (FW/.../Player.cpp:519-523, 22/.../Player.cpp:777-781,
-// 1328-1330, 22/.../SimpleShell.cpp:2955,3016). On CFW the halt also aborts
-// a playing job (22/.../Player.cpp:144-150).
+// their halt texts after the player's (FW/.../Player.cpp:519-523,
+// 22/.../Player.cpp:777-781,1328-1330, 22/.../SimpleShell.cpp:2955,3016);
+// dwells and holds just return. A halted scripted line's frames are dropped:
+// whether the firmware still answers the line is not verified.
 func (m *Machine) haltSteps() {
 	isStopped := false
 	if s := m.step; s != nil {
 		switch s.kind {
 		case stepAbortDrain:
 			m.stopStep()
-			m.SetPlaying(false)
 			m.leaveWait()
 			m.reply(0, frame.Text("Aborted by halt\n"))
 		case stepSuspendDrain:
@@ -295,24 +334,16 @@ func (m *Machine) haltSteps() {
 		case stepJog:
 			m.stopStep()
 			m.endJog("halt")
-		case stepFeed:
+		case stepFeed, stepScript, stepHold:
 			m.stopStep()
 		}
 		isStopped = m.step == nil
 	}
 	if m.isCFW() {
-		m.buffered = nil
 		m.mu.Lock()
-		wasPlaying := m.isPlaying
-		if wasPlaying {
-			m.isPlaying = false
-			m.hasLastProgress = true
-		}
+		m.holdUntil = time.Time{}
 		m.mu.Unlock()
-		if wasPlaying {
-			m.reply(0, frame.Text("Aborted by halt\n"))
-		}
-		isStopped = isStopped || wasPlaying
+		isStopped = true
 	}
 	if isStopped {
 		m.afterStep()
@@ -419,7 +450,7 @@ func (m *Machine) runScripted(r Reply) {
 		m.reply(0, r.Frames...)
 		return
 	}
-	m.startStep(stepBlock, r.Delay, func() { m.reply(0, r.Frames...) })
+	m.startStep(stepScript, r.Delay, func() { m.reply(0, r.Frames...) })
 }
 
 // cfwSuspend follows 22/.../Player.cpp:1311-1335; its drain lasts AbortDrain.

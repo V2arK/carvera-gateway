@@ -199,13 +199,27 @@ type jogMove struct {
 	deltas       map[byte]float64
 }
 
+// jogUsage is what `$J` without arguments prints
+// (FW/.../SimpleShell.cpp:1967-1970, 22/.../SimpleShell.cpp:2722-2726).
+var jogUsage = map[bool]string{
+	false: "usage: $J X0.01 [F0.5] - axis can be XYZABC, optional speed is scale of max_rate\n",
+	true:  "usage: $J [-c] X0.01 [S0.5|Fnnn] - axis can be XYZABC, optional speed is scale of max_rate or feedrate. -c turns on continuous jog mode\n",
+}
+
+// airAxes are the Air's five motors; C names a sixth it lacks.
+const airAxes = "XYZAB"
+
 // parseJog follows the firmware's `$J` parser, which splits at spaces only
 // (FW/.../SimpleShell.cpp:1967-1995, 22/.../SimpleShell.cpp:2703-2790); on
 // error it returns the reply text. Stock takes only axes and F.
 func parseJog(line string, isCFW bool) (jogMove, string) {
 	j := jogMove{deltas: map[byte]float64{}}
-	tokens := strings.Split(line, " ")[1:]
-	for _, p := range tokens {
+	// shift_parameter skips the command word; an empty rest is usage.
+	_, rest, _ := strings.Cut(line, " ")
+	if strings.Trim(rest, " ") == "" {
+		return j, jogUsage[isCFW]
+	}
+	for _, p := range strings.Split(rest, " ") {
 		if p == "" {
 			continue
 		}
@@ -225,6 +239,9 @@ func parseJog(line string, isCFW bool) (jogMove, string) {
 		}
 		if !strings.ContainsRune("XYZABC", rune(ax)) {
 			return j, fmt.Sprintf("error:bad axis %c\n", ax)
+		}
+		if !strings.ContainsRune(airAxes, rune(ax)) {
+			return j, fmt.Sprintf("error:axis out of range %c\n", ax)
 		}
 		j.deltas[ax] = leadingFloat(p[1:])
 	}
@@ -332,7 +349,7 @@ func (m *Machine) TripLimit(axis byte) {
 			prefix = "ERROR"
 		}
 		m.mu.Unlock()
-		m.halt(fmt.Sprintf("%s: Hard limit +%c\n", prefix, axis))
+		m.halt(fmt.Sprintf("%s: Hard limit +%c\n", prefix, axis), true)
 	})
 }
 
