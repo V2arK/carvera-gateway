@@ -137,6 +137,13 @@ func (l *Link) writeNext(now time.Time) bool {
 	l.expireHeldPriority(now)
 	l.releaseHeldPriority()
 	l.replayRealtime(now)
+	// A `*` read is out of band: it waits for no line, line hold or
+	// input blackout, only for the gate like any A1 byte.
+	if l.isStarRead() {
+		if isDue, _ := l.diagReadDue(now); isDue {
+			l.startDiagRead()
+		}
+	}
 	if l.conn == nil || now.Before(l.quietUntil) {
 		return false
 	}
@@ -166,9 +173,9 @@ func (l *Link) writeNext(now time.Time) bool {
 	// inside the transfer, a draining abort (a B0 then is useless on stock
 	// and freezes halt on Community Firmware) and a held priority line.
 	isOpenWaiting := l.pendingOpen != nil && l.halt == nil && l.pendingPriority == nil && l.heldPriority == nil
-	// The gateway's own diagnose read goes only when no client line waits.
+	// The gateway's own A2 diagnose read goes only when no client line waits.
 	isReadDue := false
-	if !isOpenWaiting && len(l.queue) == 0 {
+	if !isOpenWaiting && len(l.queue) == 0 && !l.isStarRead() {
 		isReadDue, _ = l.diagReadDue(now)
 	}
 	if !isOpenWaiting && len(l.queue) == 0 && !isReadDue {
@@ -413,6 +420,7 @@ func (l *Link) armGate(now time.Time) {
 		consider(l.quietUntil)
 		isReadDue, readAt := l.diagReadDue(now)
 		consider(readAt)
+		isReadDue = isReadDue && !l.isStarRead()
 		for _, t := range l.queue {
 			if t.isJog {
 				consider(t.queued.Add(l.cfg.JogQueueMax))

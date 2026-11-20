@@ -11,6 +11,7 @@ import (
 
 	"github.com/V2arK/carvera-gateway/internal/fakemachine"
 	"github.com/V2arK/carvera-gateway/internal/frame"
+	"github.com/V2arK/carvera-gateway/internal/proto"
 	"github.com/V2arK/carvera-gateway/internal/trace"
 )
 
@@ -459,4 +460,110 @@ func TestDiagFrameDuringSessionPushedAfterIt(t *testing.T) {
 	for c := uint64(1); c <= 2; c++ {
 		h.waitFor(eventually, "push after the session", func() bool { return h.sink.count(diagTo(c, "|L:1,")) == 1 })
 	}
+}
+
+// Tests for diagnose reads by the A1 byte `*` on Community Firmware
+// (docs/design.md "Community Firmware support", rule 4).
+
+const (
+	// designStarReadExpiry is how long an unanswered `*` blocks the next read.
+	designStarReadExpiry = time.Second
+	// starAnswerWithin bounds a request answered by a `*` read: no line to
+	// wait for, only the out-of-band gate and the fake's reply.
+	starAnswerWithin = 200 * time.Millisecond
+)
+
+var isStarWrite = isA1('*')
+
+func TestCFWDiagnoseReadIsStar(t *testing.T) {
+	h := newHarness(t, cfwOptions(fakemachine.Options{}))
+	h.waitKind(proto.FirmwareCommunity)
+	start := time.Now()
+	h.diagnose(1, 1)
+	if el := time.Since(start); el > starAnswerWithin {
+		t.Fatalf("diagnose answered %v after the request, want within %v", el, starAnswerWithin)
+	}
+	if n := h.received(isStarWrite); n != 1 {
+		t.Fatalf("fake received %d `*`, want 1", n)
+	}
+	if n := h.wire.count(isDiagWrite); n != 0 {
+		t.Fatalf("gateway wrote %d A2 diagnose reads on Community Firmware, want 0", n)
+	}
+}
+
+func TestCFWDiagnoseDuringJob(t *testing.T) {
+	h := newJobHarness(t, bothFirmwares[1], fakemachine.Options{FeedBlock: time.Second},
+		syncClients, refreshEvery(200*time.Millisecond))
+	h.link.Join(1)
+	h.waitFor(eventually, "first push", func() bool { return h.sink.count(diagTo(1, "")) == 1 })
+	reads := h.wire.count(isStarWrite)
+	h.m.SetDiag("F", "1,80")
+	h.waitFor(eventually, "fan push", func() bool { return h.sink.count(diagTo(1, "|F:1,80|")) == 1 })
+	if n := h.wire.count(isStarWrite); n <= reads {
+		t.Fatalf("gateway wrote no `*` read while the job played")
+	}
+	if n := h.wire.count(isDiagWrite); n != 0 {
+		t.Fatalf("gateway wrote %d A2 diagnose reads during the job, want 0", n)
+	}
+	if f := h.m.Freezes(); len(f) != 0 {
+		t.Fatalf("freezes %+v, want none", f)
+	}
+}
+
+func TestCFWLostStarRetriedAfterOneSecond(t *testing.T) {
+	h := newHarness(t, cfwOptions(fakemachine.Options{}))
+	h.waitKind(proto.FirmwareCommunity)
+	h.m.DropNext(isStarWrite, 1)
+	h.link.Diagnose(1)
+	h.waitFor(eventually, "second `*`", func() bool { return h.wire.count(isStarWrite) == 2 })
+	first, _ := h.writeTime(isStarWrite, 0)
+	second, _ := h.writeTime(isStarWrite, 1)
+	if d := second.Sub(first); d < designStarReadExpiry || d > designStarReadExpiry+writtenAtOnce {
+		t.Fatalf("second `*` written %v after the lost one, want %v", d, designStarReadExpiry)
+	}
+	h.waitFor(designRequestWait, "reply from the second read", func() bool { return h.sink.count(diagTo(1, "")) == 1 })
+}
+
+func TestNoDiagnoseWhileKindUnknown(t *testing.T) {
+	const statusDelay = 500 * time.Millisecond
+	for _, fw := range bothFirmwares {
+		t.Run(fw.name, func(t *testing.T) {
+			h := newHarness(t, fakemachine.Options{Firmware: fw.fw, StatusDelay: statusDelay}, syncClients)
+			h.link.Join(1)
+			h.link.Diagnose(1)
+			isRead := func(f frame.Frame) bool { return isStarWrite(f) || isDiagWrite(f) }
+			time.Sleep(statusDelay - 100*time.Millisecond)
+			if h.firmware() != proto.FirmwareUnknown {
+				t.Fatal("kind known before the fake answered any status")
+			}
+			if n := h.wire.count(isRead); n != 0 {
+				t.Fatalf("gateway wrote %d diagnose reads while the kind was unknown, want 0", n)
+			}
+			h.waitKind(fw.kind)
+			h.waitFor(eventually, "read once the kind is known", func() bool { return h.wire.count(isRead) >= 1 })
+		})
+	}
+}
+
+func TestStockDiagnoseUnchanged(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	h.diagnose(1, 1)
+	if n := h.wire.count(isDiagWrite); n != 1 {
+		t.Fatalf("gateway wrote %d A2 diagnose reads on stock, want 1", n)
+	}
+	if n := h.wire.count(isStarWrite); n != 0 {
+		t.Fatalf("gateway wrote %d `*` on stock, want 0", n)
+	}
+}
+
+func TestCFWStarReadNotHeldByBlackout(t *testing.T) {
+	h := newJobHarness(t, bothFirmwares[1], fakemachine.Options{Blackout: fakeBlackout}, designBlackout)
+	ended := refusedDownload(h)
+	time.Sleep(time.Until(ended.Add(100 * time.Millisecond)))
+	asked := time.Now()
+	h.link.Diagnose(1)
+	checkWrittenWithin(t, h, '*', 0, asked, realtimeWithin)
+	// The fake drops that `*` in its blackout; the read after the expiry
+	// answers the request.
+	h.waitFor(designRequestWait, "reply", func() bool { return h.sink.count(diagTo(1, "")) == 1 })
 }

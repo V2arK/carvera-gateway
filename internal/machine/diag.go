@@ -2,6 +2,7 @@ package machine
 
 import (
 	"bytes"
+	"slices"
 	"time"
 
 	"github.com/V2arK/carvera-gateway/internal/frame"
@@ -13,6 +14,13 @@ import (
 // from one device stays stale on the others. The link keeps one copy, shares
 // reads among clients and, with Config.SyncClients, pushes changes
 // (docs/design.md "Switch state (diagnose)").
+//
+// On Community Firmware a read is the A1 byte `*`, which the firmware
+// answers from its idle loop with the same 82 frame as the console diagnose
+// (22/libs/MakeraControl.h:13-14, 22/modules/communication/SerialConsole.cpp:234-240,376-383):
+// an out-of-band frame through the gate, not a transaction, so neither a
+// running step nor a line hold delays it. Stock reads with the A2 line;
+// while the kind is unknown nothing is read.
 
 const (
 	diagnoseLine = "diagnose"
@@ -25,6 +33,8 @@ const (
 	// diagReadWait ends a read's transaction when its reply is late, so the
 	// queue moves on; the read itself stays outstanding.
 	diagReadWait = 500 * time.Millisecond
+	// starRead is the A1 byte that asks Community Firmware for diagnose.
+	starRead = '*'
 	// diagRequestWait bounds how long a client request waits, counted from
 	// the request; then it gets the last cached frame.
 	diagRequestWait = 2 * time.Second
@@ -61,6 +71,9 @@ type diagState struct {
 type diagRead struct {
 	gen uint64
 	at  time.Time
+	// expiry is how long the read blocks the next one unanswered, by the
+	// kind it was written for.
+	expiry time.Duration
 }
 
 // diagClient is one connected client's view: the last 82 it received and
@@ -220,11 +233,11 @@ func (l *Link) diagReadDue(now time.Time) (bool, time.Time) {
 	// A pending priority line (a draining abort too) or a held one waits
 	// for the firmware's console: a read now would land behind it.
 	if l.conn == nil || l.session != nil || l.halt != nil || l.pendingPriority != nil || l.heldPriority != nil ||
-		len(d.clients) == 0 {
+		len(d.clients) == 0 || l.firmware == proto.FirmwareUnknown || l.isStarQueued() {
 		return false, time.Time{}
 	}
 	if d.read != nil {
-		return false, d.read.at.Add(l.cfg.DiagReadExpiry)
+		return false, d.read.at.Add(d.read.expiry)
 	}
 	if l.isDiagWanted() {
 		return true, time.Time{}
@@ -249,18 +262,60 @@ func (l *Link) diagReadDue(now time.Time) (bool, time.Time) {
 	return false, next
 }
 
-// expireDiagRead gives up on a read unanswered for DiagReadExpiry.
+// expireDiagRead gives up on a read unanswered for its expiry.
 func (l *Link) expireDiagRead(now time.Time) {
-	if r := l.diag.read; r != nil && now.Sub(r.at) >= l.cfg.DiagReadExpiry {
-		l.log.Warn("diagnose read unanswered; reading again allowed", "after", l.cfg.DiagReadExpiry)
+	if r := l.diag.read; r != nil && now.Sub(r.at) >= r.expiry {
+		l.log.Warn("diagnose read unanswered; reading again allowed", "after", r.expiry)
 		l.diag.read = nil
 	}
 }
 
-// startDiagRead writes the gateway's own diagnose as an internal
+// isStarRead reports whether reads are the A1 byte `*`, written through the
+// out-of-band queue instead of the line path.
+func (l *Link) isStarRead() bool {
+	return l.firmware == proto.FirmwareCommunity
+}
+
+func isStarFrame(o *oobFrame) bool {
+	return o.f.Type == frame.TypeCtrlSingle && len(o.f.Payload) == 1 && o.f.Payload[0] == starRead
+}
+
+// isStarQueued reports a `*` read waiting for the gate; it becomes the
+// outstanding read once written.
+func (l *Link) isStarQueued() bool {
+	return slices.ContainsFunc(l.oob, isStarFrame)
+}
+
+// startDiagRead starts the gateway's own diagnose read for the kind.
+func (l *Link) startDiagRead() {
+	switch l.firmware {
+	case proto.FirmwareCommunity:
+		l.queueStarRead()
+	case proto.FirmwareStock:
+		l.startLineRead()
+	default:
+		// diagReadDue rules out a read while the kind is unknown.
+	}
+}
+
+// queueStarRead queues `*` for the gate. It is dropped if a session starts
+// first: inside a transfer the firmware would take it for transfer data.
+func (l *Link) queueStarRead() {
+	l.log.Debug("queueing diagnose read", "origin", gatewayOrigin, "byte", string(rune(starRead)), "dirty", l.diag.isDirty)
+	l.queueOOB(&oobFrame{
+		f:       frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{starRead}},
+		isStale: func() bool { return l.session != nil },
+		sent: func() {
+			l.diag.read = &diagRead{gen: l.diag.gen, at: l.lastOOB, expiry: l.cfg.StarReadExpiry}
+			l.diag.lastRead = l.lastOOB
+		},
+	})
+}
+
+// startLineRead writes the gateway's own diagnose as an internal
 // transaction: not a client's line, so never refused and outside every
 // client's queue limits.
-func (l *Link) startDiagRead() {
+func (l *Link) startLineRead() {
 	rule := proto.EndRuleFor(diagnoseLine)
 	rule.Limit = diagReadWait
 	t := &txn{client: gatewayClient, text: diagnoseLine, rule: rule, done: make(chan struct{}), isGateway: true}
@@ -272,7 +327,7 @@ func (l *Link) startDiagRead() {
 		return
 	}
 	now := time.Now()
-	l.diag.read = &diagRead{gen: gen, at: now}
+	l.diag.read = &diagRead{gen: gen, at: now, expiry: l.cfg.DiagReadExpiry}
 	l.diag.lastRead = now
 }
 

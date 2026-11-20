@@ -88,6 +88,11 @@ type Config struct {
 	// tool change or probing, and stacked reads would fill its 255-byte
 	// console ring and push out abort or suspend.
 	DiagReadExpiry time.Duration
+	// StarReadExpiry is how long an unanswered `*` read (Community
+	// Firmware) blocks the next one: `*` only sets a flag and takes no ring
+	// space (22/modules/communication/SerialConsole.cpp:379), so a lost one
+	// must not hide endstop and e-stop changes for DiagReadExpiry.
+	StarReadExpiry time.Duration
 	// CatQuiet ends a `cat` on Community Firmware this long after its last
 	// output: cat pumps the idle loop while it prints, so the status end
 	// would cut it short (22/modules/utils/simpleshell/SimpleShell.cpp:796-814).
@@ -125,6 +130,7 @@ func DefaultConfig() Config {
 		PriorityResend:     2500 * time.Millisecond,
 		DiagRefresh:        10 * time.Second,
 		DiagReadExpiry:     time.Minute,
+		StarReadExpiry:     time.Second,
 		CatQuiet:           300 * time.Millisecond,
 		JogQueueMax:        400 * time.Millisecond,
 		JogStopMemory:      time.Second,
