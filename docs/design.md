@@ -217,14 +217,14 @@ support" says so and wins:
     (while an abort is held, pending or draining, every later priority line gets the
     "already in progress" text), and the sender of a held line that a newer one replaces
     gets 90 `<word> not sent: replaced by a later <word>; halt stops at once\n`. When the
-    pending line is confirmed or dropped, the held one is written if it still means
-    something: after an abort is confirmed or draining a held `suspend`/`resume` is
-    dropped (its sender gets the "already in progress" text); otherwise it is written, subject to the holds of
-    "Community Firmware support". Two different priority lines written back to back would
-    otherwise sit at the firmware together, and the second, decoded while the first
-    drains, freezes halt (a `suspend`, then an `abort` pressed one second later while the
-    machine still shows `Run`). On stock a new line still replaces a pending one, as
-    below, except that it never replaces an abort.
+    pending line is confirmed or dropped, the held one is written, subject to the holds
+    of "Community Firmware support"; no held line waits behind a pending abort, since
+    every line that comes while one is pending gets the "already in progress" text. Two
+    different priority lines written back to back would otherwise sit at the firmware
+    together, and the second, decoded while the first drains, freezes halt (a `suspend`,
+    then an `abort` pressed one second later while the machine still shows `Run`). On
+    stock a new line still replaces a pending one, as below, except that it never
+    replaces an abort.
   - **A halt clears priority lines.** A confirmed halt drops the pending and any held
     priority line without a warning: after a halt the firmware ignores console lines
     (`22/modules/utils/player/Player.cpp:521`, stock `Player.cpp:278`). For the same reason,

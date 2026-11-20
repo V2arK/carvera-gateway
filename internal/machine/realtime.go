@@ -362,9 +362,10 @@ const (
 	priorityHaltStopsText       = "; halt stops at once\n"
 )
 
-// Priority writes abort, suspend or resume from a client ahead of the queue
-// without waiting for the in-flight transaction, then re-sends it until
-// confirmed (docs/design.md "Realtime and priority").
+// Priority sends abort, suspend or resume from a client ahead of the queue
+// without waiting for the in-flight transaction; priority decides whether it
+// is written, held (priorityHold) or refused, and how it is re-sent
+// (docs/design.md "Realtime and priority").
 func (l *Link) Priority(o Origin, text string) {
 	l.post(l.prio, func() { l.priority(o, text) })
 }
@@ -446,8 +447,8 @@ func (l *Link) isBlockingLineInFlight() bool {
 }
 
 // holdPriority keeps p until its hold ends; a newer line replaces a held
-// one (never a held abort, priority), and the replaced line's sender is
-// told. The sender learns at once, so the button does not look dead.
+// one (never a held abort), and the replaced line's sender is told. The
+// sender learns at once, so the button does not look dead.
 func (l *Link) holdPriority(p *priorityLine, reason string) {
 	if old := l.heldPriority; old != nil {
 		if reason == "" {
@@ -465,8 +466,10 @@ func (l *Link) holdPriority(p *priorityLine, reason string) {
 // releaseHeldPriority writes the held line once nothing holds it. pump
 // runs it before any queued client line, and out-of-band frames go first,
 // so it reaches the firmware ahead of them. A halt being confirmed keeps it
-// held: the halt then drops it. A halted firmware ignores it, as a new line
-// (priority).
+// held: the halt then drops it. A halted firmware ignores it, as it does a
+// new line. A held line never duplicates the pending one: priority refuses
+// such a line before holding it, and writes no new pending line while one
+// is held.
 func (l *Link) releaseHeldPriority() {
 	h := l.heldPriority
 	if h == nil || l.conn == nil || l.halt != nil || l.priorityHold() != "" {
@@ -475,10 +478,6 @@ func (l *Link) releaseHeldPriority() {
 	l.heldPriority = nil
 	if l.isHaltedStatus(time.Now()) {
 		l.refusePriority(h, notSentHaltedText(h.word), "machine halted")
-		return
-	}
-	if p := l.pendingPriority; p != nil && isDuplicatePriority(p, h) {
-		l.refusePriority(h, inProgressText(p.word), "already in progress")
 		return
 	}
 	l.log.Info("releasing held priority line", "line", h.text, "client", h.origin.Client)
@@ -681,7 +680,6 @@ func (l *Link) notePriorityStatus(answered *pollRecord, now time.Time) {
 		p.isDraining = true
 		l.log.Info(abortAcceptedMessage, "client", p.origin.Client)
 		l.diagTrigger("abort accepted")
-		l.dropHeldBehindAbort()
 		return
 	}
 	if !isProof || state == waitState || p.isQueued || l.firmware == proto.FirmwareStock || l.isBlockingLineInFlight() {
@@ -691,15 +689,6 @@ func (l *Link) notePriorityStatus(answered *pollRecord, now time.Time) {
 		return
 	}
 	l.resendPriority(p)
-}
-
-// dropHeldBehindAbort answers a held line that an abort taken up made
-// pointless.
-func (l *Link) dropHeldBehindAbort() {
-	if h := l.heldPriority; h != nil {
-		l.heldPriority = nil
-		l.refusePriority(h, inProgressText(abortWord), "abort in progress")
-	}
 }
 
 // confirmPriority ends the pending priority line that payload confirms;
@@ -712,9 +701,6 @@ func (l *Link) confirmPriority(payload []byte) {
 	}
 	l.pendingPriority = nil
 	l.diagTrigger("priority line confirmed")
-	if p.word == abortWord {
-		l.dropHeldBehindAbort()
-	}
 }
 
 // clearPriorityLines drops the pending and held priority lines without a
