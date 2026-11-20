@@ -234,8 +234,7 @@ func (l *Link) isHeadReady(t *txn, now time.Time) bool {
 	if !t.isJog {
 		return true
 	}
-	_, isFresh := l.cache.Get(now, l.cfg.StatusMaxAge)
-	return isFresh && l.lastStatusSeq > l.lastLineSeq && l.cache.State() == idleState
+	return l.lastStatusSeq > l.lastLineSeq && l.freshState(now) == idleState
 }
 
 // isLineHeld reports a hold of A2 lines and B0 grants on Community Firmware
@@ -266,8 +265,7 @@ func (l *Link) isDrainHeld(now time.Time) bool {
 	if l.lastStatusSeq < l.drainSeq {
 		return true
 	}
-	_, isFresh := l.cache.Get(now, l.cfg.StatusMaxAge)
-	return isFresh && l.cache.State() == waitState
+	return l.freshState(now) == waitState
 }
 
 // replayRealtime writes again, once the input-blackout hold has ended, the

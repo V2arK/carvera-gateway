@@ -542,8 +542,15 @@ func firstWord(text string) string {
 
 // isHaltedStatus reports a fresh status showing Alarm.
 func (l *Link) isHaltedStatus(now time.Time) bool {
-	_, isFresh := l.cache.Get(now, l.cfg.StatusMaxAge)
-	return isFresh && l.cache.State() == alarmState
+	return l.freshState(now) == alarmState
+}
+
+// freshState returns the cached state, or "" if the status is not fresh.
+func (l *Link) freshState(now time.Time) string {
+	if _, isFresh := l.cache.Get(now, l.cfg.StatusMaxAge); !isFresh {
+		return ""
+	}
+	return l.cache.State()
 }
 
 // writePriority makes p the pending line and hands its first write to the

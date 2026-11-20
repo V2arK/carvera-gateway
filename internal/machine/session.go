@@ -369,10 +369,6 @@ func isDecompressFailure(text string) bool {
 }
 
 func isClosingText(text string) bool {
-	for _, c := range closingTexts {
-		if strings.HasPrefix(text, c) {
-			return true
-		}
-	}
-	return strings.HasPrefix(text, closingErrorPrefix) && !strings.HasSuffix(text, retrySuffix)
+	return slices.ContainsFunc(closingTexts, func(c string) bool { return strings.HasPrefix(text, c) }) ||
+		(strings.HasPrefix(text, closingErrorPrefix) && !strings.HasSuffix(text, retrySuffix))
 }
