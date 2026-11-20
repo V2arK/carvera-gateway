@@ -110,8 +110,10 @@ func TestLinesWaitForStatusAfterExpiry(t *testing.T) {
 	}
 	version := h.link.Submit(1, "version")
 	for i, d := range dones {
-		// Well inside the 5 s transaction limit: each ends on its marker.
-		h.waitClosed(d, busy+time.Second+500*time.Millisecond, fmt.Sprintf("config-set %d", i))
+		// Well inside the 5 s transaction limit: each ends on its marker. The
+		// budget covers the expiry, the resync and the firmware kind being told
+		// again by two agreeing replies after the status loss.
+		h.waitClosed(d, busy+2*time.Second, fmt.Sprintf("config-set %d", i))
 		if n := h.sink.count(deliveredText(1, fmt.Sprintf("sd: k%d has been set", i))); n != 1 {
 			t.Fatalf("config-set %d got %d replies, want 1", i, n)
 		}
