@@ -3,6 +3,7 @@ package machine
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -332,12 +333,20 @@ func (l *Link) isBlackoutHeld(now time.Time) bool {
 }
 
 // noteBlackoutText ends the hold on the closing text, and restarts it from
-// the busy text the firmware prints before a download's blackout.
+// the busy text the firmware prints before a download's blackout. A failed
+// decompression of an .lz upload starts it: the firmware sent B4 before it
+// decompressed, then prints decompress's error and enters the upload error
+// path's blackout (22/modules/utils/player/Player.cpp:1564-1569,1585-1595,
+// 2048-2055,2024-2027).
 func (l *Link) noteBlackoutText(payload []byte, now time.Time) {
+	text := strings.TrimSpace(string(payload))
+	if isDecompressFailure(text) {
+		l.startBlackout(now)
+		return
+	}
 	if !l.blackout.isOpen || !now.Before(l.blackout.until) {
 		return
 	}
-	text := strings.TrimSpace(string(payload))
 	switch {
 	case strings.HasPrefix(text, blackoutBusyText):
 		l.blackout.until = now.Add(l.cfg.InputBlackout)
@@ -345,6 +354,14 @@ func (l *Link) noteBlackoutText(payload []byte, now time.Time) {
 		l.blackout.isOpen = false
 		l.log.Debug("input blackout over: closing text", "text", text)
 	}
+}
+
+// decompressFailures are the texts decompress prints when it fails; it
+// prints nothing else (Player.cpp:1505-1521,1564-1569,1585-1595).
+var decompressFailures = []string{"decompress!", "Error: failed to create file [", "Error: decompress file sum check error."}
+
+func isDecompressFailure(text string) bool {
+	return slices.ContainsFunc(decompressFailures, func(p string) bool { return strings.HasPrefix(text, p) })
 }
 
 func isClosingText(text string) bool {

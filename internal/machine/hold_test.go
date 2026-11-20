@@ -156,8 +156,10 @@ const (
 	writtenAtOnce = 300 * time.Millisecond
 )
 
-// writeUntracked writes text as an A2 the link does not know of, as an
-// abort sent before a gateway restart would be.
+// writeUntracked writes text as an A2 the link does not know of. It stands
+// for a drain no client line asked for: an M600 in the job file or the
+// machine's pause button runs suspend and sets Wait the same way
+// (22/modules/utils/player/Player.cpp:500,1048,1223).
 func (h *harness) writeUntracked(text string) {
 	h.t.Helper()
 	h.link.do(func() {
@@ -191,6 +193,22 @@ func TestCFWHoldsLinesInWait(t *testing.T) {
 		if at, _ := h.wroteAt(isA2(text)); at.Before(left) {
 			t.Fatalf("%s written %v before the fake left Wait", text, left.Sub(at))
 		}
+	}
+	if f := h.m.Freezes(); len(f) != 0 {
+		t.Fatalf("freezes %+v, want none", f)
+	}
+}
+
+func TestCFWHoldsLinesBehindTrackedAbort(t *testing.T) {
+	h := newJobHarness(t, bothFirmwares[1], fakemachine.Options{AbortDrain: testDrain})
+	h.link.Priority(Origin{Client: 2}, "abort")
+	// Queued before any status shows the drain.
+	move := h.link.Submit(1, "G0 X1")
+	h.waitFor(eventually, "abort written", func() bool { return h.wire.count(isA2("abort")) == 1 })
+	left := h.waitLeftState(waitState)
+	h.waitClosed(move, eventually, "G0 X1")
+	if at, _ := h.wroteAt(isA2("G0 X1")); at.Before(left) {
+		t.Fatalf("G0 X1 written %v before the abort drain ended", left.Sub(at))
 	}
 	if f := h.m.Freezes(); len(f) != 0 {
 		t.Fatalf("freezes %+v, want none", f)

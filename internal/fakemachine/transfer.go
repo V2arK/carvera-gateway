@@ -188,6 +188,16 @@ func (m *Machine) requestOrFinish() {
 		// (22/.../Player.cpp:2044-2050).
 		path, isLZ = x.path[:i], true
 	}
+	if isLZ && m.isCFW() && m.opts.DecompressFail {
+		// decompress prints its error, then the upload error path closes
+		// with the blackout and its own text (22/.../Player.cpp:1564-1569,
+		// 1585-1595,2048-2055,2024-2027).
+		m.send(frame.Text("Error: decompress file sum check error."))
+		m.xfer = nil
+		m.retry.Stop()
+		m.closeAfterBlackout("error: error in decompressing file!\r\n", m.opts.Blackout)
+		return
+	}
 	m.mu.Lock()
 	m.files[storedPath(path)] = x.data
 	m.mu.Unlock()

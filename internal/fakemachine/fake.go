@@ -85,6 +85,9 @@ type Options struct {
 	// CancelSDDelay (CFW) is the time a cancelled upload spends closing and
 	// deleting its files before the blackout.
 	CancelSDDelay time.Duration
+	// DecompressFail (CFW) makes every .lz upload fail to decompress after
+	// the B4 exchange, which starts the blackout.
+	DecompressFail bool
 }
 
 // Machine is the fake. All methods are safe for concurrent use.
