@@ -236,9 +236,13 @@ type Link struct {
 	loggedFirmware proto.Firmware
 	// stopAt is when each client last sent a stop byte 0x19 that found no
 	// continuous jog of its own, and lastJogEnd when the last continuous jog
-	// transaction ended (realtime.go).
-	stopAt     map[uint64]time.Time
-	lastJogEnd time.Time
+	// transaction ended, lastJogClient whose it was and isLastJogOpen whether
+	// it ended without the firmware's ^Y, so the jog may still run
+	// (realtime.go).
+	stopAt        map[uint64]time.Time
+	lastJogEnd    time.Time
+	lastJogClient uint64
+	isLastJogOpen bool
 	// lastLineSeq is the write sequence of the last A2 line written, and
 	// lastStatusSeq that of the last `?` a status answered: a status says
 	// nothing about a line written after its `?`.

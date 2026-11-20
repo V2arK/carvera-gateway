@@ -53,9 +53,6 @@ const (
 	// tapLength the time between a tap's `$J -c` and its 0x19.
 	quickTaps = 3
 	tapLength = 2 * time.Millisecond
-	// stopSettle covers the stop byte reaching the link after the test
-	// sent it.
-	stopSettle = 100 * time.Millisecond
 	// m495Run is how long the buffered M495 blocks CFW's main loop.
 	m495Run = 3 * time.Second
 	// haltWithin is how soon a halt must act during the M495.
@@ -614,20 +611,14 @@ func TestQuickTapThenJog(t *testing.T) {
 	c := h.dial(t)
 	askVersion(t, c)
 	button := c.ContinuousJog()
-	var released time.Time
 	for i := range quickTaps {
 		if !button.Press("$J -c X1 F1000") {
 			t.Fatalf("tap %d not sent: the previous tap got no ^Y", i)
 		}
 		time.Sleep(tapLength)
 		button.Release()
-		released = time.Now()
 		h.waitFor(t, "^Y for the tap", button.IsCleared)
 	}
-	// A press within JogStopMemory of a tap whose 0x19 overtook its own
-	// `$J -c` is refused, and one within 500 ms of a 0x19 written with no
-	// jog running is skipped by the firmware; both end with ^Y.
-	time.Sleep(time.Until(released.Add(machine.DefaultConfig().JogStopMemory + stopSettle)))
 	jogs := h.m.Jogs()
 	if !button.Press("$J -c X-1 F1000") {
 		t.Fatal("the press after the taps was not sent")

@@ -255,9 +255,12 @@ support" says so and wins:
     running it only sets the firmware's stop flag, which makes the next `$J` of any client
     within 500 ms print `ok` and not move (`22/libs/MakeraControl.cpp:11-17`,
     `22/modules/utils/simpleshell/SimpleShell.cpp:2797-2806`). It removes the sender's
-    queued, not yet written `$J -c`; and when the sender has no `$J -c` queued or in
-    flight, the link remembers it, and a `$J -c` from that client that arrives within 1 s
-    after it is refused and never written.
+    queued, not yet written `$J -c`, and then is not written unless a `$J -c` is in flight
+    or the sender's own last jog ended less than 1 s ago without the firmware's `^Y` (it
+    was that press's release; a quick tap right after a jog would otherwise swallow the
+    next press); and when the sender has no `$J -c` queued or in flight, the link
+    remembers it, and a `$J -c` from that client that arrives within 1 s after it is
+    refused and never written.
     A quick tap sends `$J -c` and 0x19 a few ms apart, and the link runs realtime bytes
     before queued requests, so the release can reach the link before its own press
     (`internal/machine/link.go` `Run`, `CC/Controller.py:1820-1834`); written late, the

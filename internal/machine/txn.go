@@ -384,7 +384,9 @@ func (l *Link) endTxn(t *txn) {
 	}
 	if t.isJog {
 		l.lastJogEnd = time.Now()
-		if !t.acc.JogEndSeen() {
+		l.lastJogClient = t.client
+		l.isLastJogOpen = !t.acc.JogEndSeen()
+		if l.isLastJogOpen {
 			l.endJogFor(t)
 		}
 	}

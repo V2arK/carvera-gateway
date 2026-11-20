@@ -97,8 +97,9 @@ func (l *Link) Realtime(o Origin, b byte) {
 }
 
 func (l *Link) realtime(o Origin, b byte) {
+	isOwnJogRemoved := false
 	if b == jogStop {
-		l.noteJogStop(o.Client)
+		isOwnJogRemoved = l.noteJogStop(o.Client)
 	}
 	isCancelled := false
 	if l.session != nil {
@@ -125,6 +126,11 @@ func (l *Link) realtime(o Origin, b byte) {
 		// 22/modules/utils/simpleshell/SimpleShell.cpp:2797-2806).
 		l.log.Debug("dropping stop byte: no continuous jog", "client", o.Client)
 		return
+	case b == jogStop && isOwnJogRemoved && !l.mayRunJogOf(o.Client, time.Now()):
+		// It was the release of the press it removed; written, it would set
+		// the firmware's stop flag as above and swallow the next press.
+		l.log.Debug("dropping stop byte: it removed its own continuous jog", "client", o.Client)
+		return
 	case b == keepalive && (l.cur == nil || !l.cur.isJog || l.cur.client != o.Client):
 		// Another device's keepalive must not keep alive a jog whose owner
 		// has gone.
@@ -144,13 +150,14 @@ func (l *Link) realtime(o Origin, b byte) {
 	l.queueOOB(f)
 }
 
-// noteJogStop removes the client's continuous jogs not yet written, and,
-// when the client has no jog queued or in flight, remembers the stop: a
+// noteJogStop removes the client's continuous jogs not yet written, and
+// reports whether it removed one. When the client has no jog queued or in
+// flight, it remembers the stop: a
 // quick tap sends `$J -c` and 0x19 a few ms apart, and realtime bytes
 // overtake queued requests, so the release can reach the link before its
 // own press (CC/Controller.py:1820-1834); written late, the jog would start
 // after the release.
-func (l *Link) noteJogStop(client uint64) {
+func (l *Link) noteJogStop(client uint64) bool {
 	isRemoved := false
 	kept := l.queue[:0]
 	for _, t := range l.queue {
@@ -164,9 +171,10 @@ func (l *Link) noteJogStop(client uint64) {
 	clear(l.queue[len(kept):])
 	l.queue = kept
 	if isRemoved || (l.cur != nil && l.cur.isJog && l.cur.client == client) {
-		return
+		return isRemoved
 	}
 	l.stopAt[client] = time.Now()
+	return false
 }
 
 // isStopRemembered reports a stop byte from client younger than
@@ -190,6 +198,17 @@ func (l *Link) isJogStopWanted(now time.Time) bool {
 		return true
 	}
 	return !l.lastJogEnd.IsZero() && now.Sub(l.lastJogEnd) < jogStopAfterEnd
+}
+
+// mayRunJogOf reports whether a continuous jog may still be running that a
+// stop byte from client must reach: one is in flight, or client's own jog
+// ended less than jogStopAfterEnd ago without the firmware's ^Y (its 120 s
+// limit, or an `ok` or error), so the firmware may not have ended it.
+func (l *Link) mayRunJogOf(client uint64, now time.Time) bool {
+	if l.cur != nil && l.cur.isJog {
+		return true
+	}
+	return l.isLastJogOpen && l.lastJogClient == client && now.Sub(l.lastJogEnd) < jogStopAfterEnd
 }
 
 // startHalt queues 0x18 for the gate and starts the confirmation loop. The

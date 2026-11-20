@@ -112,8 +112,9 @@ but it cannot see them all. What this means in practice:
 - Continuous jog starts only when the machine is `Idle`. With the spindle on, or after
   `$X` while an axis still rests on a hard limit switch (status `Home`), a continuous-jog
   press is refused; use step jog or `$H` there. Step jog and `$H` work in both cases.
-- After a very short tap of continuous jog, a new press within about 1 s may not move.
-  The controller is told the jog ended, so release and press again.
+- Rarely, after a very short tap of continuous jog, a new press within about 1 s does not
+  move (the tap's release reached the gateway before the tap). The controller is told the
+  jog ended, so release and press again.
 - A line lost on the wire ends without a `transaction timed out` warning in the journal,
   unlike on stock firmware.
 
@@ -179,7 +180,7 @@ laptop. Steps 1-12 keep their numbers because review notes cite them. Record the
 4. Continuous jog on the Pi: it moves while held and stops within about 0.5 s of release;
    no line is written between `$J -c` and `^Y`; the laptop's status keeps updating. Tap
    the jog button as briefly as possible ten times: no motion after any release, and a
-   normal press-and-hold after the ten taps (wait about 1 s) still jogs, because the app
+   normal press-and-hold right after the ten taps still jogs, because the app
    got its `^Y` for every refused tap. Continuous jog from the phone, then turn the
    phone's Wi-Fi off: motion stops within about 0.5 s.
 5. `config-set sd <harmless key> <same value>`, then download `config.txt` and compare

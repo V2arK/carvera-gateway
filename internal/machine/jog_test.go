@@ -142,6 +142,36 @@ func TestQueuedJogRemovedByStop(t *testing.T) {
 	}
 }
 
+// A quick tap right after a jog: its stop byte removes its own queued press
+// and must not reach the firmware, where it would make the next press
+// within 500 ms print ok and not move.
+func TestQuickTapAfterJogKeepsNextPress(t *testing.T) {
+	h := cfwJogHarness(t, fakemachine.Options{})
+	first := h.link.Submit(jogOwner.Client, contJog)
+	h.waitFor(eventually, "jog at the fake", func() bool { return h.received(isA2(contJog)) == 1 })
+	h.link.Realtime(jogOwner, jogStop)
+	h.waitClosed(first, eventually, "first jog")
+	tap := h.link.Submit(jogOwner.Client, contJog)
+	h.link.do(func() {})
+	h.link.Realtime(jogOwner, jogStop)
+	h.waitClosed(tap, eventually, "removed tap")
+	press := h.link.Submit(jogOwner.Client, contJog)
+	h.waitFor(eventually, "press at the fake", func() bool { return h.received(isA2(contJog)) == 2 })
+	stop := make(chan struct{})
+	sent := keepAlive(h, jogOwner, stop)
+	time.Sleep(silence)
+	close(stop)
+	<-sent
+	if n := h.wire.count(isA1(jogStop)); n != 1 {
+		t.Fatalf("stop byte written %d times, want only the first jog's release", n)
+	}
+	if how, _ := h.m.LastJogEnd(); how == "skipped" || h.m.Jogs() != 2 {
+		t.Fatalf("press after the tap: %d jogs, last end %q; want it to move", h.m.Jogs(), how)
+	}
+	h.link.Realtime(jogOwner, jogStop)
+	h.waitClosed(press, eventually, "press")
+}
+
 func TestQueuedJogExpires(t *testing.T) {
 	h := cfwJogHarness(t, fakemachine.Options{Script: map[string]fakemachine.Reply{"G4 S1": okReply(time.Second)}})
 	h.link.Submit(9, "G4 S1")
