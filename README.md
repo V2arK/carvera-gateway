@@ -290,8 +290,9 @@ time) in `.superpowers/sdd/2026-11-17-carvera-gateway/progress.md`.
 5. `config-set sd <harmless key> <same value>`, then download `config.txt` and compare
    it with the copy from before: no stray `echo` line.
 6. Switch state: the trace shows `*` written and an 82 frame answered, also while a job
-   plays (during the square or the slow move); the patched app updates its switches. Compare one `*` reply with one console
-   `diagnose` reply: the same fields in the same order.
+   plays (during the square or the slow move); the patched app updates its switches.
+   Compare one `*` reply with one console `diagnose` reply: the same fields in the same
+   order.
 7. Start the job with "go to path origin" and "margin" ticked (`buffer M495 ...` then
    `play`): no line is written after `play` until the job runs; the laptop's status is
    never older than 1.5 s during the M495; halt during the margin trace stops the machine
@@ -316,11 +317,11 @@ time) in `.superpowers/sdd/2026-11-17-carvera-gateway/progress.md`.
     nothing is written.
 13. During the square of a job, once the status shows it playing, send `suspend` from
     the Pi and `abort` from the laptop one second later, then halt 2 s after the abort:
-    the trace shows the `abort` not written until the `suspend` is confirmed (the laptop
-    got the `queued until` text); the halt text arrives within 0.5 s of the halt write,
-    because the suspend's own freeze (until the current square side ends, at most
-    1.2 s) is over by then and the held `abort` added none. Without the halt the
-    suspend's `Wait` would last about 30 s.
+    the trace shows no `abort` frame at all (the laptop got the `queued until` text; the
+    drain hold keeps the `abort` held and the confirmed halt clears it); the halt text
+    arrives within 0.5 s of the halt write, because the suspend's own freeze (until the
+    current square side ends, at most 1.2 s) is over by then and the held `abort` added
+    none. Without the halt the suspend's `Wait` would last about 30 s.
 14. `cat` a file longer than 200 bytes from the laptop while the Pi watches its MDI log:
     the whole file reaches the laptop and no stray text appears on the Pi.
 15. Hard-limit recovery is covered by the fake firmware only
