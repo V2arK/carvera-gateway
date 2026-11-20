@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/V2arK/carvera-gateway/internal/frame"
+	"github.com/V2arK/carvera-gateway/internal/proto"
 	"github.com/V2arK/carvera-gateway/internal/trace"
 )
 
@@ -21,8 +22,8 @@ import (
 type oobFrame struct {
 	f      frame.Frame
 	queued time.Time
-	// isUrgent marks halt and feed hold, which go even ahead of a poll whose
-	// deferral has ended.
+	// isUrgent marks halt, feed hold and the jog stop byte, which go even
+	// ahead of a poll whose deferral has ended.
 	isUrgent bool
 	// halt is the halt loop that queued the frame, if any.
 	halt *haltLoop
@@ -168,6 +169,9 @@ func (l *Link) writeNext(now time.Time) bool {
 		}
 		return false
 	}
+	if !isOpenWaiting && !isReadDue && !l.isHeadReady(l.queue[0], now) {
+		return false
+	}
 	if l.cur != nil || l.unanswered != nil || now.Before(l.sessionEnded.Add(l.cfg.AfterSessionGap)) ||
 		l.isStatusLost || now.Before(l.statusResync) {
 		return false
@@ -196,6 +200,24 @@ func (l *Link) writeNext(now time.Time) bool {
 	l.queue = l.queue[1:]
 	l.start(t)
 	return true
+}
+
+// isHeadReady reports whether the line at the head of the queue may be
+// started once the gate opens. A line that needs an end marker or the status
+// end waits until the firmware kind is known (the next 81 runs pump): stock
+// and Community Firmware end it differently, and the wrong way corrupts it
+// (start). A continuous jog waits for a fresh Idle status: a jog line the
+// firmware held behind a step would start when that step ends, shortly
+// before the release byte queued behind it is read.
+func (l *Link) isHeadReady(t *txn, now time.Time) bool {
+	if t.rule.NeedsMarker() && l.firmware == proto.FirmwareUnknown {
+		return false
+	}
+	if !t.isJog {
+		return true
+	}
+	_, isFresh := l.cache.Get(now, l.cfg.StatusMaxAge)
+	return isFresh && l.cache.State() == idleState
 }
 
 func (l *Link) dropStaleOOB() {
@@ -301,6 +323,11 @@ func (l *Link) armGate(now time.Time) {
 		consider(l.quietUntil)
 		isReadDue, readAt := l.diagReadDue(now)
 		consider(readAt)
+		for _, t := range l.queue {
+			if t.isJog {
+				consider(t.queued.Add(l.cfg.JogQueueMax))
+			}
+		}
 		if len(l.queue) != 0 || l.pendingOpen != nil || isReadDue {
 			consider(l.sessionEnded.Add(l.cfg.AfterSessionGap))
 			consider(l.lineHold)

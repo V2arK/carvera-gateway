@@ -17,6 +17,12 @@ const (
 	// keeps sending while the machine is slow cannot build a backlog that
 	// runs long after the operator stopped asking for it.
 	maxQueuedPerClient = 32
+	// jogEndText ends a continuous jog for its requester. Community
+	// Controller re-enables continuous jog only on this line
+	// (CC/Controller.py:1802-1810,2083-2095), and the firmware ends its own
+	// refused jogs with it after the error text
+	// (22/modules/utils/simpleshell/SimpleShell.cpp:2838-2839,2882-2898).
+	jogEndText = "^Y\n"
 )
 
 // txn is one queued A2 line and the machine output up to its end rule.
@@ -29,6 +35,14 @@ type txn struct {
 
 	isMarked bool
 	marker   uint64
+	// isStatusEnded marks a line written alone on Community Firmware, ended
+	// by the first status that answers a `?` written after it; isCatEnded a
+	// `cat` there, ended by quiet (start).
+	isStatusEnded bool
+	isCatEnded    bool
+	catGen        uint64
+	// isJog marks a continuous jog (`$J -c`).
+	isJog bool
 	// seq is the write sequence of the line, to tell whether a halt came after it.
 	seq uint64
 	// isDiscarded is set when the client went away; its output is dropped
@@ -58,7 +72,7 @@ func (f followUp) active(now time.Time) bool { return f.isSet && now.Before(f.un
 // Submit queues one normalised A2 line for clientID. The returned channel
 // closes when its transaction ends (or is dropped).
 func (l *Link) Submit(clientID uint64, text string) <-chan struct{} {
-	t := &txn{client: clientID, text: text, rule: proto.EndRuleFor(text), done: make(chan struct{})}
+	t := &txn{client: clientID, text: text, rule: proto.EndRuleFor(text), done: make(chan struct{}), isJog: proto.IsContinuousJog(text)}
 	if !l.post(l.reqs, func() { l.enqueue(t) }) {
 		close(t.done)
 	}
@@ -71,6 +85,12 @@ func (l *Link) enqueue(t *txn) {
 		// be taken by the shared cache and its line wait out its limit.
 		l.requestDiag(t.client)
 		close(t.done)
+		return
+	}
+	if t.isJog && l.isStopRemembered(t.client, time.Now()) {
+		// The release came before its own press; written now, the jog would
+		// start after the operator let go.
+		l.refuseBusy(t, "stop byte came before the continuous jog")
 		return
 	}
 	if l.session != nil && !l.session.isMachineDone && !l.session.isQueueAllowed {
@@ -119,6 +139,7 @@ func (l *Link) enqueue(t *txn) {
 	if l.conn == nil {
 		l.log.Warn("dropping line while the machine link is down", "client", t.client, "line", t.text)
 		l.sink.Deliver(t.client, frame.Encode(frame.Text(lineLostText)))
+		l.endJogFor(t)
 		close(t.done)
 		return
 	}
@@ -127,11 +148,22 @@ func (l *Link) enqueue(t *txn) {
 }
 
 // refuseBusy answers a line that will not be sent with the firmware's own
-// busy error, which the controllers already show to the operator.
+// busy error, which the controllers already show to the operator; a refused
+// continuous jog then gets its end line too.
 func (l *Link) refuseBusy(t *txn, reason string) {
 	l.log.Info("refusing line: machine busy", "reason", reason, "client", t.client, "line", t.text)
 	l.sink.Deliver(t.client, frame.Encode(frame.Text(BusyText)))
+	l.endJogFor(t)
 	close(t.done)
+}
+
+// endJogFor gives a continuous jog that the firmware did not end with "^Y"
+// that line, after its error text, so the requester's controller lets the
+// operator jog again.
+func (l *Link) endJogFor(t *txn) {
+	if t.isJog && !t.isDiscarded {
+		l.sink.Deliver(t.client, frame.Encode(frame.Text(jogEndText)))
+	}
 }
 
 // refuseClient refuses every queued (not yet written) line of clientID. A
@@ -154,9 +186,10 @@ func (l *Link) refuseClient(clientID uint64, reason string) {
 // other queued lines of the same client: a jog or spindle command that runs
 // long after it was sent is worse than none. Time behind a blocking command
 // does not count, because lines queued after $H or M6 are meant to run when
-// it finishes.
+// it finishes. A continuous jog has its own, shorter limit.
 func (l *Link) expireQueue(now time.Time) {
-	if len(l.queue) == 0 || (l.cur != nil && l.cur.rule.Limit == proto.LongLimit) {
+	l.expireJogs(now)
+	if len(l.queue) == 0 || (l.cur != nil && l.cur.rule.IsBlocking()) {
 		return
 	}
 	var stale []uint64
@@ -172,6 +205,24 @@ func (l *Link) expireQueue(now time.Time) {
 	for _, c := range stale {
 		l.refuseClient(c, "line waited too long")
 	}
+}
+
+// expireJogs refuses each continuous jog that waited JogQueueMax, also
+// behind a blocking line or while waiting for a fresh Idle status: the
+// firmware starts a jog line even after the stop byte once 500 ms have
+// passed (22/modules/utils/simpleshell/SimpleShell.cpp:2797-2806), so a late
+// one would move the machine after the operator let go.
+func (l *Link) expireJogs(now time.Time) {
+	kept := l.queue[:0]
+	for _, t := range l.queue {
+		if t.isJog && !now.Before(t.queued.Add(l.cfg.JogQueueMax)) {
+			l.refuseBusy(t, "continuous jog not written in time")
+			continue
+		}
+		kept = append(kept, t)
+	}
+	clear(l.queue[len(kept):])
+	l.queue = kept
 }
 
 // isIdempotentQuery reports whether a line only reads machine state, so a
@@ -233,6 +284,7 @@ func (l *Link) Forget(clientID uint64) {
 		if l.follow.client == clientID {
 			l.follow = followUp{}
 		}
+		delete(l.stopAt, clientID)
 		l.forgetDiag(clientID)
 	})
 }
@@ -245,13 +297,41 @@ func (l *Link) FollowUp(clientID uint64, quiet time.Duration) {
 	})
 }
 
+// start writes t and arms its end. A line without a recognisable end is
+// ended per firmware (pump only starts one once the kind is known):
+//   - stock 1.0.8 gets the combined frame "<cmd>\necho gw<N>": the firmware
+//     splits it into two console lines and echoes the marker after the
+//     command's output. Two frames would not do: only 16 bytes survive in its
+//     receive FIFO while a handler such as config-set is deaf.
+//   - Community Firmware takes an A2 as one console line, so the marker would
+//     become the command's arguments. The line goes alone and a `?` right
+//     after it; the firmware decodes that `?` only once it has taken up the
+//     line (22/modules/communication/SerialConsole.cpp:196-204,259-270,386-392),
+//     so its 81 follows the output of a handler that does not wait. A separate
+//     marker A2 would be decoded inside a blocking step (a buffered M495 at
+//     play, a full motion queue) and freeze status and halt until it ends.
+//   - `cat` on Community Firmware pumps the idle loop while it prints, and
+//     waits first with `-d <s>` (22/modules/utils/simpleshell/SimpleShell.cpp:778-781,796-814),
+//     so it ends CatQuiet after its last output instead.
+//
+// A continuous jog gets neither: it answers status while it runs and ends on
+// its own "^Y" (proto.EndRuleFor).
 func (l *Link) start(t *txn) {
 	payload := t.text
-	if t.rule.NeedsMarker() {
+	limit := t.rule.Limit
+	catDelay := proto.CatDelay(t.text)
+	switch {
+	case !t.rule.NeedsMarker():
+	case l.firmware == proto.FirmwareStock:
 		t.isMarked = true
 		t.marker = l.markerN % markerModulus
 		l.markerN++
 		payload += "\n" + proto.MarkerLine(t.marker)
+	case proto.IsCat(t.text):
+		t.isCatEnded = true
+		limit += catDelay
+	default:
+		t.isStatusEnded = true
 	}
 	l.cur = t
 	origin := clientOrigin(t.client)
@@ -263,7 +343,15 @@ func (l *Link) start(t *txn) {
 	}
 	t.seq = l.wseq
 	l.noteJobLine(t)
-	t.deadline = time.AfterFunc(t.rule.Limit, func() {
+	if t.isStatusEnded {
+		// Not the ticker, nor the deferral after out-of-band frames: the
+		// `?` must follow the line so its reply marks the end.
+		l.poll = pollState{isPending: true, deadline: time.Now()}
+	}
+	if t.isCatEnded {
+		l.armCatQuiet(t, catDelay+l.cfg.CatQuiet)
+	}
+	t.deadline = time.AfterFunc(limit, func() {
 		l.post(l.reqs, func() {
 			if l.cur != t {
 				return
@@ -272,7 +360,7 @@ func (l *Link) start(t *txn) {
 				// Expected during a dwell; the read stays outstanding.
 				l.log.Debug("diagnose read not answered yet; queue moves on", "after", t.rule.Limit)
 			} else {
-				l.log.Warn("transaction timed out", "client", t.client, "line", t.text, "limit", t.rule.Limit)
+				l.log.Warn("transaction timed out", "client", t.client, "line", t.text, "limit", limit)
 			}
 			l.endTxn(t)
 		})
@@ -283,8 +371,14 @@ func (l *Link) endTxn(t *txn) {
 	if t.deadline != nil {
 		t.deadline.Stop()
 	}
-	if t.rule.Limit == proto.LongLimit {
+	if t.rule.IsBlocking() {
 		l.longEnded = time.Now()
+	}
+	if t.isJog {
+		l.lastJogEnd = time.Now()
+		if !t.acc.JogEndSeen() {
+			l.endJogFor(t)
+		}
 	}
 	l.cur = nil
 	close(t.done)
@@ -339,9 +433,35 @@ func (l *Link) deliverCur(wire []byte) {
 	}
 }
 
-// noteOutput restarts the error-tail quiet timer: after an error line the
-// firmware may or may not print the halt text, so silence ends the command.
+// endOnStatus ends a status-ended transaction on the reply to a `?` written
+// after its line (start). answered is the `?` this reply answered, if any.
+func (l *Link) endOnStatus(answered *pollRecord) {
+	if t := l.cur; answered != nil && t != nil && t.isStatusEnded && answered.seq > t.seq {
+		l.endTxn(t)
+	}
+}
+
+// armCatQuiet ends t once d passes without machine output.
+func (l *Link) armCatQuiet(t *txn, d time.Duration) {
+	t.catGen++
+	gen := t.catGen
+	time.AfterFunc(d, func() {
+		l.post(l.reqs, func() {
+			if l.cur == t && t.catGen == gen {
+				l.endTxn(t)
+			}
+		})
+	})
+}
+
+// noteOutput restarts the quiet timers: after an error line the firmware
+// may or may not print the halt text, so silence ends the command; a `cat`
+// on Community Firmware ends on silence too. Raw bytes count, because cat
+// writes the file unframed (22/modules/communication/SerialConsole.cpp:295-302).
 func (l *Link) noteOutput(t *txn) {
+	if t.isCatEnded {
+		l.armCatQuiet(t, l.cfg.CatQuiet)
+	}
 	if !t.acc.ErrorPending() {
 		return
 	}

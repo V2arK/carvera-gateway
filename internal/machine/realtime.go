@@ -29,7 +29,12 @@ const (
 	gatewayOrigin = "gateway"
 	// keepalive is the jog keepalive byte, too frequent to log.
 	keepalive = 0x1A
-	kindB5    = "B5"
+	// jogStop ends a continuous jog (22/libs/MakeraControl.cpp:11-17).
+	jogStop = 0x19
+	// jogStopAfterEnd is how long after a continuous jog ended a stop byte
+	// is still forwarded, for a release that crossed the jog's end.
+	jogStopAfterEnd = time.Second
+	kindB5          = "B5"
 )
 
 // Origin identifies the client a realtime byte or priority line came from.
@@ -63,6 +68,9 @@ func (l *Link) Realtime(o Origin, b byte) {
 }
 
 func (l *Link) realtime(o Origin, b byte) {
+	if b == jogStop {
+		l.noteJogStop(o.Client)
+	}
 	isCancelled := false
 	if l.session != nil {
 		if !proto.IsRealtime(b) {
@@ -80,11 +88,74 @@ func (l *Link) realtime(o Origin, b byte) {
 		l.log.Warn("dropping realtime byte while the machine link is down", "byte", b)
 		return
 	}
-	f := &oobFrame{f: frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{b}}, isUrgent: b == feedHold, origin: &o}
+	switch {
+	case b == jogStop && !l.isJogStopWanted(time.Now()):
+		// With no jog running it would only set the firmware's stop flag,
+		// and the next $J of any client within 500 ms would print ok and not
+		// move (22/libs/MakeraControl.cpp:11-17,
+		// 22/modules/utils/simpleshell/SimpleShell.cpp:2797-2806).
+		l.log.Debug("dropping stop byte: no continuous jog", "client", o.Client)
+		return
+	case b == keepalive && (l.cur == nil || !l.cur.isJog || l.cur.client != o.Client):
+		// Another device's keepalive must not keep alive a jog whose owner
+		// has gone.
+		l.log.Debug("dropping jog keepalive: not the jog's owner", "client", o.Client)
+		return
+	}
+	// The stop byte ends a jog, so it is as urgent as a feed hold.
+	f := &oobFrame{f: frame.Frame{Type: frame.TypeCtrlSingle, Payload: []byte{b}}, isUrgent: b == feedHold || b == jogStop, origin: &o}
 	if b != keepalive {
 		f.kind = "realtime byte"
 	}
 	l.queueOOB(f)
+}
+
+// noteJogStop removes the client's continuous jogs not yet written, and,
+// when the client has no jog queued or in flight, remembers the stop: a
+// quick tap sends `$J -c` and 0x19 a few ms apart, and realtime bytes
+// overtake queued requests, so the release can reach the link before its
+// own press (CC/Controller.py:1820-1834); written late, the jog would start
+// after the release.
+func (l *Link) noteJogStop(client uint64) {
+	isRemoved := false
+	kept := l.queue[:0]
+	for _, t := range l.queue {
+		if t.client == client && t.isJog {
+			l.refuseBusy(t, "stop byte removed the continuous jog")
+			isRemoved = true
+			continue
+		}
+		kept = append(kept, t)
+	}
+	clear(l.queue[len(kept):])
+	l.queue = kept
+	if isRemoved || (l.cur != nil && l.cur.isJog && l.cur.client == client) {
+		return
+	}
+	l.stopAt[client] = time.Now()
+}
+
+// isStopRemembered reports a stop byte from client younger than
+// JogStopMemory that found no jog of its own.
+func (l *Link) isStopRemembered(client uint64, now time.Time) bool {
+	at, ok := l.stopAt[client]
+	if !ok {
+		return false
+	}
+	if now.Sub(at) >= l.cfg.JogStopMemory {
+		delete(l.stopAt, client)
+		return false
+	}
+	return true
+}
+
+// isJogStopWanted reports whether a stop byte can still end a jog: one is
+// in flight, or one ended less than jogStopAfterEnd ago.
+func (l *Link) isJogStopWanted(now time.Time) bool {
+	if l.cur != nil && l.cur.isJog {
+		return true
+	}
+	return !l.lastJogEnd.IsZero() && now.Sub(l.lastJogEnd) < jogStopAfterEnd
 }
 
 // startHalt queues 0x18 for the gate and starts the confirmation loop. The

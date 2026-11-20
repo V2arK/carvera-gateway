@@ -88,6 +88,18 @@ type Config struct {
 	// tool change or probing, and stacked reads would fill its 255-byte
 	// console ring and push out abort or suspend.
 	DiagReadExpiry time.Duration
+	// CatQuiet ends a `cat` on Community Firmware this long after its last
+	// output: cat pumps the idle loop while it prints, so the status end
+	// would cut it short (22/modules/utils/simpleshell/SimpleShell.cpp:796-814).
+	CatQuiet time.Duration
+	// JogQueueMax is how long a continuous jog may wait in the queue, the
+	// firmware's keepalive window: a press that could not be written
+	// promptly must not start motion after the operator let go.
+	JogQueueMax time.Duration
+	// JogStopMemory is how long a client's stop byte that found no jog
+	// refuses that client's next continuous jog: a quick tap's release can
+	// reach the link before its own press.
+	JogStopMemory time.Duration
 }
 
 // DefaultConfig returns the timings from the design.
@@ -107,6 +119,9 @@ func DefaultConfig() Config {
 		PriorityResend:     2500 * time.Millisecond,
 		DiagRefresh:        10 * time.Second,
 		DiagReadExpiry:     time.Minute,
+		CatQuiet:           300 * time.Millisecond,
+		JogQueueMax:        400 * time.Millisecond,
+		JogStopMemory:      time.Second,
 	}
 }
 
@@ -195,6 +210,11 @@ type Link struct {
 	// loggedFirmware is the kind last logged; it outlives the resets to
 	// unknown, so the kind is logged only when it changes.
 	loggedFirmware proto.Firmware
+	// stopAt is when each client last sent a stop byte 0x19 that found no
+	// continuous jog of its own, and lastJogEnd when the last continuous jog
+	// transaction ended (realtime.go).
+	stopAt     map[uint64]time.Time
+	lastJogEnd time.Time
 }
 
 // conn is one opened port and its reader goroutine.
@@ -235,6 +255,7 @@ func New(open Opener, cfg Config, cache *status.Cache, sink Sink, log *slog.Logg
 		prio:    make(chan func(), requestBuffer),
 		reqs:    make(chan func(), requestBuffer),
 		stopped: make(chan struct{}),
+		stopAt:  make(map[uint64]time.Time),
 	}
 }
 
@@ -567,11 +588,13 @@ func (l *Link) route(it frame.Item) {
 		// A reply that comes after its `?` expired follows a status loss: the
 		// loss resets the kind first, so this reply counts towards the next.
 		l.expireStatus(now)
+		answered := l.unanswered
 		l.noteFirmware(f.Payload, it.Wire)
 		l.noteStatusAfterLoss(now)
 		l.noteJobStatus(f.Payload, now)
 		l.checkHaltStatus(now)
 		l.noteStatusDiag(f.Payload)
+		l.endOnStatus(answered)
 		return
 	}
 	if f.Type == frame.TypeDiag {

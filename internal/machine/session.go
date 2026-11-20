@@ -95,7 +95,7 @@ func (l *Link) requestOpen(req *openReq) {
 	}
 	// A pending priority re-send would land inside the transfer.
 	if l.session != nil || l.pendingOpen != nil || l.halt != nil || l.pendingPriority != nil ||
-		(l.cur != nil && l.cur.rule.Limit == proto.LongLimit) {
+		(l.cur != nil && l.cur.rule.IsBlocking()) {
 		req.finish(nil, ErrBusy)
 		return
 	}

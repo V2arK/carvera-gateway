@@ -20,7 +20,7 @@ const (
 	idleStatus   = "<Idle|MPos:0,0,0|WPos:0,0,0|F:0,0>"
 	// slowJobLine holds the transaction queue while a test changes the
 	// machine's state behind it.
-	slowJobLine  = "G4 P2"
+	slowJobLine  = "G1 X2 F1"
 	slowJobDelay = 1500 * time.Millisecond
 )
 

@@ -34,7 +34,7 @@ const (
 	statusWithin = 50 * time.Millisecond
 	// slowLine is a scripted G-code line the fake answers after slowDelay,
 	// holding the transaction queue meanwhile.
-	slowLine  = "G4 P1"
+	slowLine  = "G1 X1 F1"
 	slowDelay = time.Second
 )
 

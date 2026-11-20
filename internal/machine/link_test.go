@@ -44,6 +44,7 @@ type record struct {
 	client    uint64
 	broadcast bool
 	f         frame.Frame
+	at        time.Time
 }
 
 type recSink struct {
@@ -62,13 +63,13 @@ func decodeWire(wire []byte) frame.Frame {
 func (s *recSink) Deliver(clientID uint64, wire []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.recs = append(s.recs, record{client: clientID, f: decodeWire(wire)})
+	s.recs = append(s.recs, record{client: clientID, f: decodeWire(wire), at: time.Now()})
 }
 
 func (s *recSink) Broadcast(wire []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.recs = append(s.recs, record{broadcast: true, f: decodeWire(wire)})
+	s.recs = append(s.recs, record{broadcast: true, f: decodeWire(wire), at: time.Now()})
 }
 
 func (s *recSink) count(match func(record) bool) int {
@@ -81,6 +82,28 @@ func (s *recSink) count(match func(record) bool) int {
 		}
 	}
 	return n
+}
+
+// all returns every record that matches, in order.
+func (s *recSink) all(match func(record) bool) []record {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []record
+	for _, r := range s.recs {
+		if match(r) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// texts returns the 90 payloads delivered to client, in order.
+func (s *recSink) texts(client uint64) []string {
+	var out []string
+	for _, r := range s.all(deliveredText(client, "")) {
+		out = append(out, string(r.f.Payload))
+	}
+	return out
 }
 
 func textIs(prefix string) func(record) bool {
@@ -512,8 +535,9 @@ func TestLinkBroadcastsAlarmInsideTransaction(t *testing.T) {
 
 func TestLinkMarkerEndsJog(t *testing.T) {
 	h := newHarness(t, fakemachine.Options{})
-	// Start timing once polling is under way, so only the jog itself counts.
-	h.waitFor(eventually, "first status", func() bool { return h.cache.State() != "" })
+	// Start timing once the firmware kind is known, so only the jog itself
+	// counts: a marker-class line waits for the kind.
+	h.waitFor(eventually, "firmware kind", func() bool { return h.firmware() == proto.FirmwareStock })
 	h.waitClosed(h.link.Submit(2, "$J X1 F100"), 100*time.Millisecond, "jog")
 	marked := regexp.MustCompile(`^\$J X1 F100\necho gw\d+$`)
 	n := h.received(func(f frame.Frame) bool { return f.Type == frame.TypeCtrlMulti })
@@ -1749,15 +1773,21 @@ func TestLinkFirmwareKindResetOnReopen(t *testing.T) {
 }
 
 func TestLinkWarnsOnVersionMismatch(t *testing.T) {
-	h := newHarness(t, fakemachine.Options{Firmware: fakemachine.Community220})
-	h.waitFor(eventually, "community kind", func() bool { return h.firmware() == proto.FirmwareCommunity })
-	// On CFW the `version` line itself cannot be answered yet (the marker
-	// frame is one console line there), so the reply is emitted directly.
-	h.m.Emit(frame.Text("version = 2.2.0c\n"))
-	h.m.Emit(frame.Text("version = 1.0.8\n"))
-	h.waitFor(eventually, "version texts relayed", func() bool { return h.sink.count(broadcastText("version = ")) == 2 })
-	if n := h.warningCount(versionMismatchLogMessage); n != 1 {
-		t.Fatalf("got %d version mismatch warnings, want 1", n)
+	for _, c := range []struct {
+		version  string
+		warnings int
+	}{{"2.2.0c", 0}, {"1.0.8", 1}} {
+		t.Run(c.version, func(t *testing.T) {
+			h := newHarness(t, fakemachine.Options{Firmware: fakemachine.Community220, Version: c.version})
+			h.waitFor(eventually, "community kind", func() bool { return h.firmware() == proto.FirmwareCommunity })
+			h.waitClosed(h.link.Submit(1, "version"), eventually, "version")
+			if n := h.sink.count(deliveredText(1, "version = "+c.version)); n != 1 {
+				t.Fatalf("client got %d version replies, want 1", n)
+			}
+			if n := h.warningCount(versionMismatchLogMessage); n != c.warnings {
+				t.Fatalf("got %d version mismatch warnings, want %d", n, c.warnings)
+			}
+		})
 	}
 }
 
@@ -1812,5 +1842,293 @@ func TestLinkFirmwareKindLoggedOnlyWhenChanged(t *testing.T) {
 	detect(stockShapedStatus)
 	if n := strings.Count(log.String(), firmwareLogMessage); n != 2 {
 		t.Fatalf("got %d firmware log records after a change, want 2:\n%s", n, log)
+	}
+}
+
+// waitKind waits until the link knows the firmware kind k.
+func (h *harness) waitKind(k proto.Firmware) {
+	h.t.Helper()
+	h.waitFor(eventually, "firmware kind "+k.String(), func() bool { return h.firmware() == k })
+}
+
+func cfwOptions(opts fakemachine.Options) fakemachine.Options {
+	opts.Firmware = fakemachine.Community220
+	return opts
+}
+
+// wroteAt returns when the link wrote the first frame that matches.
+func (h *harness) wroteAt(match func(frame.Frame) bool) (time.Time, bool) {
+	frames, at := h.wire.since(0)
+	for i, f := range frames {
+		if match(f) {
+			return at[i], true
+		}
+	}
+	return time.Time{}, false
+}
+
+// closedAt waits for ch and returns when it closed, for ordering checks.
+func (h *harness) closedAt(ch <-chan struct{}, within time.Duration, what string) time.Time {
+	h.t.Helper()
+	h.waitClosed(ch, within, what)
+	return time.Now()
+}
+
+func isMarkerFrame(f frame.Frame) bool {
+	return f.Type == frame.TypeCtrlMulti && strings.Contains(string(f.Payload), "echo gw")
+}
+
+func TestLinkStatusEndOnCFW(t *testing.T) {
+	h := newHarness(t, cfwOptions(fakemachine.Options{}))
+	h.waitKind(proto.FirmwareCommunity)
+	mark := h.wire.len()
+	h.waitClosed(h.link.Submit(2, "$J X1 F100"), 100*time.Millisecond, "jog")
+	frames, at := h.wire.since(mark)
+	i := slices.IndexFunc(frames, isA2("$J X1 F100"))
+	if i < 0 || i+1 >= len(frames) {
+		t.Fatalf("wire after submit: %q", frames)
+	}
+	if !isA1('?')(frames[i+1]) || at[i+1].Sub(at[i]) > 50*time.Millisecond {
+		t.Fatalf("frame after the line = %q %v later, want `?` after only the pacing gap", frames[i+1].Payload, at[i+1].Sub(at[i]))
+	}
+	time.Sleep(silence)
+	if n := h.wire.count(isMarkerFrame); n != 0 {
+		t.Fatalf("link wrote %d marker frames on CFW", n)
+	}
+	if n := h.sink.count(textIs("error:bad axis")); n != 0 {
+		t.Fatal("a client got error:bad axis: the line carried junk arguments")
+	}
+}
+
+func TestLinkConfigSetOnCFWWritesCleanValue(t *testing.T) {
+	h := newHarness(t, cfwOptions(fakemachine.Options{}))
+	h.waitKind(proto.FirmwareCommunity)
+	done := h.link.Submit(1, "config-set sd a b")
+	h.waitClosed(done, eventually, "config-set")
+	if n := h.sink.count(deliveredText(1, "sd: a has been set to b")); n != 1 {
+		t.Fatalf("requester had %d replies when its channel closed, want 1", n)
+	}
+	var lines []string
+	for _, f := range h.m.Received() {
+		if f.Type == frame.TypeCtrlMulti {
+			lines = append(lines, string(f.Payload))
+		}
+	}
+	if !slices.Equal(lines, []string{"config-set sd a b"}) {
+		t.Fatalf("fake recorded lines %q, want exactly the config-set", lines)
+	}
+}
+
+// catFile is ASCII lines, so no byte of it starts a frame.
+func catFile(n int) []byte {
+	var b []byte
+	for len(b) < n {
+		b = append(b, fmt.Sprintf("line %04d of the cat test file\n", len(b))...)
+	}
+	b = b[:n-1]
+	return append(b, '\n')
+}
+
+// rawFrom returns the raw (unframed) runs delivered to client, in order.
+func rawFrom(h *harness, client uint64) []record {
+	return h.sink.all(func(r record) bool { return !r.broadcast && r.client == client && r.f.Type == 0 })
+}
+
+func checkCatOutput(t *testing.T, h *harness, client uint64, want []byte, closed time.Time) {
+	t.Helper()
+	raw := rawFrom(h, client)
+	var got []byte
+	for _, r := range raw {
+		got = append(got, r.f.Payload...)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("requester got %d raw bytes, want the %d of the file", len(got), len(want))
+	}
+	if n := h.sink.count(func(r record) bool { return r.broadcast && r.f.Type == 0 }); n != 0 {
+		t.Fatalf("%d raw runs were broadcast", n)
+	}
+	last := raw[len(raw)-1].at
+	if d := closed.Sub(last); d < h.link.cfg.CatQuiet || d > h.link.cfg.CatQuiet+150*time.Millisecond {
+		t.Fatalf("cat ended %v after its last output, want about %v", d, h.link.cfg.CatQuiet)
+	}
+}
+
+func TestCatEndsAfterAllOutputOnCFW(t *testing.T) {
+	data := catFile(1000)
+	h := newHarness(t, cfwOptions(fakemachine.Options{Files: map[string][]byte{"/sd/a.txt": data}}))
+	h.waitKind(proto.FirmwareCommunity)
+	done := h.link.Submit(3, "cat /sd/a.txt")
+	h.waitFor(eventually, "cat at the fake", func() bool { return h.received(isA2("cat /sd/a.txt")) == 1 })
+	version := h.link.Submit(4, "version")
+	closed := h.closedAt(done, eventually, "cat")
+	checkCatOutput(t, h, 3, data, closed)
+	h.waitClosed(version, eventually, "version")
+	if at, ok := h.wroteAt(isA2("version")); !ok || at.Before(closed.Add(-5*time.Millisecond)) {
+		t.Fatalf("version written at %v, before cat ended at %v", at, closed)
+	}
+}
+
+func TestCatDelayEndsAfterOutputOnCFW(t *testing.T) {
+	data := catFile(1000)
+	h := newHarness(t, cfwOptions(fakemachine.Options{Files: map[string][]byte{"/sd/a.txt": data}}))
+	h.waitKind(proto.FirmwareCommunity)
+	done := h.link.Submit(3, "cat /sd/a.txt -d 1")
+	h.waitFor(eventually, "cat at the fake", func() bool { return h.received(isA2("cat /sd/a.txt -d 1")) == 1 })
+	version := h.link.Submit(4, "version")
+	time.Sleep(900 * time.Millisecond)
+	if isClosed(done) {
+		t.Fatal("cat ended during its delay")
+	}
+	closed := h.closedAt(done, eventually, "cat")
+	checkCatOutput(t, h, 3, data, closed)
+	h.waitClosed(version, eventually, "version")
+	if at, ok := h.wroteAt(isA2("version")); !ok || at.Before(closed.Add(-5*time.Millisecond)) {
+		t.Fatalf("version written at %v, before cat ended at %v", at, closed)
+	}
+	if f := h.m.Freezes(); len(f) != 0 {
+		t.Fatalf("freezes %+v", f)
+	}
+}
+
+func TestPlayWithBufferedM495DoesNotFreezeOnCFW(t *testing.T) {
+	const m495 = "M495 X0Y0P1"
+	h := newHarness(t, cfwOptions(fakemachine.Options{Script: map[string]fakemachine.Reply{m495: okReply(3 * time.Second)}}))
+	h.waitKind(proto.FirmwareCommunity)
+	h.waitClosed(h.link.Submit(1, "buffer "+m495), eventually, "buffer")
+	mark := h.wire.len()
+	played := time.Now()
+	h.waitClosed(h.link.Submit(1, "play /sd/gcodes/a.nc"), eventually, "play")
+	// Status stays fresh while the buffered M495 runs.
+	for time.Since(played) < time.Second {
+		if _, ok := h.cache.Get(time.Now(), 1500*time.Millisecond); !ok {
+			t.Fatal("status older than 1.5 s during the buffered M495")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	halted := time.Now()
+	h.link.Realtime(testOrigin, haltByte)
+	h.waitFor(250*time.Millisecond, "halt confirmed", func() bool {
+		var isRunning bool
+		h.link.do(func() { isRunning = h.link.halt != nil })
+		return !isRunning
+	})
+	t.Logf("halt confirmed %v after 0x18", time.Since(halted))
+	frames, _ := h.wire.since(mark)
+	var lines []string
+	for _, f := range frames {
+		if f.Type == frame.TypeCtrlMulti {
+			lines = append(lines, string(f.Payload))
+		}
+	}
+	if !slices.Equal(lines, []string{"play /sd/gcodes/a.nc"}) {
+		t.Fatalf("link wrote A2 lines %q from play on, want only play", lines)
+	}
+	if f := h.m.Freezes(); len(f) != 0 {
+		t.Fatalf("freezes %+v", f)
+	}
+}
+
+func TestFeedOverrideDuringJobOnCFW(t *testing.T) {
+	h := newHarness(t, cfwOptions(fakemachine.Options{FeedBlock: 2 * time.Second}))
+	h.waitKind(proto.FirmwareCommunity)
+	h.m.StartJob("/sd/gcodes/a.nc")
+	mark := h.wire.len()
+	h.waitClosed(h.link.Submit(1, "$F S120"), eventually, "$F S120")
+	time.Sleep(silence)
+	frames, _ := h.wire.since(mark)
+	n := 0
+	for _, f := range frames {
+		if f.Type == frame.TypeCtrlMulti || f.Type == frame.TypeFileStart {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("link wrote %d A2/B0 frames, want only the client's line", n)
+	}
+	for _, f := range h.m.Freezes() {
+		if f.Cause != "$F S120" {
+			t.Fatalf("freeze caused by %q, want only the client's line", f.Cause)
+		}
+	}
+}
+
+func TestDwellFromMDIIsLong(t *testing.T) {
+	h := newHarness(t, cfwOptions(fakemachine.Options{Script: map[string]fakemachine.Reply{"G4 S8": okReply(8 * time.Second)}}))
+	h.waitKind(proto.FirmwareCommunity)
+	dwell := h.link.Submit(1, "G4 S8")
+	h.waitFor(eventually, "dwell at the fake", func() bool { return h.received(isA2("G4 S8")) == 1 })
+	next := h.link.Submit(2, "G0 X1")
+	time.Sleep(6 * time.Second)
+	if isClosed(dwell) || h.received(isA2("G0 X1")) != 0 {
+		t.Fatal("dwell timed out at the short limit and the next line went into it")
+	}
+	h.waitClosed(dwell, eventually, "dwell")
+	h.waitClosed(next, eventually, "G0 X1")
+	if n := h.warningCount("transaction timed out"); n != 0 {
+		t.Fatalf("%d transactions timed out", n)
+	}
+	if f := h.m.Freezes(); len(f) != 0 {
+		t.Fatalf("freezes %+v", f)
+	}
+}
+
+func TestLinkLineWaitsForFirmwareKind(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		fw     fakemachine.Firmware
+		framed *regexp.Regexp
+	}{
+		{"stock", fakemachine.Stock108, regexp.MustCompile(`^\$X\necho gw\d+$`)},
+		{"community", fakemachine.Community220, regexp.MustCompile(`^\$X$`)},
+	} {
+		t.Run(c.name+"/needs an end", func(t *testing.T) {
+			h := newHarness(t, fakemachine.Options{Firmware: c.fw, StatusDelay: 300 * time.Millisecond})
+			done := h.link.Submit(1, "$X")
+			h.waitClosed(done, eventually, "$X")
+			statuses := h.statusTimes()
+			if len(statuses) < 2 {
+				t.Fatalf("$X ended after %d status replies", len(statuses))
+			}
+			at, ok := h.wroteAt(func(f frame.Frame) bool { return f.Type == frame.TypeCtrlMulti })
+			if !ok || at.Before(statuses[1]) {
+				t.Fatalf("first A2 written at %v, before the second status at %v", at, statuses[1])
+			}
+			if n := h.received(func(f frame.Frame) bool { return f.Type == frame.TypeCtrlMulti && c.framed.Match(f.Payload) }); n != 1 {
+				t.Fatalf("fake got %q, want one A2 matching %q", h.m.Received(), c.framed)
+			}
+		})
+		t.Run(c.name+"/ok-line", func(t *testing.T) {
+			h := newHarness(t, fakemachine.Options{Firmware: c.fw, StatusDelay: 300 * time.Millisecond})
+			done := h.link.Submit(1, "G0 X1")
+			h.waitClosed(done, eventually, "G0 X1")
+			// The line needs no end, so it goes as soon as the gate allows;
+			// it must not wait for the second status.
+			statuses := h.statusTimes()
+			at, ok := h.wroteAt(isA2("G0 X1"))
+			if !ok || (len(statuses) != 0 && at.Sub(statuses[0]) > h.link.cfg.Poll) {
+				t.Fatalf("G0 X1 written at %v, statuses at %v: held for the kind", at, statuses)
+			}
+		})
+	}
+}
+
+func TestFeedOverrideEndsOnBothFirmwares(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		fw   fakemachine.Firmware
+		kind proto.Firmware
+		text []string
+	}{
+		{"stock", fakemachine.Stock108, proto.FirmwareStock, []string{"error:Invalid statement\n"}},
+		{"community", fakemachine.Community220, proto.FirmwareCommunity, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t, fakemachine.Options{Firmware: c.fw})
+			h.waitKind(c.kind)
+			h.waitClosed(h.link.Submit(1, "$F S100"), 100*time.Millisecond, "$F S100")
+			if got := h.sink.texts(1); !slices.Equal(got, c.text) {
+				t.Fatalf("requester got %q when the line ended, want %q", got, c.text)
+			}
+		})
 	}
 }

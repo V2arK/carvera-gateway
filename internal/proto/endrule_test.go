@@ -53,7 +53,23 @@ func TestEndRules(t *testing.T) {
 		{"rm", "rm /sd/a", short, []frame.Frame{{Type: frame.TypeLoadFinish}}, 0},
 		{"$J", "$J X1 F100", short, []frame.Frame{text("ok\n")}, -1},
 		{"$X", "$X", short, []frame.Frame{text("ok\n")}, -1},
-		{"$G", "$G", short, []frame.Frame{text("ok\n")}, 0},
+		{"$G", "$G", short, []frame.Frame{text("ok\n")}, -1},
+		{"$H ok-line", "$H", long, []frame.Frame{text("[Caution]\n"), text("ok\n")}, 1},
+		{"continuous jog ^Y", "$J -c X1 F1000", long, []frame.Frame{text("^Y\n")}, 0},
+		{"continuous jog ok", "$J -C Y-1", long, []frame.Frame{text("ok\n")}, 0},
+		{"continuous jog last option", "$J X1 -c", long, []frame.Frame{text("error:bad axis -\n")}, -1},
+		{"continuous jog error then ^Y", "$J -c X1", long, []frame.Frame{text("error:Soft Endstop X would be exceeded - ignore jog command\n"), text("^Y\n")}, 1},
+		{"continuous jog split ^Y", "$J -c X1", long, []frame.Frame{text("^"), text("Y\n")}, 1},
+		{"G4 S10", "G4 S10", long, []frame.Frame{text("ok\n")}, 0},
+		{"G04 P2", "G04 P2", long, nil, -1},
+		{"M400", "M400", long, nil, -1},
+		{"M466 probe", "M466 Z-200 S2", long, nil, -1},
+		{"M460.3", "M460.3", long, nil, -1},
+		{"M469.1", "M469.1 X1", long, nil, -1},
+		{"G40", "G40", short, nil, -1},
+		{"M4000", "M4000", short, nil, -1},
+		{"M46", "M46", short, nil, -1},
+		{"M4600", "M4600", short, nil, -1},
 		{"play", "play /sd/gcodes/a.nc", short, []frame.Frame{text("ok\n")}, -1},
 		{"time set", "time 1763400000", short, []frame.Frame{text("ok\n")}, -1},
 		{"config-set", "config-set sd a b", short, []frame.Frame{text("ok\n")}, -1},
@@ -81,14 +97,79 @@ func TestEndRules(t *testing.T) {
 }
 
 func TestNeedsMarker(t *testing.T) {
-	for _, c := range []string{"$J X1 F100", "$J=G91X1F100", "$j=G91X1F100", "$X", "$X extra", "play /sd/gcodes/a.nc", "time 1763400000", "config-set sd a b", "buffer M6T3"} {
+	for _, c := range []string{"$J X1 F100", "$J=G91X1F100", "$j=G91X1F100", "$X", "$X extra", "play /sd/gcodes/a.nc", "time 1763400000", "config-set sd a b", "buffer M6T3",
+		"$F S100", "$O S80", "$G", "$I", "$#", "cat /sd/a.txt", "cat /sd/a.txt -d 1"} {
 		if !EndRuleFor(c).NeedsMarker() {
 			t.Errorf("NeedsMarker(%q) = false", c)
 		}
 	}
-	for _, c := range []string{"G0 X1", "ls /sd", "version", "$H", "diagnose"} {
+	for _, c := range []string{"G0 X1", "ls /sd", "version", "$H", "diagnose", "$J -c X1 F1000", "$J -C Y-1", "$J X1 -c", "G4 S10"} {
 		if EndRuleFor(c).NeedsMarker() {
 			t.Errorf("NeedsMarker(%q) = true", c)
+		}
+	}
+}
+
+func TestIsBlocking(t *testing.T) {
+	for _, c := range []string{"$H", "G4 S10", "G04 P2", "M400", "M466 Z-200 S2", "M460.3", "M469.1 X1", "M6 T2", "G28", "G38.2 Z-5", "M495 X0Y0P1", "buffer M6T3"} {
+		if !EndRuleFor(c).IsBlocking() {
+			t.Errorf("IsBlocking(%q) = false", c)
+		}
+	}
+	for _, c := range []string{"$J -c X1 F1000", "$J -C Y-1", "$J X1 -c", "$J X1 F100", "G0 X1", "G40", "M4000", "M46", "M4600", "buffer G0 X1", "version"} {
+		if EndRuleFor(c).IsBlocking() {
+			t.Errorf("IsBlocking(%q) = true", c)
+		}
+	}
+}
+
+func TestIsContinuousJog(t *testing.T) {
+	for _, c := range []string{"$J -c X1 F1000", "$J -C Y-1", "$J X1 -c", "$j -c X1"} {
+		if !IsContinuousJog(c) {
+			t.Errorf("IsContinuousJog(%q) = false", c)
+		}
+	}
+	for _, c := range []string{"$J X1 F100", "$J=G91X1F100", "$J -cX1", "G0 X1 -c", "$H", "", "echo $J -c"} {
+		if IsContinuousJog(c) {
+			t.Errorf("IsContinuousJog(%q) = true", c)
+		}
+	}
+}
+
+func TestJogEndSeen(t *testing.T) {
+	r := EndRuleFor("$J -c X1")
+	var acc Accum
+	r.Done(&acc, frame.Text("ok\n"))
+	if acc.JogEndSeen() {
+		t.Fatal("ok counted as the firmware's ^Y")
+	}
+	var acc2 Accum
+	r.Done(&acc2, frame.Text("^Y\n"))
+	if !acc2.JogEndSeen() {
+		t.Fatal("^Y not seen")
+	}
+}
+
+func TestCatDelay(t *testing.T) {
+	cases := []struct {
+		text  string
+		isCat bool
+		delay time.Duration
+	}{
+		{"cat /sd/a.txt", true, 0},
+		{"cat /sd/a.txt -d 1", true, time.Second},
+		{"cat /sd/a.txt 5 -d 3", true, 3 * time.Second},
+		{"cat /sd/a.txt -d x", true, 0},
+		{"cat /sd/a.txt -d", true, 0},
+		{"catalog", false, 0},
+		{"G0 X1", false, 0},
+	}
+	for _, c := range cases {
+		if got := IsCat(c.text); got != c.isCat {
+			t.Errorf("IsCat(%q) = %v, want %v", c.text, got, c.isCat)
+		}
+		if got := CatDelay(c.text); got != c.delay {
+			t.Errorf("CatDelay(%q) = %v, want %v", c.text, got, c.delay)
 		}
 	}
 }
