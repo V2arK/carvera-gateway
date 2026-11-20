@@ -313,6 +313,33 @@ func TestFakeCFWBlackoutAfterCancel(t *testing.T) {
 	sh.expect(frame.TypeText, "error: upload canceled\r\n")
 }
 
+func TestFakeCFWDecompressFailure(t *testing.T) {
+	const blackout = 400 * time.Millisecond
+	opts := cfwOptions()
+	opts.RetryIdle = time.Minute
+	opts.Blackout = blackout
+	opts.DecompressFail = true
+	m, h := newMachine(t, opts)
+	h.startUpload("/sd/gcodes/a.nc.lz")
+	h.uploadAfterView([]byte("G0"), 128)
+	h.expect(frame.TypeText, "Error: decompress file sum check error.")
+	start := time.Now()
+	time.Sleep(100 * time.Millisecond)
+	h.rt('?')
+	h.expect(frame.TypeText, "error: error in decompressing file!\r\n")
+	if el := time.Since(start); el < blackout-50*time.Millisecond {
+		t.Fatalf("closing text after %v, before the %v blackout ended", el, blackout)
+	}
+	if got := m.DroppedA1(); string(got) != "?" {
+		t.Fatalf("DroppedA1() = %q, want the ? sent in the blackout", got)
+	}
+	for _, p := range []string{"/sd/gcodes/a.nc", "/sd/gcodes/a.nc.lz"} {
+		if _, ok := m.File(p); ok {
+			t.Fatalf("%s stored after a failed decompression", p)
+		}
+	}
+}
+
 func TestFakeCFWBusyTextBeforeBlackout(t *testing.T) {
 	opts := cfwOptions()
 	opts.Blackout = 400 * time.Millisecond

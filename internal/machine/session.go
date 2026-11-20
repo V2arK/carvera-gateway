@@ -356,8 +356,10 @@ func (l *Link) noteBlackoutText(payload []byte, now time.Time) {
 	}
 }
 
-// decompressFailures are the texts decompress prints when it fails; it
-// prints nothing else (Player.cpp:1505-1521,1564-1569,1585-1595).
+// decompressFailures are the texts decompress prints when it fails
+// (Player.cpp:1505-1521,1564-1569,1585-1595). A bad block or bad
+// decompress size after the first progress text instead reprints the last
+// `#Info: decompart = N` (:1527-1539,1556-1559), which is not recognised.
 var decompressFailures = []string{"decompress!", "Error: failed to create file [", "Error: decompress file sum check error."}
 
 func isDecompressFailure(text string) bool {
