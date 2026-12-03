@@ -355,7 +355,7 @@ const (
 	// and prints nothing until every queued move has run
 	// (FW/modules/utils/player/Player.cpp:504-556, FW/modules/robot/Conveyor.cpp:130-149,
 	// 22/modules/utils/player/Player.cpp:734-806; on hardware about 12 s,
-	// .superpowers/sdd/2026-11-17-carvera-gateway/hw-abort-report.md).
+	// measured from the serial trace).
 	abortAcceptedMessage        = "abort accepted; firmware is finishing queued moves"
 	priorityNotConfirmedMessage = "priority line not confirmed"
 	heldPriorityDroppedMessage  = "held priority line dropped: its hold did not end"

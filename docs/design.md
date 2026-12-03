@@ -3,8 +3,8 @@
 ## Problem
 
 The Makera Carvera Air (stock firmware v1.0.8 or Carvera Community Firmware 2.2.0c, both
-speaking the `makera` framed protocol) talks to one controller at a time. The owner is one person with several devices: a Raspberry Pi 5 with a
-7" touchscreen next to the machine, a laptop, and an Android phone. He wants every device's
+speaking the `makera` framed protocol) talks to one controller at a time. The use case is one person with several devices: a Raspberry Pi 5 with a
+7" touchscreen next to the machine, a laptop, and an Android phone, with every device's
 controller app connected at the same time, seeing live state, and able to operate the
 machine, switching devices without disconnecting anything.
 
@@ -700,12 +700,12 @@ PyInstaller builds whose code cannot be patched in place).
 ### Community Firmware support
 The machine runs stock 1.0.8 today; the owner will flash Carvera Community Firmware (CFW)
 2.2.0c (`firmware-2.2.0c.bin`, the build for the C1 and the Air). The gateway works with
-both and tells them apart at run time; nothing is configured. Sources: the audit
-`.superpowers/sdd/2026-11-17-carvera-gateway/cfw-compat-report.md`, the reviews
-`cfw-design-review-opus.md` and `cfw-design-review-fable.md` in the same folder, the CFW
+both and tells them apart at run time; nothing is configured. Sources: an audit of the
+CFW source against the gateway and two independent reviews of this section (not
+published; their findings are folded in below), the CFW
 source (tag `v2.2.0c`, commit `2c97111c`, cited `22/` = its `src/`) and the stock 1.0.8
 source (`FW/`, as in protocol.md). Framing, CRC, status and diagnose frame layout, file
-transfer packets and the busy refusal are the same on both (report section 1).
+transfer packets and the busy refusal are the same on both.
 
 The central CFW hazard (rule 2): once the firmware has decoded an A2 or B0, it decodes
 nothing more, A1 included, until its main loop has run that line. Any step that waits while
@@ -941,5 +941,5 @@ Static `linux/arm64` binary at `/usr/local/bin/carvera-gateway`, systemd unit ru
 system user `carvera-gw` with `SupplementaryGroups=dialout plugdev` (Raspberry Pi OS's openocd udev rule puts the FTDI adapter in `plugdev`). The unit is ordered only
 `After=network.target`, not on `network-online.target`: discovery re-reads the interfaces
 every second, and the Pi's own Controller must not wait for the network at boot. The Pi's Controller connects to
-`127.0.0.1`. ufw already allows 2222/tcp from the LAN and tailscale0; UDP 3333 broadcast is
-outbound.
+`127.0.0.1`. A firewall on the Pi must allow 2222/tcp from the networks the remote apps use;
+UDP 3333 broadcast is outbound.
