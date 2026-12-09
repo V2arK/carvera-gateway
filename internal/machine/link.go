@@ -30,6 +30,11 @@ const (
 	// BusyText is the firmware's own refusal while it is busy, reused for
 	// lines and transfers the gateway refuses for the same reason.
 	BusyText = "error: Machine is busy.\r\n"
+	// TimeoutNoticeFormat tells a requester, with the limit in whole
+	// seconds, that its line got no reply in time. Not `error:`: unpatched
+	// Community Controllers raise an alarm on any line starting `ERROR:`
+	// in any case (CC/Controller.py:2082-2085).
+	TimeoutNoticeFormat = "gateway: no reply within %d s; the line may still run\r\n"
 )
 
 // requestBuffer lets callers hand work to the link without waiting for the
@@ -70,6 +75,13 @@ type Config struct {
 	// reply text before it is written again; on hardware the reply comes
 	// about 2 s after the line while the machine moves.
 	PriorityResend time.Duration
+	// ShortLimit bounds a transaction whose command returns promptly
+	// (proto.ShortLimit rules) while no job is playing.
+	ShortLimit time.Duration
+	// JobLimit replaces ShortLimit while a job is playing: stock runs a
+	// console line only between file lines, so replies take as long as the
+	// move in progress.
+	JobLimit time.Duration
 	// QueueMaxWait is how long a line may wait in the queue before it is
 	// refused; time behind a blocking (120 s) command does not count.
 	QueueMaxWait time.Duration
@@ -122,6 +134,8 @@ func DefaultConfig() Config {
 		Reopen:       2 * time.Second,
 		StatusMaxAge: 1500 * time.Millisecond,
 		QueueMaxWait: 10 * time.Second,
+		ShortLimit:   5 * time.Second,
+		JobLimit:     30 * time.Second,
 
 		StatusAnswerExpiry: time.Second,
 		PollAfterOutOfBand: 40 * time.Millisecond,

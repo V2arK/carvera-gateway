@@ -1,6 +1,7 @@
 package machine
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -338,7 +339,7 @@ func (l *Link) FollowUp(clientID uint64, quiet time.Duration) {
 // its own "^Y" (proto.EndRuleFor).
 func (l *Link) start(t *txn) {
 	payload := t.text
-	limit := t.rule.Limit
+	limit := l.replyLimit(t.rule, time.Now())
 	catDelay := proto.CatDelay(t.text)
 	switch {
 	case !t.rule.NeedsMarker():
@@ -382,10 +383,37 @@ func (l *Link) start(t *txn) {
 				l.log.Debug("diagnose read not answered yet; queue moves on", "after", t.rule.Limit)
 			} else {
 				l.log.Warn("transaction timed out", "client", t.client, "line", t.text, "limit", limit)
+				// Before endTxn, which gives a continuous jog its "^Y".
+				l.noteTimeout(t, limit)
 			}
 			l.endTxn(t)
 		})
 	})
+}
+
+// replyLimit is the time limit a transaction is armed with. A short rule
+// gets JobLimit while a job is playing: stock runs a console line only
+// between file lines and M5 waits for the motion queue to drain, so a reply
+// then comes after the move in progress (5.2-17 s seen). rule.Limit itself
+// is left alone, so the blocking and queue rules are the same either way.
+func (l *Link) replyLimit(rule proto.EndRule, now time.Time) time.Duration {
+	if rule.Limit != proto.ShortLimit {
+		return rule.Limit
+	}
+	if l.isJobPlaying(now) {
+		return l.cfg.JobLimit
+	}
+	return l.cfg.ShortLimit
+}
+
+// noteTimeout tells the requester that its line got no reply within limit;
+// the line may still run, and its reply may still come.
+func (l *Link) noteTimeout(t *txn, limit time.Duration) {
+	if t.isDiscarded {
+		return
+	}
+	text := fmt.Sprintf(TimeoutNoticeFormat, int(limit.Round(time.Second)/time.Second))
+	l.sink.Deliver(t.client, frame.Encode(frame.Text(text)))
 }
 
 func (l *Link) endTxn(t *txn) {

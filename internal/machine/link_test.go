@@ -1358,6 +1358,193 @@ func TestQueueRefusesStaleLines(t *testing.T) {
 	}
 }
 
+// Reply limits small enough for tests: a reply limitTestDelay late misses
+// testShortLimit but not testJobLimit. testShortLimit is a whole second so
+// the timeout notice names it.
+const (
+	testShortLimit = time.Second
+	testJobLimit   = 4 * time.Second
+	limitTestDelay = 2 * time.Second
+	slowVersion    = "version = 1.0.8\r\n"
+)
+
+func tuneLimits(c *Config) {
+	c.ShortLimit = testShortLimit
+	c.JobLimit = testJobLimit
+}
+
+func slowVersionScript() map[string]fakemachine.Reply {
+	return map[string]fakemachine.Reply{"version": {Delay: limitTestDelay, Frames: []frame.Frame{frame.Text(slowVersion)}}}
+}
+
+func timeoutNotice(limit time.Duration) string {
+	return fmt.Sprintf(TimeoutNoticeFormat, int(limit/time.Second))
+}
+
+func waitPlayingStatus(h *harness) {
+	h.t.Helper()
+	h.waitFor(eventually, "fresh status with a job playing", func() bool {
+		p, ok := h.cache.Get(time.Now(), h.link.cfg.StatusMaxAge)
+		return ok && proto.StatusPlaying(p)
+	})
+}
+
+func TestShortLimitLongerWhileJobPlaying(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		opts fakemachine.Options
+		fw   proto.Firmware
+	}{
+		{"stock", fakemachine.Options{Script: slowVersionScript()}, proto.FirmwareStock},
+		{"CFW", cfwOptions(fakemachine.Options{Script: slowVersionScript()}), proto.FirmwareCommunity},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t, c.opts, tuneLimits)
+			h.waitKind(c.fw)
+			h.m.StartJob("/sd/gcodes/a.nc")
+			waitPlayingStatus(h)
+			start := time.Now()
+			h.waitClosed(h.link.Submit(1, "version"), eventually, "version")
+			if took := time.Since(start); took < limitTestDelay {
+				t.Fatalf("version ended after %v, before its %v reply", took, limitTestDelay)
+			}
+			if n := h.warningCount("transaction timed out"); n != 0 {
+				t.Fatalf("%d transactions timed out", n)
+			}
+			if n := h.sink.count(deliveredText(1, slowVersion)); n != 1 {
+				t.Fatalf("requester got the reply %d times, want 1", n)
+			}
+			if n := h.sink.count(textIs("gateway:")); n != 0 {
+				t.Fatalf("%d timeout notices sent", n)
+			}
+		})
+	}
+}
+
+func TestJobLimitNotUsedInAlarm(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		opts  fakemachine.Options
+		fw    proto.Firmware
+		tune  func(*Config)
+		setup func(h *harness)
+	}{
+		{"Alarm", fakemachine.Options{Script: slowVersionScript()}, proto.FirmwareStock, nil, func(h *harness) {
+			h.m.SetState("Alarm")
+			h.waitFor(eventually, "Alarm status", func() bool { return h.cache.State() == "Alarm" })
+		}},
+		{"Home", fakemachine.Options{Script: slowVersionScript()}, proto.FirmwareStock, nil, func(h *harness) {
+			h.m.SetState("Home")
+			h.waitFor(eventually, "Home status", func() bool { return h.cache.State() == "Home" })
+		}},
+		// A job plays, but the status showing it is too old to trust.
+		{"stale status", fakemachine.Options{Script: slowVersionScript()}, proto.FirmwareStock, func(c *Config) { c.StatusMaxAge = time.Nanosecond }, func(h *harness) {
+			h.m.StartJob("/sd/gcodes/a.nc")
+			h.waitFor(eventually, "status with a job playing", func() bool {
+				p, ok := h.cache.Last()
+				return ok && proto.StatusPlaying(p)
+			})
+		}},
+		// CFW keeps P: after a job, with is_playing 0.
+		{"CFW job over", cfwOptions(fakemachine.Options{Script: slowVersionScript()}), proto.FirmwareCommunity, nil, func(h *harness) {
+			h.m.StartJob("/sd/gcodes/a.nc")
+			waitPlayingStatus(h)
+			h.m.StopJob()
+			h.waitFor(eventually, "fresh status with P: and no job playing", func() bool {
+				p, ok := h.cache.Get(time.Now(), h.link.cfg.StatusMaxAge)
+				return ok && strings.Contains(string(p), "|P:") && !proto.StatusPlaying(p)
+			})
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tune := []func(*Config){tuneLimits}
+			if c.tune != nil {
+				tune = append(tune, c.tune)
+			}
+			h := newHarness(t, c.opts, tune...)
+			h.waitKind(c.fw)
+			c.setup(h)
+			start := time.Now()
+			h.waitClosed(h.link.Submit(1, "version"), eventually, "version")
+			if took := time.Since(start); took < testShortLimit || took >= limitTestDelay {
+				t.Fatalf("version ended after %v, want the %v short limit", took, testShortLimit)
+			}
+			if n := h.warningCount("transaction timed out"); n != 1 {
+				t.Fatalf("%d transactions timed out, want 1", n)
+			}
+			if n := h.sink.count(deliveredText(1, timeoutNotice(testShortLimit))); n != 1 {
+				t.Fatalf("requester got %q, want the timeout notice once", h.sink.texts(1))
+			}
+		})
+	}
+}
+
+func TestTimeoutSendsNotice(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Script: slowVersionScript()}, tuneLimits)
+	h.waitKind(proto.FirmwareStock)
+	h.waitClosed(h.link.Submit(1, "version"), eventually, "version")
+	if got := h.sink.texts(1); !slices.Equal(got, []string{"gateway: no reply within 1 s; the line may still run\r\n"}) {
+		t.Fatalf("requester got %q, want only the timeout notice", got)
+	}
+	if n := h.sink.count(func(r record) bool { return textIs("gateway:")(r) && r.client != 1 }); n != 0 {
+		t.Fatalf("%d timeout notices went to other clients", n)
+	}
+
+	// A requester that has left is told nothing. The first line's late
+	// reply must be out of the way, or it would end the second line.
+	h.waitFor(eventually, "late reply", func() bool { return h.sink.count(textIs(slowVersion)) == 1 })
+	departed := h.link.Submit(2, "version")
+	h.waitFor(eventually, "second version at the fake", func() bool { return h.received(isA2("version")) == 2 })
+	h.link.Forget(2)
+	h.waitClosed(departed, eventually, "departed client's version")
+	if n := h.warningCount("transaction timed out"); n != 2 {
+		t.Fatalf("%d transactions timed out, want 2", n)
+	}
+	if n := h.sink.count(deliveredText(2, "")); n != 0 {
+		t.Fatalf("departed client got %q", h.sink.texts(2))
+	}
+}
+
+func TestJogTimeoutNoticeBeforeCtrlY(t *testing.T) {
+	// The fake keeps the jog running without a keepalive, so only the
+	// link's limit can end it.
+	h := cfwJogHarness(t, fakemachine.Options{JogKeepAlive: time.Minute})
+	jog := h.link.Submit(jogOwner.Client, contJog)
+	h.waitFor(eventually, "jog at the fake", func() bool { return h.received(isA2(contJog)) == 1 })
+	// Fire the jog's 120 s limit now rather than wait it out.
+	h.link.do(func() { h.link.cur.deadline.Reset(0) })
+	h.waitClosed(jog, eventually, "jog")
+	if got := h.sink.texts(jogOwner.Client); !slices.Equal(got, []string{timeoutNotice(proto.LongLimit), jogEndText}) {
+		t.Fatalf("jog owner got %q, want the timeout notice then ^Y", got)
+	}
+}
+
+func TestQueueLimitRefusalReason(t *testing.T) {
+	const maxWait = 600 * time.Millisecond
+	h := newHarness(t, fakemachine.Options{Script: slowVersionScript()}, tuneLimits, func(c *Config) { c.QueueMaxWait = maxWait })
+	h.waitKind(proto.FirmwareStock)
+	h.m.StartJob("/sd/gcodes/a.nc")
+	waitPlayingStatus(h)
+	slow := h.link.Submit(1, "version")
+	h.waitFor(eventually, "version at the fake", func() bool { return h.received(isA2("version")) == 1 })
+	start := time.Now()
+	queued := h.link.Submit(2, "model")
+	h.waitClosed(queued, eventually, "queued model")
+	if took := time.Since(start); took < maxWait || isClosed(slow) {
+		t.Fatalf("queued line refused after %v (slow reply came: %v)", took, isClosed(slow))
+	}
+	if got := h.sink.texts(2); !slices.Equal(got, []string{busyReply}) {
+		t.Fatalf("queued client got %q, want the busy refusal", got)
+	}
+	h.waitClosed(slow, eventually, "slow version")
+	if n := h.warningCount("transaction timed out"); n != 0 {
+		t.Fatalf("%d transactions timed out", n)
+	}
+	if n := h.received(isA2("model")); n != 0 {
+		t.Fatalf("fake received the refused line %d times", n)
+	}
+}
+
 func TestQueueWaitBehindBlockingCommandIsNotStale(t *testing.T) {
 	h := newHarness(t, fakemachine.Options{Script: map[string]fakemachine.Reply{"$H": okReply(time.Second)}},
 		func(c *Config) { c.QueueMaxWait = 300 * time.Millisecond })

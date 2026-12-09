@@ -10,7 +10,9 @@ import (
 )
 
 const (
-	// ShortLimit bounds a transaction whose command returns promptly.
+	// ShortLimit marks a transaction whose command returns promptly; the
+	// link arms it with its configured short limit, or a longer one while
+	// a job is playing.
 	ShortLimit = 5 * time.Second
 	// LongLimit bounds blocking commands (homing, probing, tool change).
 	LongLimit = 120 * time.Second

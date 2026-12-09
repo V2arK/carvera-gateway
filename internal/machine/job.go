@@ -58,6 +58,13 @@ func (l *Link) jobMayBeActive(now time.Time) bool {
 	return !ok || l.job.isMarked || proto.StatusPlaying(payload) || l.cache.State() != idleState
 }
 
+// isJobPlaying reports whether the last status, if fresh, shows a job
+// playing (docs/design.md "Community Firmware support", row 3).
+func (l *Link) isJobPlaying(now time.Time) bool {
+	payload, ok := l.cache.Get(now, l.cfg.StatusMaxAge)
+	return ok && proto.StatusPlaying(payload)
+}
+
 // markJob counts every `?` written from now on as one that can show the
 // job over.
 func (l *Link) markJob(reason string) {
