@@ -242,6 +242,8 @@ type Link struct {
 	session      *Session
 	pendingOpen  *openReq
 	follow       followUp
+	// late routes replies that come after their query timed out (txn.go).
+	late lateReplies
 	// longEnded is when the last blocking (120 s) transaction ended.
 	longEnded time.Time
 	halt      *haltLoop
@@ -543,6 +545,8 @@ func (l *Link) closeConn() {
 	l.blackout.replay = nil
 	l.failSessionWrites()
 	l.forgetFirmware()
+	// A reply owed on the old port will not come.
+	l.late = lateReplies{}
 	// No status will say when the job ends, and after a reopen it may have
 	// ended long ago; the job mark stays, so downloads stay refused until a
 	// status shows the machine idle.
@@ -704,6 +708,7 @@ func (l *Link) route(it frame.Item) {
 	switch {
 	case l.session != nil:
 		l.routeSession(f, it.Wire)
+	case l.routeLate(f, it.Wire, now):
 	case l.cur != nil && !l.cur.isGateway:
 		l.routeTxn(f, it.Wire)
 	default:

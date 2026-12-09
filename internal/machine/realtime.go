@@ -309,13 +309,15 @@ func (l *Link) haltTick(h *haltLoop) {
 
 // confirmHalt ends the halt loop once the machine shows it halted. A
 // transaction started before the 0x18 was cut short by the halt, so it ends
-// too; its late reply, if any, is then a stray.
+// too; its late reply, if any, is then a stray, as is any reply a late
+// record still waits for.
 func (l *Link) confirmHalt(reason string) {
 	if l.halt == nil {
 		return
 	}
 	l.log.Info("halt confirmed", "by", reason)
 	l.endHaltedTxn()
+	l.late = lateReplies{}
 	l.halt = nil
 	l.clearPriorityLines()
 	l.diagHaltConfirmed()

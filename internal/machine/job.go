@@ -114,6 +114,11 @@ func (l *Link) textRecipient(payload []byte, now time.Time) (uint64, bool) {
 		return 0, true
 	case l.session != nil:
 		return l.session.owner, false
+	}
+	if _, r, ok := l.lateRecordFor(payload, now); ok {
+		return r.client, false
+	}
+	switch {
 	case l.cur != nil && !l.cur.isGateway:
 		return l.cur.client, false
 	case l.follow.active(now):

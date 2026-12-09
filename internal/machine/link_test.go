@@ -1495,8 +1495,9 @@ func TestTimeoutSendsNotice(t *testing.T) {
 	}
 
 	// A requester that has left is told nothing. The first line's late
-	// reply must be out of the way, or it would end the second line.
-	h.waitFor(eventually, "late reply", func() bool { return h.sink.count(textIs(slowVersion)) == 1 })
+	// reply reaches its requester; it must be out of the way first, or the
+	// second line would take it and not time out.
+	h.waitFor(eventually, "late reply at its requester", func() bool { return h.sink.count(deliveredText(1, slowVersion)) == 1 })
 	departed := h.link.Submit(2, "version")
 	h.waitFor(eventually, "second version at the fake", func() bool { return h.received(isA2("version")) == 2 })
 	h.link.Forget(2)

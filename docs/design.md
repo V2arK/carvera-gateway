@@ -440,7 +440,36 @@ support" says so and wins:
   clients. The list covers every priority-line confirmation, so replies to re-sends are
   broadcast too.
 - Output outside any transaction is broadcast, except a stray 90 `ok\r\n`/`ok\n`, which is
-  dropped (it belongs to a transaction that already timed out).
+  dropped (it belongs to a transaction that already timed out), and a late reply (below).
+- A client transaction ended by a text prefix (`version = `, `model = `, `ftype = `,
+  `time = `) that reaches its limit, its requester told by the timeout notice above,
+  leaves a **late record**: its client and prefix, one record per prefix. The first later
+  90 frame with a line starting with that prefix goes to that client and clears the
+  record, also while another line is in flight (a line of another prefix cannot end on
+  it); it is dropped (Debug log) if the client has left, before or after the timeout.
+  Without the record the late reply ended the next transaction (the wrong owner) or was
+  broadcast: a departed app's `version = 1.0.8` made every Community Controller re-run its
+  firmware detection.
+  - A record is also cleared by a confirmed halt, link loss, 120 s (`LongLimit`) after
+    the timeout, and the start of a later transaction with the same prefix, from any
+    client. That transaction takes whichever same-prefix reply comes first, and the record
+    becomes a one-shot **drop**: the next same-prefix frame that arrives outside any
+    transaction within 120 s is dropped (Debug log), not broadcast, because when the late
+    line was not lost it is the second of two replies. Each record turned so adds one
+    drop; halt and link loss clear drops too. So a late reply never shifts every later
+    reply by one.
+  - Lines ended by the end marker, `ok`, an 84/85 frame, the status end, `cat`'s quiet or
+    `^Y` leave no record; their late output keeps the routing of output outside a
+    transaction, or goes to the requester of the line in flight. It cannot be told from
+    the next line's output, and lines are lost on the wire, so a lost line's record would
+    take the following lines' replies. With `JobLimit` most of them no longer time out;
+    behind the end-of-file `M5` drain a marked line ran 53 s late, and such output (a late
+    `ls` listing included) still reaches the wrong client or every client.
+  - Order for a machine 90 frame: a transfer session's text, then broadcast-class text,
+    then late records, then a client's transaction in flight; otherwise drops, then
+    the follow-up route of a finished transfer, then the rules for output outside one. A
+    late `version = ` is never transfer text, so taking it before the follow-up route is
+    safe.
 - Raw (unframed) machine bytes go to the requester inside a transaction and are discarded
   outside one.
 - B-frames from a client that has no transfer running are dropped.

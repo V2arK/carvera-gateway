@@ -73,6 +73,29 @@ type followUp struct {
 
 func (f followUp) active(now time.Time) bool { return f.isSet && now.Before(f.until) }
 
+// lateReplies remembers text-prefix transactions that timed out while their
+// reply may still come, so that reply reaches its requester instead of the
+// next transaction or every client. Both maps are keyed by end-rule prefix.
+type lateReplies struct {
+	records map[string]lateRecord
+	drops   map[string]lateDrop
+}
+
+// lateRecord is one timed-out query's owed reply. isGone marks a requester
+// that has left: its reply is dropped, not broadcast.
+type lateRecord struct {
+	client uint64
+	isGone bool
+	until  time.Time
+}
+
+// lateDrop counts owed replies that a later same-prefix transaction made
+// redundant: it took whichever reply came first, so one more is a duplicate.
+type lateDrop struct {
+	n     int
+	until time.Time
+}
+
 // Submit queues one normalised A2 line for clientID. The returned channel
 // closes when its transaction ends (or is dropped).
 func (l *Link) Submit(clientID uint64, text string) <-chan struct{} {
@@ -266,8 +289,9 @@ func isUnlock(fields []string) bool {
 }
 
 // Forget drops a disconnected client's queued lines and held resume,
-// silences its in-flight transaction, cancels its transfer, ends its
-// follow-up route and drops its diagnose view and pending diagnose request.
+// silences its in-flight transaction and late replies, cancels its transfer,
+// ends its follow-up route and drops its diagnose view and pending diagnose
+// request.
 // A held abort or suspend still acts. Nothing is delivered to clientID
 // after Forget returns.
 func (l *Link) Forget(clientID uint64) {
@@ -296,6 +320,12 @@ func (l *Link) Forget(clientID uint64) {
 		}
 		if l.follow.client == clientID {
 			l.follow = followUp{}
+		}
+		for prefix, r := range l.late.records {
+			if r.client == clientID {
+				r.isGone = true
+				l.late.records[prefix] = r
+			}
 		}
 		if h := l.heldPriority; h != nil && h.origin.Client == clientID {
 			if h.word == resumeWord {
@@ -356,6 +386,7 @@ func (l *Link) start(t *txn) {
 		t.isStatusEnded = true
 	}
 	l.cur = t
+	l.supersedeLate(t, time.Now())
 	origin := clientOrigin(t.client)
 	if t.isGateway {
 		origin = trace.OriginGateway
@@ -386,6 +417,7 @@ func (l *Link) start(t *txn) {
 				l.log.Warn("transaction timed out", "client", t.client, "line", t.text, "limit", limit)
 				// Before endTxn, which gives a continuous jog its "^Y".
 				l.noteTimeout(t, limit)
+				l.noteLate(t, time.Now())
 			}
 			l.endTxn(t)
 		})
@@ -415,6 +447,93 @@ func (l *Link) noteTimeout(t *txn, limit time.Duration) {
 	}
 	text := fmt.Sprintf(TimeoutNoticeFormat, int(limit.Round(time.Second)/time.Second))
 	l.sink.Deliver(t.client, frame.Encode(frame.Text(text)))
+}
+
+// noteLate leaves a late record for a timed-out client line ended by a text
+// prefix, also when its client has left (the reply is then dropped). Only
+// such a reply can be told from the next line's output: a marked, ok or 84/85
+// line leaves none, so a lost line cannot take the following lines' replies.
+func (l *Link) noteLate(t *txn, now time.Time) {
+	prefix := t.rule.TextPrefix()
+	if prefix == "" || t.isGateway {
+		return
+	}
+	if l.late.records == nil {
+		l.late.records = make(map[string]lateRecord)
+	}
+	l.late.records[prefix] = lateRecord{client: t.client, isGone: t.isDiscarded, until: now.Add(proto.LongLimit)}
+}
+
+// supersedeLate turns the late record of t's prefix into a drop: t takes
+// whichever same-prefix reply comes first, so when the late line was not
+// lost the second reply is a duplicate.
+func (l *Link) supersedeLate(t *txn, now time.Time) {
+	prefix := t.rule.TextPrefix()
+	if _, ok := l.late.records[prefix]; !ok {
+		return
+	}
+	delete(l.late.records, prefix)
+	if l.late.drops == nil {
+		l.late.drops = make(map[string]lateDrop)
+	}
+	d := l.late.drops[prefix]
+	d.n++
+	d.until = now.Add(proto.LongLimit)
+	l.late.drops[prefix] = d
+}
+
+// lateRecordFor finds the late record whose prefix starts a line of payload,
+// forgetting records older than LongLimit.
+func (l *Link) lateRecordFor(payload []byte, now time.Time) (string, lateRecord, bool) {
+	for prefix, r := range l.late.records {
+		if !now.Before(r.until) {
+			delete(l.late.records, prefix)
+			continue
+		}
+		if proto.HasLineWithPrefix(payload, prefix) {
+			return prefix, r, true
+		}
+	}
+	return "", lateRecord{}, false
+}
+
+// routeLate takes a late reply: one matching a late record goes to its
+// requester even while a line of another prefix is in flight, whose own
+// reply cannot match; one matching a drop outside any transaction is
+// dropped. It reports whether it took f.
+func (l *Link) routeLate(f frame.Frame, wire []byte, now time.Time) bool {
+	if f.Type != frame.TypeText || proto.IsBroadcastText(f.Payload) {
+		return false
+	}
+	if prefix, r, ok := l.lateRecordFor(f.Payload, now); ok {
+		delete(l.late.records, prefix)
+		if r.isGone {
+			l.log.Debug("dropping late reply of departed client", "client", r.client, "prefix", prefix)
+			return true
+		}
+		l.sink.Deliver(r.client, wire)
+		return true
+	}
+	if l.cur != nil && !l.cur.isGateway {
+		return false
+	}
+	for prefix, d := range l.late.drops {
+		if !now.Before(d.until) {
+			delete(l.late.drops, prefix)
+			continue
+		}
+		if !proto.HasLineWithPrefix(f.Payload, prefix) {
+			continue
+		}
+		if d.n--; d.n == 0 {
+			delete(l.late.drops, prefix)
+		} else {
+			l.late.drops[prefix] = d
+		}
+		l.log.Debug("dropping second reply to a timed-out query", "prefix", prefix)
+		return true
+	}
+	return false
 }
 
 func (l *Link) endTxn(t *txn) {

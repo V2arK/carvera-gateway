@@ -261,6 +261,15 @@ func isLongWord(letter byte, n int) bool {
 // NeedsMarker reports whether the link must append an end marker to the command.
 func (r EndRule) NeedsMarker() bool { return r.kind == endMarker }
 
+// TextPrefix is the prefix of the line that ends a text-line rule
+// (`version = `, `time = `, ...), or "" for any other rule.
+func (r EndRule) TextPrefix() string {
+	if r.kind != endTextLine {
+		return ""
+	}
+	return r.prefix
+}
+
 // Done feeds one machine frame of the transaction and reports whether the
 // transaction has ended. Marker-class rules never end here: the link matches
 // the marker reply itself because it knows the counter value. Nor does the
@@ -279,12 +288,13 @@ func (r EndRule) Done(acc *Accum, f frame.Frame) bool {
 func (r EndRule) appendAndScan(acc *Accum, payload []byte) bool {
 	acc.text = append(acc.text, payload...)
 	if r.kind == endTextLine {
-		return hasLineWithPrefix(acc.text, r.prefix)
+		return HasLineWithPrefix(acc.text, r.prefix)
 	}
 	return acc.scanOKLine(r.kind == endJog)
 }
 
-func hasLineWithPrefix(text []byte, prefix string) bool {
+// HasLineWithPrefix reports whether text has a line starting with prefix.
+func HasLineWithPrefix(text []byte, prefix string) bool {
 	for line := range bytes.Lines(text) {
 		if bytes.HasPrefix(line, []byte(prefix)) {
 			return true
