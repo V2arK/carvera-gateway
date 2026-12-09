@@ -91,7 +91,7 @@ func TestPlayingTextThenImmediateDownloadNotRelayed(t *testing.T) {
 	if _, err := b.Download("/sd/gcodes/other.nc"); !errors.Is(err, itest.ErrCancelled) {
 		t.Fatalf("Download right after Playing = %v, want refused with B5", err)
 	}
-	b.Expect(t, textPrefix("error: Machine is busy."), eventually)
+	b.Expect(t, textPrefix("error: Machine is busy. (job running)\r\n"), eventually)
 	if n := h.received(isDownloadB0); n != 0 {
 		t.Fatalf("machine got %d download B0 while a job may be starting", n)
 	}
@@ -113,7 +113,7 @@ func TestDownloadNotRelayedWithoutFreshStatus(t *testing.T) {
 	if d := time.Since(start); d > refusedAtOnce {
 		t.Fatalf("refusal took %v, want at once", d)
 	}
-	c.Expect(t, textPrefix("error: Machine is busy."), eventually)
+	c.Expect(t, textPrefix("error: Machine is busy. (job running)\r\n"), eventually)
 	if n := h.received(isDownloadB0); n != 0 {
 		t.Fatalf("machine got %d download B0 without a fresh status", n)
 	}
@@ -154,7 +154,7 @@ func TestDownloadDuringJobNeverReachesMachine(t *testing.T) {
 			if _, err := c.Download("/sd/gcodes/unknown.nc"); !errors.Is(err, itest.ErrCancelled) {
 				t.Fatalf("Download without a copy = %v, want refused with B5", err)
 			}
-			c.Expect(t, textPrefix("error: Machine is busy."), eventually)
+			c.Expect(t, textPrefix("error: Machine is busy. (job running)\r\n"), eventually)
 			if n := h.received(isDownloadB0) - before; n != 0 {
 				t.Fatalf("machine got %d download B0 during the job", n)
 			}

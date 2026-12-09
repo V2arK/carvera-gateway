@@ -27,15 +27,34 @@ const (
 	// lineLostText answers a line that cannot be sent, so the requester
 	// does not wait for a reply that will never come.
 	lineLostText = "error: gateway lost machine link\n"
-	// BusyText is the firmware's own refusal while it is busy, reused for
-	// lines and transfers the gateway refuses for the same reason.
-	BusyText = "error: Machine is busy.\r\n"
+	// MachineBusyText is the firmware's own refusal while it is busy, matched
+	// exactly to tell it from other machine text.
+	MachineBusyText = "error: Machine is busy.\r\n"
 	// TimeoutNoticeFormat tells a requester, with the limit in whole
 	// seconds, that its line got no reply in time. Not `error:`: unpatched
 	// Community Controllers raise an alarm on any line starting `ERROR:`
 	// in any case (CC/Controller.py:2082-2085).
 	TimeoutNoticeFormat = "gateway: no reply within %d s; the line may still run\r\n"
 )
+
+// Reasons the gateway gives in its busy refusal (BusyRefusal), besides the
+// hold names (gate.go).
+const (
+	transferRunningReason = "transfer running"
+	slowReplyReason       = "waiting for a slow reply"
+	haltPendingReason     = "halt pending"
+	// JobRunningReason refuses a transfer while a job may be active.
+	JobRunningReason = "job running"
+	// QueueWaitReason covers a wait no other reason names.
+	QueueWaitReason = "queue wait"
+)
+
+// BusyRefusal is the gateway's own busy refusal: the firmware's text, which
+// the controllers already show, with the reason in parentheses before the
+// line end, so the operator sees why.
+func BusyRefusal(reason string) string {
+	return strings.TrimSuffix(MachineBusyText, "\r\n") + " (" + reason + ")\r\n"
+}
 
 // requestBuffer lets callers hand work to the link without waiting for the
 // writer to finish a pacing gap.

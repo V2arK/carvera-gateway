@@ -60,7 +60,7 @@ type transfer struct {
 }
 
 func (m *Machine) busy(isUpload bool) bool {
-	if m.State() != "Run" {
+	if m.State() != "Run" && !m.opts.MotionQueueBusy {
 		return false
 	}
 	if m.isCFW() {

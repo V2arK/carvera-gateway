@@ -1,8 +1,6 @@
 package machine
 
 import (
-	"context"
-	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -95,9 +93,7 @@ func TestAbortAcceptedByWaitStatus(t *testing.T) {
 			h := newJobHarness(t, fw, fakemachine.Options{AbortDrain: abortDrain})
 			h.link.Priority(testOrigin, "abort")
 			h.waitFor(eventually, "abort accepted", func() bool { return h.logCount(abortAcceptedMessage) == 1 })
-			if _, err := h.link.Open(context.Background(), 2); !errors.Is(err, ErrBusy) {
-				t.Fatalf("Open during the drain: %v, want ErrBusy", err)
-			}
+			wantOpenBusy(t, h.link, 2, "priority-line hold")
 			h.waitFor(abortDrain+2*time.Second, "Aborted text", func() bool {
 				return h.sink.count(broadcastText("Aborted playing")) == 1
 			})
@@ -176,9 +172,7 @@ func TestSuspendDuringDrainingAbortKeepsDrain(t *testing.T) {
 			h.waitFor(eventually, "suspend refused", func() bool { return h.sink.count(deliveredText(3, inProgress("abort"))) == 1 })
 			h.link.Priority(Origin{Client: 4}, "abort")
 			h.waitFor(eventually, "second abort refused", func() bool { return h.sink.count(deliveredText(4, inProgress("abort"))) == 1 })
-			if _, err := h.link.Open(context.Background(), 5); !errors.Is(err, ErrBusy) {
-				t.Fatalf("Open during the drain: %v, want ErrBusy", err)
-			}
+			wantOpenBusy(t, h.link, 5, "priority-line hold")
 			if n := h.wire.count(isA2("suspend")); n != 0 {
 				t.Fatalf("link wrote suspend %d times during the drain, want 0", n)
 			}

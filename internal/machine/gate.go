@@ -237,11 +237,55 @@ func (l *Link) isHeadReady(t *txn, now time.Time) bool {
 	return l.lastStatusSeq > l.lastLineSeq && l.freshState(now) == idleState
 }
 
+// Hold names, given as the reason when a line or grant a hold kept waiting
+// is refused busy (docs/design.md "Community Firmware support", "Holds").
+const (
+	blackoutHoldName     = "input-blackout hold"
+	drainHoldName        = "drain hold"
+	priorityLineHoldName = "priority-line hold"
+	blockingLineHoldName = "blocking-line hold"
+)
+
 // isLineHeld reports a hold of A2 lines and B0 grants on Community Firmware
 // or an unknown kind: the input blackout, or a drain (docs/design.md
 // "Community Firmware support", "Holds").
 func (l *Link) isLineHeld(now time.Time) bool {
-	return l.isBlackoutHeld(now) || l.isDrainHeld(now)
+	return l.lineHoldName(now) != ""
+}
+
+// lineHoldName names the hold isLineHeld reports, or returns "".
+func (l *Link) lineHoldName(now time.Time) string {
+	switch {
+	case l.isBlackoutHeld(now):
+		return blackoutHoldName
+	case l.isDrainHeld(now):
+		return drainHoldName
+	}
+	return ""
+}
+
+// waitReason names what kept a queued line or, with isGrant, a transfer
+// grant waiting past its limit. A pending or held priority line holds back
+// only the grant (writeNext). Another client's continuous jog is not a slow
+// reply: it lasts as long as its button is held.
+// Precedence: transfer, halt, line hold, priority line (grant), slow reply, else queue wait.
+func (l *Link) waitReason(now time.Time, isGrant bool) string {
+	switch {
+	case l.session != nil:
+		return transferRunningReason
+	case l.halt != nil:
+		return haltPendingReason
+	}
+	if name := l.lineHoldName(now); name != "" {
+		return name
+	}
+	switch {
+	case isGrant && (l.pendingPriority != nil || l.heldPriority != nil):
+		return priorityLineHoldName
+	case l.cur != nil && !l.cur.isJog:
+		return slowReplyReason
+	}
+	return QueueWaitReason
 }
 
 // isDrainHeld reports an abort or suspend draining the motion queue in

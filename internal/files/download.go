@@ -15,7 +15,7 @@ import (
 // ErrRefused means a download was refused, by the gateway (busy, or a job
 // may be running) or by the firmware as busy, and the client has been sent
 // nothing: the caller answers it from a stored copy or with the busy
-// refusal.
+// refusal. A gateway refusal wraps its cause (RefuseBusy).
 var ErrRefused = errors.New("files: download refused while busy")
 
 // errPullWanted ends the client's part of a config download that the
@@ -162,7 +162,7 @@ func (d *download) run(b0 frame.Frame) error {
 func (t *transfer) checkBusyRefusal() error {
 	f, err := t.s.Recv(trailingQuiet)
 	if err == nil && f.Type == frame.TypeText {
-		if string(f.Payload) == machine.BusyText {
+		if string(f.Payload) == machine.MachineBusyText {
 			return ErrRefused
 		}
 		t.held = &f

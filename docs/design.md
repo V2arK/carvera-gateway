@@ -277,24 +277,40 @@ support" says so and wins:
 - All other A2 lines from all clients go into one FIFO and are sent one at a time. A
   line is never held for long, because a jog, spindle or `play` line that runs long after
   it was sent moves the machine when the operator no longer expects it. A line is refused
-  with 90 `error: Machine is busy.\r\n` (the firmware's own text, which the controllers
-  already show) instead of queued:
+  with the gateway's **busy refusal** instead of queued:
   - while a transfer session holds the link and the machine has not yet ended the
     transfer (sent B4 or B5); after that the session only relays closing text, and the
-    transfer's own client may already send its next line, so lines queue again;
+    transfer's own client may already send its next line, so lines queue again (reason
+    `transfer running`);
   - when its client already has 32 lines queued, except `$X` and `M999` (the operator
-    clearing a halt), which are still refused during a transfer.
+    clearing a halt), which are still refused during a transfer (reason `queue wait`).
+- The busy refusal is 90 `error: Machine is busy. (<reason>)\r\n`: the firmware's own
+  text, which the controllers already show, with the reason the gateway refused the line
+  or transfer. The reasons are `transfer running`; `waiting for a slow reply` (a line in
+  flight has not answered); the name of the hold that kept the line or grant waiting
+  (`input-blackout hold`, `drain hold`, `priority-line hold`, `blocking-line hold`;
+  "Community Firmware support", "Holds"); for a transfer, `job running` (a job may be
+  active) and `halt pending` (a halt is being confirmed); and `queue wait` for every
+  other wait (the 32-line limit, a continuous jog's limits below, another client's
+  continuous jog in flight). The firmware's own `error: Machine is busy.\r\n` is matched
+  exactly in the config fallback and by its prefix in the input-blackout hold, and
+  reaches a client unchanged only for a download the machine itself refused when no
+  stored copy serves it.
 - A query identical to one its client already has queued (`version`, `model`, `ftype`,
   `time` without an argument; repeated polls while the machine is slow) is
   dropped without a reply. No other line is ever deduplicated: a macro arrives as one
   frame per line, and its repeated motion lines must all run.
-- A queued line that waited more than 10 s is removed and refused with the same busy
-  error. Time spent behind a blocking (120 s) command does not count, so lines queued
-  after `$H` or `M6` run when it finishes. A continuous jog is not a blocking command for
-  this rule: a line another client sends while someone holds a jog button is refused
-  after 10 s rather than run when the button is released.
+- A queued line that waited more than 10 s is removed and refused busy. Its reason is the
+  first that applies: `transfer running` while a transfer session holds the link,
+  `halt pending` while a halt is being confirmed, the hold's name when a hold keeps lines
+  back, `waiting for a slow reply` when a line other than a continuous jog is in flight,
+  else `queue wait`.
+  Time spent behind a blocking (120 s) command does not count, so lines queued after `$H`
+  or `M6` run when it finishes. A continuous jog is not a blocking command for this rule:
+  a line another client sends while someone holds a jog button is refused after 10 s
+  rather than run when the button is released.
 - A `$J -c` (continuous jog) waits in the queue at most 400 ms (the firmware's keepalive
-  window); after that it is refused with the busy error, so a press that could not be
+  window); after that it is refused busy (`queue wait`), so a press that could not be
   written promptly never starts motion after the operator has let go (the firmware would
   start it even after the stop byte if the line came more than 500 ms later,
   `22/modules/utils/simpleshell/SimpleShell.cpp:2797-2806`). It is also written only while
@@ -308,15 +324,15 @@ support" says so and wins:
   not `Idle`, the 0x19 memory, removal by the sender's 0x19), and every `$J -c`
   transaction that ends without the firmware's `^Y` (on `ok`, on an error, on its limit),
   ends for its requester only with the error text where there is one
-  (`error: Machine is busy.\r\n` for a gateway refusal) and then a 90 `^Y\n`. The
-  firmware ends its own refused continuous jogs the same way (`error:…` then `^Y`,
+  (the busy refusal with reason `queue wait` for a gateway refusal) and then a 90 `^Y\n`.
+  The firmware ends its own refused continuous jogs the same way (`error:…` then `^Y`,
   `22/.../SimpleShell.cpp:2838-2839,2882-2898`), and Community Controller re-enables its
   continuous jog only on a `^Y` line (`CC/Controller.py:1802-1810,2083-2095`); without it a
   refused quick tap would leave that device unable to jog until it reconnects.
 - When the 32-line limit or the 10 s rule refuses one of a client's lines, every line of
   that client still in the queue (not yet written to the machine) is refused with it,
-  each with the busy error, so a macro sent as a burst never runs half-way. Lines already
-  written are not affected.
+  each with the same busy refusal, so a macro sent as a burst never runs half-way. Lines
+  already written are not affected.
 - A transaction is one line plus the machine output until its end rule:
 
 | Command | Ends on | Time limit |
@@ -436,7 +452,14 @@ while a 120 s-limit command is in flight, or while a priority line is still bein
 (the re-send must not land inside the transfer; until the line is confirmed or its
 third write at 5 s has waited its 2.5 s, i.e. up to 7.5 s after a Pause/Stop press), or when the link cannot be had within
 5 s, gets
-B5 and 90 `error: Machine is busy.\r\n`. Each transfer runs in its own goroutine, fed with
+B5 and the busy refusal: reason `transfer running` while another transfer runs,
+`blocking-line hold` behind a 120 s-limit command, `priority-line hold` while a priority
+line is pending, `halt pending` while a halt is being confirmed, `job running` while a
+job may be active ("Downloads while a job runs"), and after the 5 s wait the
+reason a queued line would get, with the same precedence ("Command queue and reply
+routing"), except that a pending or held priority line, which holds back only grants,
+gives `priority-line hold` after the holds and before `waiting for a slow reply`. Each
+transfer runs in its own goroutine, fed with
 the client's B-frames by the connection's read loop (which keeps routing `?` and realtime).
 The follow-up route (below) is set only for a transfer whose B0 reached the machine; a
 refused transfer, or one that failed before its machine B0, leaves later text broadcast,
@@ -512,7 +535,8 @@ fallback copy and uses it only when a config download would otherwise be refused
   link (client B1 = stored MD5; client B5 ends it; B2 → `ceil(len/8192),8192`; B3 seq n →
   bytes `[(n-1)*8192, min(n*8192,len))`; client B4 → B4 `ok\r\n` and 90
   `Info: download success: /sd/config.txt.\r\n`; client B6 → resend the last frame). With
-  no copy the client gets B5 + `error: Machine is busy.\r\n` as today.
+  no copy the client gets B5 and the busy refusal with the gateway's reason, or the
+  machine's own `error: Machine is busy.\r\n` when the machine refused.
 - Forget: the copy (memory and disk; memory even if the disk delete fails, logged) is
   dropped when a client line is accepted for the machine whose first word
   (case-insensitive) is `config-set`, `config-restore`, `enable_4th_hd` or
@@ -592,16 +616,16 @@ moment shows `Idle` and no job playing (the first 81 after `play` can be up to 2
 the patched app downloads the announced file at once). Only `play` and `Playing /` mark a
 job at once; a job started otherwise (e.g. `M32`) is caught by the next 81 that shows it playing.
 While a job may be active, the download
-is served from a stored copy if one exists, otherwise refused at once with B5 +
-`error: Machine is busy.\r\n`. Status polls stop during a transfer session, so a
+is served from a stored copy if one exists, otherwise refused at once with B5 and the
+busy refusal with reason `job running`. Status polls stop during a transfer session, so a
 download that arrives straight after a long transfer is refused as busy until the next
 81 arrives (about 200 ms later); the client's retry then goes through.
 
 An upload B0 while a job may be active (as for downloads: any state other than `Idle`,
 including `Alarm`, `Pause` and `Sleep`, a job playing or marked, or no fresh status) is
 refused at the gateway, on both firmwares, with
-B5 + `error: Machine is busy.\r\n` and never written: the firmware refuses an upload unless
-its motion queue is idle anyway (`FW/modules/utils/player/Player.cpp` `upload_command`,
+B5 and the busy refusal with reason `job running`, and never written: the firmware refuses
+an upload unless its motion queue is idle anyway (`FW/modules/utils/player/Player.cpp` `upload_command`,
 `22/modules/utils/player/Player.cpp:1644-1658`), at moments inside a job it would accept
 one and be deaf for the whole transfer, and on Community Firmware a B0 is held like an A2
 (`22/modules/communication/SerialConsole.cpp:386-392`) and a refusal leaves the firmware
@@ -748,6 +772,10 @@ What differs, and the rule for each:
 **Holds (CFW, and while the kind is unknown).** The gateway holds writes only where it
 knows the firmware's main loop is blocked, because there an A2 or B0 cannot run earlier
 and would freeze status and halt for the rest of the step. A1 bytes are never held.
+Each hold's name is the reason a busy refusal gives for a line or grant it kept waiting:
+`input-blackout hold` (rule 5), `drain hold` (Drain), `blocking-line hold` (A blocking
+line in flight) and `priority-line hold` (a pending priority line: the one-line rule of
+"Realtime and priority", and on both firmwares a transfer refused while one is pending).
 - **Drain:** while the last status is younger than 1.5 s and shows `Wait` (only `abort`
   and `suspend` set it, `22/.../Player.cpp:771,1323`, and both drains end on their own or
   on a halt), no client line, priority line or transfer grant is written; nor until a
@@ -759,9 +787,11 @@ and would freeze status and halt for the rest of the step. A1 bytes are never he
   confirmed halt) while a client's 120 s transaction (`$H`, `G28`, `M6`,
   probing, `G4`, `M400`, …) is in flight, priority lines are held too (client lines and
   grants already wait for it).
-- Held client lines keep their 10 s queue limit (then refused busy); a held `resume` is
-  refused busy after 10 s too, because it would start motion late; a held `abort` or
-  `suspend` waits up to 120 s, then is dropped with a warning and its sender gets 90
+- Held client lines keep their 10 s queue limit (then refused busy, the reason naming the
+  hold); a held `resume` is refused busy after 10 s too, with the name of the hold that
+  still keeps it (`halt pending` while a halt is being confirmed), because it would start
+  motion late; a held `abort` or `suspend` waits up to 120 s, then is dropped with a
+  warning and its sender gets 90
   `<word> not sent: the machine did not become ready; halt stops at once\n`; a grant
   waits within `OpenIdle`'s 5 s. A priority line held by either hold gets the same immediate
   reply as one held by the one-line rule (`<word> queued until …; halt stops at once`),

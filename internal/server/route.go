@@ -187,7 +187,7 @@ func (s *Server) runTransfer(ctx context.Context, c *client, x *transfer, b0 fra
 		if errors.Is(err, files.ErrRefused) {
 			// The firmware prints nothing more about a refused transfer, so
 			// no follow-up route either way.
-			s.serveCopy(ctx, c, x, path)
+			s.serveCopy(ctx, c, x, path, err)
 			return
 		}
 	case files.IsConfigPath(path, true):
@@ -214,9 +214,10 @@ func (s *Server) runTransfer(ctx context.Context, c *client, x *transfer, b0 fra
 	}
 }
 
-// serveCopy answers a refused download from the config copy or an upload
-// copy, or with the busy refusal the client would have got without one.
-func (s *Server) serveCopy(ctx context.Context, c *client, x *transfer, path string) {
+// serveCopy answers a download refused for cause from the config copy or an
+// upload copy, or with the busy refusal the client would have got without
+// one.
+func (s *Server) serveCopy(ctx context.Context, c *client, x *transfer, path string, cause error) {
 	var served bool
 	var err error
 	if files.IsConfigPath(path, false) {
@@ -229,6 +230,6 @@ func (s *Server) serveCopy(ctx context.Context, c *client, x *transfer, path str
 		c.log.Warn("serving stored copy failed", "path", path, "err", err)
 	case !served:
 		c.log.Info("download refused: machine busy and no copy held", "path", path)
-		files.RefuseBusy(x, c.log)
+		files.RefuseBusy(x, c.log, cause)
 	}
 }

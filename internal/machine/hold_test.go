@@ -2,7 +2,6 @@ package machine
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -45,9 +44,7 @@ func TestHaltTextBeforeHaltWrittenDoesNotConfirm(t *testing.T) {
 	// says nothing about this halt.
 	h.m.Emit(frame.Text(haltText))
 	h.waitFor(eventually, "0x18 written", func() bool { return h.wire.count(isA1(0x18)) >= 1 })
-	if _, err := h.link.Open(context.Background(), 1); !errors.Is(err, ErrBusy) {
-		t.Fatalf("Open with the halt not yet confirmed: %v, want ErrBusy", err)
-	}
+	wantOpenBusy(t, h.link, 1, "halt pending")
 	h.dropInbound(nil)
 	h.m.Emit(frame.Text(haltText))
 	h.openWhenFree(1).Close(false)
@@ -130,13 +127,9 @@ func TestOpenBusyWhilePriorityResendPending(t *testing.T) {
 	h.m.DropNext(isAbort, 10)
 	h.link.Priority(Origin{Client: 1}, "abort")
 	h.waitFor(eventually, "first abort", func() bool { return h.wire.count(isAbort) == 1 })
-	if _, err := h.link.Open(context.Background(), 2); !errors.Is(err, ErrBusy) {
-		t.Fatalf("Open with an abort re-send pending: %v, want ErrBusy", err)
-	}
+	wantOpenBusy(t, h.link, 2, "priority-line hold")
 	h.waitFor(eventually, "last abort re-send", func() bool { return h.wire.count(isAbort) == priorityMaxWrites })
-	if _, err := h.link.Open(context.Background(), 2); !errors.Is(err, ErrBusy) {
-		t.Fatalf("Open before the re-send loop ended: %v, want ErrBusy", err)
-	}
+	wantOpenBusy(t, h.link, 2, "priority-line hold")
 	// The loop ends one interval after its last write.
 	time.Sleep(testPriorityResend + 100*time.Millisecond)
 	s, err := h.link.Open(context.Background(), 2)
@@ -324,9 +317,9 @@ func TestHeldLineRefusedAfterQueueLimit(t *testing.T) {
 	move := h.link.Submit(1, "G0 X1")
 	h.link.Priority(Origin{Client: 2}, "resume")
 	h.waitClosed(move, queueLimit+time.Second, "G0 X1")
-	h.waitFor(time.Second, "resume refused", func() bool { return h.sink.count(deliveredText(2, BusyText)) == 1 })
+	h.waitFor(time.Second, "resume refused", func() bool { return h.sink.count(deliveredText(2, busyReply("drain hold"))) == 1 })
 	for _, c := range []uint64{1, 2} {
-		at := h.firstAt(deliveredText(c, BusyText), "busy reply")
+		at := h.firstAt(deliveredText(c, busyReply("drain hold")), "busy reply")
 		if d := at.Sub(sent); d < queueLimit || d > queueLimit+writtenAtOnce {
 			t.Fatalf("client %d refused %v after sending, want %v", c, d, queueLimit)
 		}

@@ -120,17 +120,17 @@ func (r *Relay) begin(ctx context.Context, clientID uint64, c ClientIO, b0 frame
 	switch {
 	case errors.Is(err, machine.ErrJobActive) && op == opDownload:
 		log.Info("download refused: a job may be running")
-		return nil, ErrRefused
+		return nil, fmt.Errorf("%w: %w", ErrRefused, err)
 	case errors.Is(err, machine.ErrJobActive):
 		log.Info("upload refused: a job may be running")
-		RefuseBusy(c, log)
+		RefuseBusy(c, log, err)
 		return nil, nil
 	case errors.Is(err, machine.ErrBusy) && op == opDownload:
-		log.Info("transfer refused: link busy")
-		return nil, ErrRefused
+		log.Info("transfer refused: link busy", "err", err)
+		return nil, fmt.Errorf("%w: %w", ErrRefused, err)
 	case errors.Is(err, machine.ErrBusy):
-		log.Info("transfer refused: machine busy")
-		RefuseBusy(c, log)
+		log.Info("transfer refused: machine busy", "err", err)
+		RefuseBusy(c, log, err)
 		return nil, nil
 	case err != nil:
 		return nil, err
@@ -139,15 +139,31 @@ func (r *Relay) begin(ctx context.Context, clientID uint64, c ClientIO, b0 frame
 	return &transfer{c: c, s: s, log: log}, nil
 }
 
-// RefuseBusy answers a transfer start with B5 and the firmware's own busy
-// text, as the firmware does when it cannot start one.
-func RefuseBusy(c ClientIO, log *slog.Logger) {
+// RefuseBusy answers a transfer start with B5 and the busy text, as the
+// firmware does when it cannot start one. cause is why the start was
+// refused (busyText).
+func RefuseBusy(c ClientIO, log *slog.Logger, cause error) {
 	if !sendCancel(c, log) {
 		return
 	}
-	if err := c.Send(frame.Text(machine.BusyText)); err != nil {
+	if err := c.Send(frame.Text(busyText(cause))); err != nil {
 		log.Warn("cannot tell client the machine is busy", "err", err)
 	}
+}
+
+// busyText is the gateway's busy refusal with its reason when the gateway
+// refused the transfer, and the firmware's own text when the machine did.
+func busyText(cause error) string {
+	var b *machine.BusyError
+	switch {
+	case errors.As(cause, &b):
+		return machine.BusyRefusal(b.Reason)
+	case errors.Is(cause, machine.ErrJobActive):
+		return machine.BusyRefusal(machine.JobRunningReason)
+	case errors.Is(cause, machine.ErrBusy):
+		return machine.BusyRefusal(machine.QueueWaitReason)
+	}
+	return machine.MachineBusyText
 }
 
 func sendCancel(c ClientIO, log *slog.Logger) bool {

@@ -94,7 +94,7 @@ func (l *Link) enqueue(t *txn) {
 	if t.isJog && l.isStopRemembered(t.client, time.Now()) {
 		// The release came before its own press; written now, the jog would
 		// start after the operator let go.
-		l.refuseBusy(t, "stop byte came before the continuous jog")
+		l.refuseBusy(t, QueueWaitReason, "stop byte came before the continuous jog")
 		return
 	}
 	if l.session != nil && !l.session.isMachineDone && !l.session.isQueueAllowed {
@@ -105,7 +105,7 @@ func (l *Link) enqueue(t *txn) {
 		// its closing text, and the transfer's own client may already send
 		// its next line, so lines queue again; likewise behind a short
 		// session the gateway runs on its own (AllowQueue).
-		l.refuseBusy(t, "transfer running")
+		l.refuseBusy(t, transferRunningReason, "transfer running")
 		return
 	}
 	fields := strings.Fields(t.text)
@@ -125,8 +125,8 @@ func (l *Link) enqueue(t *txn) {
 		waiting++
 	}
 	if waiting >= maxQueuedPerClient && !isUnlock(fields) {
-		l.refuseClient(t.client, "client queue full")
-		l.refuseBusy(t, "client queue full")
+		l.refuseClient(t.client, QueueWaitReason, "client queue full")
+		l.refuseBusy(t, QueueWaitReason, "client queue full")
 		return
 	}
 	if isUnlock(fields) && l.halt != nil {
@@ -158,12 +158,12 @@ func (l *Link) enqueue(t *txn) {
 	l.queue = append(l.queue, t)
 }
 
-// refuseBusy answers a line that will not be sent with the firmware's own
-// busy error, which the controllers already show to the operator; a refused
+// refuseBusy answers a line that will not be sent with the gateway's busy
+// refusal giving reason; why, more detailed, is only logged. A refused
 // continuous jog then gets its end line too.
-func (l *Link) refuseBusy(t *txn, reason string) {
-	l.log.Info("refusing line: machine busy", "reason", reason, "client", t.client, "line", t.text)
-	l.sink.Deliver(t.client, frame.Encode(frame.Text(BusyText)))
+func (l *Link) refuseBusy(t *txn, reason, why string) {
+	l.log.Info("refusing line: machine busy", "reason", reason, "why", why, "client", t.client, "line", t.text)
+	l.sink.Deliver(t.client, frame.Encode(frame.Text(BusyRefusal(reason))))
 	l.endJogFor(t)
 	close(t.done)
 }
@@ -180,11 +180,11 @@ func (l *Link) endJogFor(t *txn) {
 // refuseClient refuses every queued (not yet written) line of clientID. A
 // refusal of one line takes the rest of that client's lines with it, so a
 // macro sent as a burst never runs half-way.
-func (l *Link) refuseClient(clientID uint64, reason string) {
+func (l *Link) refuseClient(clientID uint64, reason, why string) {
 	kept := l.queue[:0]
 	for _, t := range l.queue {
 		if t.client == clientID {
-			l.refuseBusy(t, reason)
+			l.refuseBusy(t, reason, why)
 			continue
 		}
 		kept = append(kept, t)
@@ -213,8 +213,9 @@ func (l *Link) expireQueue(now time.Time) {
 			stale = append(stale, t.client)
 		}
 	}
+	reason := l.waitReason(now, false)
 	for _, c := range stale {
-		l.refuseClient(c, "line waited too long")
+		l.refuseClient(c, reason, "line waited too long")
 	}
 }
 
@@ -227,7 +228,7 @@ func (l *Link) expireJogs(now time.Time) {
 	kept := l.queue[:0]
 	for _, t := range l.queue {
 		if t.isJog && !now.Before(t.queued.Add(l.cfg.JogQueueMax)) {
-			l.refuseBusy(t, "continuous jog not written in time")
+			l.refuseBusy(t, QueueWaitReason, "continuous jog not written in time")
 			continue
 		}
 		kept = append(kept, t)

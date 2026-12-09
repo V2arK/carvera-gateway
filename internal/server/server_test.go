@@ -514,7 +514,7 @@ func TestStalledReaderReleasesTransfer(t *testing.T) {
 	h.waitFor("transfer session", h.link.SessionActive)
 	// Lines are refused while the transfer holds the link, not held for later.
 	b.Send(a2("version"))
-	b.Expect(t, textPrefix("error: Machine is busy."), eventually)
+	b.Expect(t, textPrefix("error: Machine is busy. (transfer running)\r\n"), eventually)
 	// Well inside the relay's own 40 s client timeout.
 	deadline := time.Now().Add(5 * time.Second)
 	for h.link.SessionActive() {
@@ -582,7 +582,7 @@ func TestRefusedUploadGetsNoFollowUp(t *testing.T) {
 	if err := a.Upload("/sd/gcodes/r.nc", []byte("G0X0\n")); err == nil {
 		t.Fatal("Upload during another transfer succeeded")
 	}
-	a.Expect(t, textPrefix("error: Machine is busy."), eventually)
+	a.Expect(t, textPrefix("error: Machine is busy. (transfer running)\r\n"), eventually)
 	s.Close(false)
 	time.Sleep(followUpSettle)
 	h.m.Emit(frame.Text("Info: unrelated\r\n"))
@@ -673,6 +673,37 @@ func TestConfigFallbackWhenMachineBusy(t *testing.T) {
 	c.NoFrame(t, textPrefix("error: Machine is busy."), silence)
 }
 
+func TestConfigFallbackWhenMachineRefusesBusy(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Files: map[string][]byte{configPath: configData}, MotionQueueBusy: true})
+	h.rememberConfig(configData)
+	h.waitStatus("Idle status", func(s string) bool { return strings.HasPrefix(s, "<Idle|") })
+	c := h.dial()
+	got, err := c.Download(configPath)
+	if err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	if !bytes.Equal(got, configData) {
+		t.Fatalf("fallback served %d bytes, want the %d remembered", len(got), len(configData))
+	}
+	if n := h.received(isType(frame.TypeFileStart)); n != 1 {
+		t.Fatalf("fake got %d B0, want the one it refused", n)
+	}
+	c.NoFrame(t, textPrefix("error: Machine is busy."), silence)
+}
+
+func TestMachineBusyRefusalWithoutCopyKeepsMachineText(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Files: map[string][]byte{configPath: configData}, MotionQueueBusy: true})
+	h.waitStatus("Idle status", func(s string) bool { return strings.HasPrefix(s, "<Idle|") })
+	c := h.dial()
+	if _, err := c.Download(configPath); !errors.Is(err, itest.ErrCancelled) {
+		t.Fatalf("Download refused by the machine = %v, want B5", err)
+	}
+	// Exact: the machine's own text, with no gateway reason.
+	c.Expect(t, func(f frame.Frame) bool {
+		return f.Type == frame.TypeText && string(f.Payload) == "error: Machine is busy.\r\n"
+	}, eventually)
+}
+
 func TestConfigFallbackDuringOtherTransfer(t *testing.T) {
 	h := newHarness(t, fakemachine.Options{Files: map[string][]byte{configPath: configData}})
 	h.rememberConfig(configData)
@@ -709,7 +740,7 @@ func TestConfigNoCopyStillRefused(t *testing.T) {
 	if _, err := c.Download(configPath); !errors.Is(err, itest.ErrCancelled) {
 		t.Fatalf("Download while running = %v, want B5", err)
 	}
-	c.Expect(t, textPrefix("error: Machine is busy."), eventually)
+	c.Expect(t, textPrefix("error: Machine is busy. (job running)\r\n"), eventually)
 	c.NoFrame(t, textPrefix("error: Machine is busy."), silence)
 }
 
@@ -835,7 +866,7 @@ func TestUploadRefusedDuringJob(t *testing.T) {
 				if err := c.Upload("/sd/gcodes/r.nc", []byte("G0X0\n")); !errors.Is(err, itest.ErrCancelled) {
 					t.Fatalf("Upload during a job = %v, want refused with B5", err)
 				}
-				c.Expect(t, textPrefix("error: Machine is busy."), eventually)
+				c.Expect(t, textPrefix("error: Machine is busy. (job running)\r\n"), eventually)
 				if n := h.received(isUploadB0); n != 0 {
 					t.Fatalf("machine got %d upload B0, want none", n)
 				}

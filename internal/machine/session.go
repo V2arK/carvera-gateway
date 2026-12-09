@@ -20,6 +20,14 @@ var (
 	ErrTimeout = errors.New("machine: receive timeout")
 )
 
+// BusyError is ErrBusy with the reason the refused client is told
+// (BusyRefusal).
+type BusyError struct{ Reason string }
+
+func (e *BusyError) Error() string { return ErrBusy.Error() + ": " + e.Reason }
+
+func (e *BusyError) Is(target error) bool { return target == ErrBusy }
+
 const (
 	// openWait bounds how long Open waits for the in-flight transaction.
 	openWait = 5 * time.Second
@@ -92,10 +100,8 @@ func (l *Link) requestOpen(req *openReq) {
 	if l.refuseIdleOnly(req) {
 		return
 	}
-	// A pending priority re-send would land inside the transfer.
-	if l.session != nil || l.pendingOpen != nil || l.halt != nil || l.pendingPriority != nil ||
-		(l.cur != nil && l.cur.rule.IsBlocking()) {
-		req.finish(nil, ErrBusy)
+	if reason := l.openRefusal(); reason != "" {
+		req.finish(nil, &BusyError{Reason: reason})
 		return
 	}
 	l.pendingOpen = req
@@ -103,10 +109,27 @@ func (l *Link) requestOpen(req *openReq) {
 		l.post(l.reqs, func() {
 			if l.pendingOpen == req {
 				l.pendingOpen = nil
-				req.finish(nil, ErrBusy)
+				req.finish(nil, &BusyError{Reason: l.waitReason(time.Now(), true)})
 			}
 		})
 	})
+}
+
+// openRefusal returns why a transfer cannot even wait for the link, or "".
+// A pending priority re-send would land inside the transfer, and a halt
+// being confirmed or a blocking line outlasts the wait.
+func (l *Link) openRefusal() string {
+	switch {
+	case l.session != nil || l.pendingOpen != nil:
+		return transferRunningReason
+	case l.halt != nil:
+		return haltPendingReason
+	case l.pendingPriority != nil:
+		return priorityLineHoldName
+	case l.cur != nil && l.cur.rule.IsBlocking():
+		return blockingLineHoldName
+	}
+	return ""
 }
 
 // abandonOpen undoes an Open whose caller gave up, including one granted

@@ -753,9 +753,7 @@ func TestHaltLoopBlocksOpenUntilUnlock(t *testing.T) {
 	h.link.Realtime(testOrigin, 0x18)
 	h.link.Realtime(testOrigin, 0x18)
 	h.waitFor(eventually, "repeated halt re-sends", func() bool { return h.wire.count(isHalt) >= 3 })
-	if _, err := h.link.Open(context.Background(), 1); !errors.Is(err, ErrBusy) {
-		t.Fatalf("Open during halt loop: %v, want ErrBusy", err)
-	}
+	wantOpenBusy(t, h.link, 1, "halt pending")
 	h.waitClosed(h.link.Submit(1, "$X"), eventually, "$X")
 	n := h.wire.count(isHalt)
 	time.Sleep(500 * time.Millisecond)
@@ -867,9 +865,7 @@ func TestSessionExclusive(t *testing.T) {
 		t.Fatal("SessionActive false with a session open")
 	}
 	start := time.Now()
-	if _, err := h.link.Open(ctx, 2); !errors.Is(err, ErrBusy) {
-		t.Fatalf("second Open: %v, want ErrBusy", err)
-	}
+	wantOpenBusy(t, h.link, 2, "transfer running")
 	if took := time.Since(start); took > time.Second {
 		t.Fatalf("second Open took %v to refuse", took)
 	}
@@ -886,9 +882,7 @@ func TestOpenBusyDuringLongCommand(t *testing.T) {
 	h.link.Submit(1, "$H")
 	h.waitFor(eventually, "$H at the fake", func() bool { return h.received(isA2("$H")) == 1 })
 	start := time.Now()
-	if _, err := h.link.Open(context.Background(), 2); !errors.Is(err, ErrBusy) {
-		t.Fatalf("Open during $H: %v, want ErrBusy", err)
-	}
+	wantOpenBusy(t, h.link, 2, "blocking-line hold")
 	if took := time.Since(start); took > time.Second {
 		t.Fatalf("Open took %v to refuse", took)
 	}
@@ -1052,9 +1046,7 @@ func TestHaltLoopSurvivesLinkLoss(t *testing.T) {
 	h.replug()
 	h.waitFor(eventually, "link up", h.link.Up)
 	h.waitFor(eventually, "0x18 re-sent after reopen", func() bool { return h.wire.count(isHalt) > before })
-	if _, err := h.link.Open(context.Background(), 1); !errors.Is(err, ErrBusy) {
-		t.Fatalf("Open with the halt still unconfirmed: %v, want ErrBusy", err)
-	}
+	wantOpenBusy(t, h.link, 1, "halt pending")
 	h.waitClosed(h.link.Submit(1, "$X"), eventually, "$X")
 }
 
@@ -1077,9 +1069,7 @@ func TestHaltNeedsAlarmFromLaterPoll(t *testing.T) {
 
 	n := h.wire.count(isHalt)
 	h.waitFor(eventually, "halt loop still running", func() bool { return h.wire.count(isHalt) >= n+2 })
-	if _, err := h.link.Open(context.Background(), 1); !errors.Is(err, ErrBusy) {
-		t.Fatalf("Alarm answering a pre-halt poll ended the halt loop (Open: %v)", err)
-	}
+	wantOpenBusy(t, h.link, 1, "halt pending")
 
 	h.m.SetState("Alarm")
 	h.waitFor(eventually, "halt confirmed by a later poll", func() bool {
@@ -1167,7 +1157,21 @@ func TestUnlockEndsHaltedTransaction(t *testing.T) {
 	h.waitClosed(unlock, eventually, "$X")
 }
 
-const busyReply = "error: Machine is busy.\r\n"
+// busyPrefix starts every busy refusal, the machine's own and the gateway's.
+const busyPrefix = "error: Machine is busy."
+
+// busyReply is the gateway's busy refusal with its reason.
+func busyReply(reason string) string { return busyPrefix + " (" + reason + ")\r\n" }
+
+// wantOpenBusy checks that a transfer Open by client is refused busy with reason.
+func wantOpenBusy(t *testing.T, l *Link, client uint64, reason string) {
+	t.Helper()
+	_, err := l.Open(context.Background(), client)
+	var b *BusyError
+	if !errors.Is(err, ErrBusy) || !errors.As(err, &b) || b.Reason != reason {
+		t.Fatalf("Open = %v, want ErrBusy with reason %q", err, reason)
+	}
+}
 
 // slowConfigSet holds the queue for slowConfigDelay, so tests can queue
 // lines behind it.
@@ -1203,10 +1207,10 @@ func TestLinesDuringTransferAreRefused(t *testing.T) {
 	for i, d := range dones {
 		h.waitClosed(d, eventually, fmt.Sprintf("line %d during the transfer", i))
 	}
-	if n := h.sink.count(deliveredText(1, busyReply)); n != versions {
+	if n := h.sink.count(deliveredText(1, busyReply("transfer running"))); n != versions {
 		t.Fatalf("client 1 got %d busy errors, want %d", n, versions)
 	}
-	if n := h.sink.count(deliveredText(2, busyReply)); n != 1 {
+	if n := h.sink.count(deliveredText(2, busyReply("transfer running"))); n != 1 {
 		t.Fatalf("client 2 got %d busy errors, want 1", n)
 	}
 	s.Close(false)
@@ -1234,7 +1238,7 @@ func TestQueuePerClientCap(t *testing.T) {
 	if isClosed(slow) {
 		t.Fatal("slow line ended before the cap was checked")
 	}
-	if n := h.sink.count(deliveredText(1, busyReply)); n != maxQueuedPerClient+1 {
+	if n := h.sink.count(deliveredText(1, busyReply("queue wait"))); n != maxQueuedPerClient+1 {
 		t.Fatalf("client 1 got %d busy errors, want %d", n, maxQueuedPerClient+1)
 	}
 	h.waitClosed(other, eventually, "other client's line")
@@ -1245,7 +1249,7 @@ func TestQueuePerClientCap(t *testing.T) {
 	if n := h.sink.count(deliveredText(2, "sd: other has been set")); n != 1 {
 		t.Fatalf("other client's line ran %d times, want 1", n)
 	}
-	if n := h.sink.count(deliveredText(2, busyReply)); n != 0 {
+	if n := h.sink.count(deliveredText(2, busyPrefix)); n != 0 {
 		t.Fatalf("other client got %d busy errors", n)
 	}
 }
@@ -1262,7 +1266,7 @@ func TestUnlockExemptFromQueueCap(t *testing.T) {
 	for _, d := range dones {
 		h.waitClosed(d, eventually, "queued line")
 	}
-	if n := h.sink.count(deliveredText(1, busyReply)); n != 0 {
+	if n := h.sink.count(deliveredText(1, busyPrefix)); n != 0 {
 		t.Fatalf("client 1 got %d busy errors, want 0", n)
 	}
 	if n := h.received(hasA2Prefix("$X\n")) + h.received(hasA2Prefix("M999")); n != 2 {
@@ -1276,7 +1280,7 @@ func TestUnlockExemptFromQueueCap(t *testing.T) {
 	}
 	defer s.Close(false)
 	h.waitClosed(h.link.Submit(1, "$X"), eventually, "$X during a transfer")
-	if n := h.sink.count(deliveredText(1, busyReply)); n != 1 {
+	if n := h.sink.count(deliveredText(1, busyReply("transfer running"))); n != 1 {
 		t.Fatalf("$X during a transfer got %d busy errors, want 1", n)
 	}
 }
@@ -1323,7 +1327,7 @@ func TestQueueDropsDuplicateLine(t *testing.T) {
 	if n := h.sink.count(deliveredText(1, "version = ")); n != 1 {
 		t.Fatalf("client 1 got %d version replies, want 1", n)
 	}
-	if n := h.sink.count(deliveredText(1, busyReply)); n != 0 {
+	if n := h.sink.count(deliveredText(1, busyPrefix)); n != 0 {
 		t.Fatalf("duplicate got %d busy errors, want none", n)
 	}
 }
@@ -1348,7 +1352,7 @@ func TestQueueRefusesStaleLines(t *testing.T) {
 	if isClosed(slow) {
 		t.Fatal("line behind the stale one waited for the slow line")
 	}
-	if n := h.sink.count(deliveredText(2, busyReply)); n != 2 {
+	if n := h.sink.count(deliveredText(2, busyReply("waiting for a slow reply"))); n != 2 {
 		t.Fatalf("client 2 got %d busy errors, want 2", n)
 	}
 	h.waitClosed(slow, eventually, "slow line")
@@ -1533,7 +1537,7 @@ func TestQueueLimitRefusalReason(t *testing.T) {
 	if took := time.Since(start); took < maxWait || isClosed(slow) {
 		t.Fatalf("queued line refused after %v (slow reply came: %v)", took, isClosed(slow))
 	}
-	if got := h.sink.texts(2); !slices.Equal(got, []string{busyReply}) {
+	if got := h.sink.texts(2); !slices.Equal(got, []string{busyReply("waiting for a slow reply")}) {
 		t.Fatalf("queued client got %q, want the busy refusal", got)
 	}
 	h.waitClosed(slow, eventually, "slow version")
@@ -1543,6 +1547,130 @@ func TestQueueLimitRefusalReason(t *testing.T) {
 	if n := h.received(isA2("model")); n != 0 {
 		t.Fatalf("fake received the refused line %d times", n)
 	}
+}
+
+func TestQueueLimitRefusalNamesWhatTheLineWaitedFor(t *testing.T) {
+	cases := []struct {
+		name   string
+		set    func(l *Link)
+		reason string
+	}{
+		{"slow reply", func(l *Link) {
+			l.cur = &txn{client: 9, text: "version", rule: proto.EndRuleFor("version")}
+		}, "waiting for a slow reply"},
+		{"continuous jog in flight", func(l *Link) {
+			l.cur = &txn{client: 9, text: "$J -c X1", rule: proto.EndRuleFor("$J -c X1"), isJog: true}
+		}, "queue wait"},
+		{"input blackout", func(l *Link) { l.startBlackout(time.Now()) }, "input-blackout hold"},
+		{"drain", func(l *Link) { l.drainSeq = l.lastStatusSeq + 1 }, "drain hold"},
+		{"nothing named", func(*Link) {}, "queue wait"},
+		{"transfer before a slow reply", func(l *Link) {
+			l.session = &Session{l: l}
+			l.cur = &txn{client: 9, text: "version", rule: proto.EndRuleFor("version")}
+		}, "transfer running"},
+		{"halt before a hold", func(l *Link) {
+			l.halt = &haltLoop{}
+			l.startBlackout(time.Now())
+		}, "halt pending"},
+		{"hold before a held priority line", func(l *Link) {
+			l.heldPriority = &priorityLine{word: "resume"}
+			l.startBlackout(time.Now())
+		}, "input-blackout hold"},
+		// A priority line holds back only transfer grants, not client lines.
+		{"pending priority line, slow reply", func(l *Link) {
+			l.pendingPriority = &priorityLine{word: "abort"}
+			l.cur = &txn{client: 9, text: "version", rule: proto.EndRuleFor("version")}
+		}, "waiting for a slow reply"},
+		{"held priority line", func(l *Link) { l.heldPriority = &priorityLine{word: "resume"} }, "queue wait"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l, sink := newBareLink(t)
+			tc.set(l)
+			now := time.Now()
+			l.queue = []*txn{{client: 1, text: "G0 X1", rule: proto.EndRuleFor("G0 X1"), done: make(chan struct{}), queued: now.Add(-2 * l.cfg.QueueMaxWait)}}
+			l.expireQueue(now)
+			if got := sink.texts(1); !slices.Equal(got, []string{busyReply(tc.reason)}) {
+				t.Fatalf("client got %q, want the refusal for %q", got, tc.reason)
+			}
+		})
+	}
+}
+
+func TestHeldResumeRefusedDuringHaltSaysHaltPending(t *testing.T) {
+	l, sink := newBareLink(t)
+	l.halt = &haltLoop{}
+	l.heldPriority = &priorityLine{word: resumeWord, text: resumeWord, origin: Origin{Client: 2}, heldAt: time.Now().Add(-2 * l.cfg.QueueMaxWait)}
+	l.expireHeldPriority(time.Now())
+	if got := sink.texts(2); !slices.Equal(got, []string{busyReply("halt pending")}) {
+		t.Fatalf("held resume's sender got %q, want the halt-pending refusal", got)
+	}
+}
+
+func TestQueuedLineExpiresDuringOtherTransfer(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{Script: slowScript()}, func(c *Config) { c.QueueMaxWait = 1500 * time.Millisecond })
+	h.waitKind(proto.FirmwareStock)
+	h.link.Submit(1, slowConfigSet)
+	h.waitFor(eventually, "slow line at the fake", func() bool { return h.received(hasA2Prefix(slowConfigSet)) == 1 })
+	queued := h.link.Submit(2, "model")
+	// The grant goes ahead of the queued line when the slow line ends.
+	opened := make(chan *Session, 1)
+	go func() {
+		s, err := h.link.Open(context.Background(), 3)
+		if err != nil {
+			t.Errorf("Open: %v", err)
+		}
+		opened <- s
+	}()
+	h.waitClosed(queued, eventually, "line queued before the grant")
+	if got := h.sink.texts(2); !slices.Equal(got, []string{busyReply("transfer running")}) {
+		t.Fatalf("queued client got %q, want the transfer-running refusal", got)
+	}
+	if s := <-opened; s != nil {
+		s.Close(false)
+	}
+	if n := h.received(isA2("model")); n != 0 {
+		t.Fatalf("fake received the refused line %d times", n)
+	}
+}
+
+func TestOpenTimeoutReasonNamesPriorityLine(t *testing.T) {
+	cases := []struct {
+		name   string
+		set    func(l *Link)
+		reason string
+	}{
+		{"pending priority line before a slow reply", func(l *Link) {
+			l.pendingPriority = &priorityLine{word: "abort"}
+			l.cur = &txn{client: 9, text: "version", rule: proto.EndRuleFor("version")}
+		}, "priority-line hold"},
+		{"held priority line", func(l *Link) { l.heldPriority = &priorityLine{word: "resume"} }, "priority-line hold"},
+		{"hold before a priority line", func(l *Link) {
+			l.heldPriority = &priorityLine{word: "resume"}
+			l.startBlackout(time.Now())
+		}, "input-blackout hold"},
+		{"halt before a priority line", func(l *Link) {
+			l.halt = &haltLoop{}
+			l.pendingPriority = &priorityLine{word: "abort"}
+		}, "halt pending"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l, _ := newBareLink(t)
+			tc.set(l)
+			if got := l.waitReason(time.Now(), true); got != tc.reason {
+				t.Fatalf("grant timeout reason %q, want %q", got, tc.reason)
+			}
+		})
+	}
+}
+
+func TestOpenTimeoutNamesHold(t *testing.T) {
+	h := newHarness(t, cfwOptions(fakemachine.Options{}))
+	h.waitKind(proto.FirmwareCommunity)
+	h.m.SetState(waitState)
+	h.waitState(waitState)
+	wantOpenBusy(t, h.link, 1, "drain hold")
 }
 
 func TestQueueWaitBehindBlockingCommandIsNotStale(t *testing.T) {
@@ -1556,7 +1684,7 @@ func TestQueueWaitBehindBlockingCommandIsNotStale(t *testing.T) {
 	if n := h.sink.count(deliveredText(2, "version = ")); n != 1 {
 		t.Fatalf("line behind $H delivered %d replies, want 1", n)
 	}
-	if n := h.sink.count(deliveredText(2, busyReply)); n != 0 {
+	if n := h.sink.count(deliveredText(2, busyPrefix)); n != 0 {
 		t.Fatalf("line behind $H got %d busy errors", n)
 	}
 }

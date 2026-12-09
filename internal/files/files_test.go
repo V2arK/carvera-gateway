@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"math/rand/v2"
@@ -733,8 +734,8 @@ func TestBusySecondTransfer(t *testing.T) {
 	}
 	got := second.frames()
 	if len(got) != 2 || got[0].f.Type != frame.TypeFileCancel ||
-		got[1].f.Type != frame.TypeText || string(got[1].f.Payload) != "error: Machine is busy.\r\n" {
-		t.Fatalf("second client got %v, want B5 then the busy text", got)
+		got[1].f.Type != frame.TypeText || string(got[1].f.Payload) != "error: Machine is busy. (transfer running)\r\n" {
+		t.Fatalf("second client got %v, want B5 then the transfer-running refusal", got)
 	}
 	if err := wait(t, firstDone, transferLimit, "first Upload"); err != nil {
 		t.Fatalf("first Upload: %v", err)
@@ -966,6 +967,30 @@ func TestConfigDownloadRefusedSilently(t *testing.T) {
 	}
 }
 
+func TestRefusedTransferBusyText(t *testing.T) {
+	cases := []struct {
+		name  string
+		cause error
+		want  string
+	}{
+		{"gateway reason", fmt.Errorf("%w: %w", ErrRefused, &machine.BusyError{Reason: "drain hold"}), "error: Machine is busy. (drain hold)\r\n"},
+		{"job may be active", fmt.Errorf("%w: %w", ErrRefused, machine.ErrJobActive), "error: Machine is busy. (job running)\r\n"},
+		{"link stopping", machine.ErrBusy, "error: Machine is busy. (queue wait)\r\n"},
+		{"machine's own refusal", ErrRefused, "error: Machine is busy.\r\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newDownloadClient()
+			RefuseBusy(c, slog.New(slog.DiscardHandler), tc.cause)
+			got := c.frames()
+			if len(got) != 2 || got[0].f.Type != frame.TypeFileCancel ||
+				got[1].f.Type != frame.TypeText || string(got[1].f.Payload) != tc.want {
+				t.Fatalf("client got %v, want B5 then %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestUploadRefusedWhileJobMayBeActive(t *testing.T) {
 	for _, state := range []string{"Run", "Pause", "Alarm"} {
 		t.Run(state, func(t *testing.T) {
@@ -977,8 +1002,8 @@ func TestUploadRefusedWhileJobMayBeActive(t *testing.T) {
 			if err != nil || isStarted {
 				t.Fatalf("Upload = %v, %v; want refused in protocol", isStarted, err)
 			}
-			if c.gotType(frame.TypeFileCancel) != 1 || !c.gotText("error: Machine is busy.") {
-				t.Fatalf("client got %v, want B5 and the busy text", c.frames())
+			if c.gotType(frame.TypeFileCancel) != 1 || !c.gotText("error: Machine is busy. (job running)\r\n") {
+				t.Fatalf("client got %v, want B5 and the job-running refusal", c.frames())
 			}
 			if n := h.toMachine.count(isType(frame.TypeFileStart)); n != 0 {
 				t.Fatalf("machine got %d B0, want none", n)

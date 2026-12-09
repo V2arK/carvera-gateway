@@ -88,6 +88,10 @@ type Options struct {
 	// DecompressFail (CFW) makes every .lz upload fail to decompress after
 	// the B4 exchange, which starts the blackout.
 	DecompressFail bool
+	// MotionQueueBusy refuses every transfer busy whatever the reported
+	// state: the firmware checks its motion queue, not the state it last
+	// reported (Player.cpp:1515).
+	MotionQueueBusy bool
 }
 
 // Machine is the fake. All methods are safe for concurrent use.

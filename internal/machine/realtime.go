@@ -165,7 +165,7 @@ func (l *Link) noteJogStop(client uint64) bool {
 	kept := l.queue[:0]
 	for _, t := range l.queue {
 		if t.client == client && t.isJog {
-			l.refuseBusy(t, "stop byte removed the continuous jog")
+			l.refuseBusy(t, QueueWaitReason, "stop byte removed the continuous jog")
 			isRemoved = true
 			continue
 		}
@@ -399,8 +399,8 @@ func (l *Link) priority(o Origin, text string) {
 		// the line.
 		l.cancelSessionFor("priority line")
 	}
-	if reason := l.priorityHold(); reason != "" || l.heldPriority != nil {
-		l.holdPriority(np, reason)
+	if _, until := l.priorityHold(); until != "" || l.heldPriority != nil {
+		l.holdPriority(np, until)
 		return
 	}
 	l.writePriority(np)
@@ -415,28 +415,29 @@ func isDuplicatePriority(pending, p *priorityLine) bool {
 	return pending.word == abortWord || (pending.word == suspendWord && p.word == suspendWord)
 }
 
-// priorityHold returns why a new priority line must wait, or "" when it may
-// be written. On Community Firmware, and while the kind is unknown, only one
-// priority line is at the firmware at a time: a second one decoded while
-// the first drains freezes halt. A blocking line in flight, a drain and the
-// input blackout hold it too: the firmware takes it up only after that
-// step, frozen meanwhile, or drops it in the blackout.
-func (l *Link) priorityHold() string {
+// priorityHold returns the hold a new priority line must wait for and what
+// ends it, or "" for both when it may be written. On Community Firmware,
+// and while the kind is unknown, only one priority line is at the firmware
+// at a time: a second one decoded while the first drains freezes halt. A
+// blocking line in flight, a drain and the input blackout hold it too: the
+// firmware takes it up only after that step, frozen meanwhile, or drops it
+// in the blackout.
+func (l *Link) priorityHold() (name, until string) {
 	if l.firmware == proto.FirmwareStock {
-		return ""
+		return "", ""
 	}
 	now := time.Now()
 	switch {
 	case l.pendingPriority != nil:
-		return "the previous " + l.pendingPriority.word + " is taken up"
+		return priorityLineHoldName, "the previous " + l.pendingPriority.word + " is taken up"
 	case l.isBlockingLineInFlight():
-		return firstWord(l.cur.text) + " ends"
+		return blockingLineHoldName, firstWord(l.cur.text) + " ends"
 	case l.isBlackoutHeld(now):
-		return blackoutHoldReason
+		return blackoutHoldName, blackoutHoldReason
 	case l.isDrainHeld(now):
-		return "the machine leaves Wait"
+		return drainHoldName, "the machine leaves Wait"
 	}
-	return ""
+	return "", ""
 }
 
 // isBlockingLineInFlight reports a client's 120 s line (homing, a dwell,
@@ -472,7 +473,7 @@ func (l *Link) holdPriority(p *priorityLine, reason string) {
 // is held.
 func (l *Link) releaseHeldPriority() {
 	h := l.heldPriority
-	if h == nil || l.conn == nil || l.halt != nil || l.priorityHold() != "" {
+	if name, _ := l.priorityHold(); h == nil || l.conn == nil || l.halt != nil || name != "" {
 		return
 	}
 	l.heldPriority = nil
@@ -504,7 +505,13 @@ func (l *Link) expireHeldPriority(now time.Time) {
 	}
 	l.heldPriority = nil
 	if h.word == resumeWord {
-		l.refusePriority(h, BusyText, "held too long")
+		reason, _ := l.priorityHold()
+		if reason == "" {
+			// With no hold named, only a halt being confirmed keeps it
+			// (releaseHeldPriority).
+			reason = haltPendingReason
+		}
+		l.refusePriority(h, BusyRefusal(reason), "held too long")
 		return
 	}
 	l.log.Warn(heldPriorityDroppedMessage, "line", h.text, "client", h.origin.Client, "waited", now.Sub(h.heldAt), "for", h.heldFor)

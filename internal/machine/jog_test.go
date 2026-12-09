@@ -50,10 +50,10 @@ func keepAlive(h *harness, o Origin, stop <-chan struct{}) <-chan int {
 }
 
 // wantBusyThenJogEnd checks that client got exactly the gateway's refusal of
-// a continuous jog.
+// a continuous jog: it waited in the queue past its moment.
 func wantBusyThenJogEnd(t *testing.T, h *harness, client uint64) {
 	t.Helper()
-	if got := h.sink.texts(client); !slices.Equal(got, []string{BusyText, jogEndText}) {
+	if got := h.sink.texts(client); !slices.Equal(got, []string{busyReply("queue wait"), jogEndText}) {
 		t.Fatalf("client %d got %q, want the busy text then ^Y", client, got)
 	}
 }
@@ -301,8 +301,8 @@ func TestOtherClientLineDuringLongJogExpires(t *testing.T) {
 	if d := time.Since(queued); d < h.link.cfg.QueueMaxWait || d > h.link.cfg.QueueMaxWait+500*time.Millisecond {
 		t.Fatalf("step jog refused after %v, want about %v", d, h.link.cfg.QueueMaxWait)
 	}
-	if got := h.sink.texts(jogOther.Client); !slices.Equal(got, []string{BusyText}) {
-		t.Fatalf("other client got %q, want the busy text", got)
+	if got := h.sink.texts(jogOther.Client); !slices.Equal(got, []string{busyReply("queue wait")}) {
+		t.Fatalf("other client got %q, want the queue-wait refusal", got)
 	}
 	if isClosed(jog) {
 		t.Fatal("jog ended while its owner held it")
