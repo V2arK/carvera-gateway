@@ -100,9 +100,12 @@ short moves at the end. Before pressing abort, suspend or halt in such a step, c
 the trace that the latest status shows the job playing: a `P:` field (stock), or a `P:`
 field whose fourth value is `1` (Community Firmware).
 
-An `abort` or `suspend` does not discard the queued moves: the machine shows `Wait` while
-it runs them out. During the square that includes the slow move, so expect `Wait` for
-about 30 s unless halted; this is the firmware, not a gateway fault.
+A `suspend`, and on stock and 2.2.0c an `abort`, does not discard the queued moves: the
+machine shows `Wait` while it runs them out. During the square that includes the slow
+move, so expect `Wait` for about 30 s unless halted; this is the firmware, not a gateway
+fault. On 2.3.0c an `abort` flushes the queued moves instead: motion stops at once, with
+no `Wait`, and `Aborted playing or paused file.` follows the spindle-off dwell, about 3 s
+later.
 
 Before every gate step that jogs or runs a job:
 

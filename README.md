@@ -85,7 +85,7 @@ Tests: `go test -race ./... && go vet ./...`
 | `-log-level` | `info` | `debug`, `info`, `warn` or `error` |
 | `-trace` | empty (off) | Append one line per frame written to or read from the machine to this file (mode 0600, rotates at 50 MiB keeping one `.1` file). Columns: time, `>` written or `<` read, origin (client id, `gateway`, `machine`), frame type, payload length in bytes, payload (escaped text; hex for B-frames); `RAW` marks bytes outside a frame and a trailing `ERR` a write that failed. For the service use `/var/lib/carvera-gateway/serial.trace` (the state dir, writable by the service user); a path the gateway cannot create makes it exit at start, before it opens the serial port |
 | `-sync-clients` | `false` | Read the switch state (`diagnose`) after anything that may change it and every 10 s (on stock firmware the 10 s read pauses while a job plays; stock-only, tested against the fake firmware only), push changed state to every app and the last state to an app that connects, and announce the playing file (`Playing /sd/...`) to the other apps and to apps joining mid-job; stock Community Controller only logs these frames, so it is meant for the patched controller |
-| `-stock-halt-ext-off` | `false` | On stock firmware, after a halt (a stop press or an alarm the machine raised itself, such as a hard limit), write `switch extendout off` once, before any queued line: the stock halt sets the external output (EXT) to off but keeps its PWM duty, so an extractor on EXT keeps running, and `M852` is refused while halted. Once more only after `$X`, `M999`, `$H` or `reset`. Never written on Community Firmware, whose halt already cuts the duty. Unverified on hardware (tested against the fake firmware only), hence off by default |
+| `-stock-halt-ext-off` | `false` | On stock firmware, after a halt (a stop press or an alarm the machine raised itself, such as a hard limit), write `switch extendout off` once, before any queued line: the stock halt sets the external output (EXT) to off but keeps its PWM duty, so an extractor on EXT keeps running, and `M852` is refused while halted. Once more only after `$X`, `M999`, `$H` or `reset`, or after the gateway loses and reopens the serial link while the machine is still in alarm. Never written on Community Firmware, whose halt already cuts the duty. Unverified on hardware (tested against the fake firmware only), hence off by default |
 | `-state-dir` | `/var/lib/carvera-gateway` | Where the `config.txt` fallback copy and copies of files uploaded through the gateway (`files/`, at most 200 MiB) are kept (the unit's `StateDirectory`); if unusable, the config copy is kept in memory only and no uploaded files are kept |
 
 To change flags for the service, run `sudo systemctl edit carvera-gateway` and override
@@ -185,7 +185,9 @@ After an upload of a compressed (`.lz`) file the machine decompresses it and rea
 meanwhile (Community Firmware reads nothing at all, halt included, until it ends). Lines
 sent then are refused with `error: Machine is busy. (upload decompressing)`; send them
 again once the upload's success text appears. Nothing moves meanwhile; on Community
-Firmware a halt pressed then acts when the decompression ends.
+Firmware a halt pressed then acts when the decompression ends, by the gateway's halt
+re-send within about 200 ms of the end (the upload is normally still open then, so the
+halt cancels it first and its first `0x18` may be lost).
 
 ## Known limitations
 

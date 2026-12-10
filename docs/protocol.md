@@ -10,6 +10,7 @@ Source prefixes used in citations:
 | `CC/` | Community Controller 2.2.0 `carveracontroller/` |
 | `MK/` | official Makera Controller `mkctl/src/src/` |
 | `cfw23/` | Community Firmware 2.3.0c, single files from tag `2.3.0c` (`Player.cpp`, `Kernel.cpp`) |
+| `stock 1.0.9` | stock firmware 1.0.9 `src/` (Makera's CarveraFirmware tag `v1.0.9`), cited where no 1.0.8 source line is known; paths are relative to `src/modules/utils/player/` unless given |
 
 Tags: **V** = read in source (behaviour derived from code, not run against hardware). **I** = inferred (reason given). **R** = my own computation (Python reimplementation; CRC check value `crc("123456789") = 0x31C3` confirms the variant).
 

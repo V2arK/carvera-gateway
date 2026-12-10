@@ -179,12 +179,17 @@ support" says so and wins:
   and is unlocking), and concurrent halts share one loop. Until one
   arrives it writes `0x18` again every 200 ms, for at most 30 s, and every 1 s it writes B5
   first and that tick's `0x18` 50 ms after it. Time while the decompress state is on
-  ("Files", upload step 5) does not count towards the 30 s: Community Firmware reads the
-  first `0x18`, which waits in its 16-byte FIFO because no `?` is written ahead of it,
-  only when the decompression ends, and the halt is then confirmed by its text as usual.
-  The re-sends go on meanwhile; if something reached the FIFO before the first `0x18` (a
-  halt inside the 200 ms session tail writes B5 first, or a client's `!`/`~`), that `0x18`
-  may be lost and a re-send written after the decompression acts. Nothing moves then. The
+  ("Files", upload step 5) does not count towards the 30 s: Community Firmware decodes
+  nothing until the decompression ends, and the halt is then confirmed by its text as
+  usual. The re-sends go on meanwhile. The upload's session normally stays open through
+  the decompression (its relay holds it until 200 ms pass without machine text, and the
+  progress texts normally come closer together), so a halt pressed then cancels it first:
+  the B5 reaches the 16-byte FIFO ahead of the `0x18`, which may be lost, and the first
+  re-send written after the decompression acts (on the fake firmwares the halt was
+  confirmed about 180 ms after the success text). Only once the session has ended (progress
+  texts more than 200 ms apart) does the first `0x18` wait in the FIFO with nothing ahead
+  of it (no `?` is written) and act when the decompression ends; a client's `!`/`~` sent
+  before it has the same effect as the B5. Nothing moves then. The
   B5 is written whether or not the link knows of a transfer: after a gateway restart, a
   port drop mid-transfer or a lost machine reply the firmware may still be in a transfer
   nobody tracks, deaf to `0x18`, and outside a transfer it ignores B5. (A cancelled
@@ -1179,8 +1184,11 @@ Flags: `-serial` (default `/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A50285BI-i
   status proof, about 1.6-2.8 s after the cancel (up to about 3.7 s after the cancel while
   the kind is unknown). Nothing moves during an upload.
 - On Community Firmware a halt during an `.lz` upload's decompression is taken only when
-  the decompression ends: the firmware decodes nothing until then, and its first `0x18`
-  waits in the UART FIFO ("Files", upload step 5). Nothing moves meanwhile.
+  the decompression ends: the firmware decodes nothing until then. The upload's session is
+  normally still open, so the halt writes B5 first and its `0x18` may be lost in the UART
+  FIFO; the first halt-loop re-send after the decompression then acts (within about
+  200 ms of its end). Only after the session has ended does the first `0x18` wait alone
+  in the FIFO and act at the end ("Realtime and priority"). Nothing moves meanwhile.
 - On Community Firmware 2.3.0c a halt during a download's first-MD5 hash ("Files",
   download step 2; the machine is idle) is taken only after the hash, and is lost if the
   hash outlasts the 30 s halt loop (inferred from source, not measured).
