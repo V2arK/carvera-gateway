@@ -485,7 +485,7 @@ func (l *Link) armGate(now time.Time) {
 				consider(t.queued.Add(l.cfg.JogQueueMax))
 			}
 		}
-		if len(l.queue) != 0 || l.pendingOpen != nil || isReadDue {
+		if len(l.queue) != 0 || l.pendingOpen != nil || isReadDue || l.isExtOffDue() {
 			consider(l.sessionEnded.Add(l.cfg.AfterSessionGap))
 			consider(l.lineHold)
 			consider(l.statusResync)

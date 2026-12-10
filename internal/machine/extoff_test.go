@@ -262,3 +262,21 @@ func TestStockHaltExtOffAlarmBeforeUnlockRunsOpensNoEpisode(t *testing.T) {
 	h.link.Realtime(testOrigin, haltByte)
 	h.waitFor(eventually, "EXT line of the next halt", func() bool { return h.extOffLines() == 2 })
 }
+
+func TestStockHaltExtOffGoesAfterLineHoldWithEmptyQueue(t *testing.T) {
+	// A slow poll leaves no other event to wake the gate soon after the
+	// line hold that follows the 0x18 ends.
+	const (
+		slowPoll  = time.Second
+		extOffDue = 150 * time.Millisecond
+	)
+	h := newHarness(t, fakemachine.Options{}, withExtOff, func(c *Config) { c.Poll = slowPoll })
+	h.waitKind(proto.FirmwareStock)
+	pressed := time.Now()
+	h.link.Realtime(testOrigin, haltByte)
+	h.waitHaltConfirmed()
+	h.waitFor(eventually, "EXT line", func() bool { return h.extOffLines() == 1 })
+	if d := time.Since(pressed); d > extOffDue {
+		t.Fatalf("EXT line written %v after the halt, want within %v", d, extOffDue)
+	}
+}
