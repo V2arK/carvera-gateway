@@ -536,7 +536,7 @@ func (m *Machine) cfw23Abort(state string) {
 // abortDwell runs the M5 of a finishing abort: with a spindle-off dwell
 // (AbortDwell) it blocks the main loop before the text
 // (22/.../Player.cpp:785-803, cfw23/Player.cpp:968-993; the dwell is
-// G4P<delay_off_s>, 3 s by default). A halted machine does not dwell.
+// G4P<spindle.delay_s>, 3 s by default). A halted machine does not dwell.
 func (m *Machine) abortDwell() {
 	m.mu.Lock()
 	if m.state != "Alarm" {

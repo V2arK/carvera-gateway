@@ -314,9 +314,6 @@ const (
 	// the closing text: text printed from the idle loop during the blackout
 	// comes earlier.
 	closingTextAfter = 900 * time.Millisecond
-	// blackoutBusyText is printed by a download refused busy before its
-	// blackout (Player.cpp:2140-2154), so the blackout counts from it.
-	blackoutBusyText = "error: Machine is busy."
 	// closingErrorPrefix starts the firmware's error closing texts; the
 	// mid-transfer retry texts (Player.cpp:1901-1910) end in retrySuffix and
 	// do not close the transfer.
@@ -389,7 +386,9 @@ func (l *Link) noteBlackoutText(payload []byte, now time.Time) {
 		return
 	}
 	switch {
-	case strings.HasPrefix(text, blackoutBusyText):
+	case strings.HasPrefix(text, strings.TrimSpace(MachineBusyText)):
+		// A download refused busy prints it before its blackout
+		// (Player.cpp:2140-2154), so the blackout counts from it.
 		l.startBlackout(now)
 	case isClosingText(text), now.Sub(l.blackout.from) >= closingTextAfter:
 		l.blackout.isOpen = false

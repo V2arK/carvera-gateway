@@ -367,7 +367,7 @@ func TestBusyTextRestartsBlackoutHold(t *testing.T) {
 	ended := time.Now()
 	l.startBlackout(ended)
 	busyAt := ended.Add(200 * time.Millisecond)
-	l.noteBlackoutText([]byte(blackoutBusyText+"\r\n"), busyAt)
+	l.noteBlackoutText([]byte(MachineBusyText), busyAt)
 	// Idle-loop text 750 ms after the busy text is not the closing text.
 	l.noteBlackoutText([]byte("ok\r\n"), busyAt.Add(750*time.Millisecond))
 	if !l.isBlackoutHeld(ended.Add(l.cfg.InputBlackout + 100*time.Millisecond)) {

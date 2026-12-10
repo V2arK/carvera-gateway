@@ -24,7 +24,8 @@ import (
 
 const (
 	diagnoseLine = "diagnose"
-	// gatewayClient is the client id of the link's own diagnose reads.
+	// gatewayClient is the client id of the link's own lines: the diagnose
+	// reads and the extractor-off line.
 	gatewayClient = 0
 	// diagFresh is how long a clean cached reply answers a client request
 	// without a read: below the apps' 0.5 s popup poll, so inputs that change
