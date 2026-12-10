@@ -134,7 +134,16 @@ and prepare the machine as in "Safe test job" above; "a job" below is that test 
 4. Start a job again and, during the square, once the status shows it playing, press
    abort five times quickly: the trace shows one `abort` frame. Expect the same 30 s
    `Wait` as in step 3, or halt.
-5. Before flashing, download `config.txt` and check it has `protocol makera` or no
+5. Extractor after a halt (`-stock-halt-ext-off`; tested against the fake firmware only,
+   `TestStockHaltExtOff*`). With the flag off, an extractor on EXT, and EXT switched on
+   from the app, press halt: record whether the extractor keeps running (the firmware
+   source says it does). `$X`, then switch EXT off. Restart the gateway with
+   `-stock-halt-ext-off` added to `ExecStart`, switch EXT on and press halt: the trace
+   shows one `gateway` frame `switch extendout off` followed by the machine's
+   `switch extendout set to: off`, no app shows that text, and the extractor stops. Press
+   halt again before `$X`: no second `switch extendout off`. Then `$X`. If the extractor
+   kept running with the flag on, or the line is missing, report it with the trace.
+6. Before flashing, download `config.txt` and check it has `protocol makera` or no
    `protocol` line: with `protocol smoothie` the machine would send no framed status at
    all after the flash.
 

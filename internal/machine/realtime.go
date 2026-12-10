@@ -337,6 +337,7 @@ func (l *Link) confirmHalt(reason string) {
 	l.halt = nil
 	l.clearPriorityLines()
 	l.diagHaltConfirmed()
+	l.extOffHaltConfirmed(reason)
 }
 
 // endHaltedTxn ends the in-flight transaction if its line went out before

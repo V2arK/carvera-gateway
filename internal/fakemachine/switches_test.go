@@ -135,3 +135,101 @@ func TestFakeHoldConsoleFillsRing(t *testing.T) {
 		t.Fatalf("ring dropped %d lines, want 3 (two diagnose and the abort)", n)
 	}
 }
+
+func TestFakeStockHaltKeepsExtOutDuty(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		fw       Firmware
+		haltText string
+		wantDuty int
+	}{
+		{"stock", Stock108, "ALARM: Abort during cycle\r\n", extOutOnDuty},
+		{"cfw", Community220, "ERROR: Abort during cycle\r\n", 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			m, h := newMachine(t, Options{Firmware: c.fw})
+			h.cmd("M851")
+			h.expect(frame.TypeText, "ok\r\n")
+			if d := m.ExtOutDuty(); d != extOutOnDuty {
+				t.Fatalf("duty after M851 = %d, want %d", d, extOutOnDuty)
+			}
+			h.rt(0x18)
+			h.expect(frame.TypeText, c.haltText)
+			if d := m.ExtOutDuty(); d != c.wantDuty {
+				t.Fatalf("duty after the halt = %d, want %d", d, c.wantDuty)
+			}
+			if got := h.diagnose(); !strings.Contains(got, "|G:0,0,0,0,0|") {
+				t.Fatalf("diagnose after the halt = %q, want the EXT state off", got)
+			}
+		})
+	}
+}
+
+func TestFakeSwitchCommand(t *testing.T) {
+	m, h := newMachine(t, Options{})
+	cases := []struct {
+		line, reply, field string
+		duty               int
+	}{
+		{"switch extendout on", "switch extendout set to: on\n", "|G:0,0,0,1,0|", extOutOnDuty},
+		{"switch extendout off", "switch extendout set to: off\n", "|G:0,0,0,0,0|", 0},
+		{"switch vacuum on", "switch vacuum set to: on\n", "|V:1,0|", 0},
+		{"switch vacuum off", "switch vacuum set to: off\n", "|V:0,0|", 0},
+		{"switch spindlefan on", "switch spindlefan set to: on\n", "|F:1,0|", 0},
+		{"switch nosuch on", "nosuch is not a known switch device\n", "|G:0,0,0,0,0|", 0},
+		{"switch extendout half", "must be either on or off\n", "|G:0,0,0,0,0|", 0},
+	}
+	for _, c := range cases {
+		h.cmd(c.line)
+		h.expect(frame.TypeText, c.reply)
+		if got := h.diagnose(); !strings.Contains(got, c.field) {
+			t.Fatalf("after %q diagnose = %q, want it to contain %q", c.line, got, c.field)
+		}
+		if d := m.ExtOutDuty(); d != c.duty {
+			t.Fatalf("after %q duty = %d, want %d", c.line, d, c.duty)
+		}
+	}
+}
+
+func TestFakeSwitchOffWorksWhileHalted(t *testing.T) {
+	m, h := newMachine(t, Options{})
+	h.cmd("M851")
+	h.expect(frame.TypeText, "ok\r\n")
+	h.rt(0x18)
+	h.expect(frame.TypeText, "ALARM: Abort during cycle\r\n")
+	h.cmd("switch extendout off")
+	h.expect(frame.TypeText, "switch extendout set to: off\n")
+	if d := m.ExtOutDuty(); d != 0 {
+		t.Fatalf("duty after switch off while halted = %d, want 0", d)
+	}
+}
+
+func TestFakeSwitchWordsRefusedWhileHalted(t *testing.T) {
+	for _, fw := range []Firmware{Stock108, Community220} {
+		m, h := newMachine(t, Options{Firmware: fw})
+		h.cmd("M851")
+		h.expect(frame.TypeText, "ok\r\n")
+		h.rt(0x18)
+		h.next()
+		for _, line := range []string{"M852", "M851", "M801"} {
+			h.cmd(line)
+			h.expect(frame.TypeText, "error:Alarm lock\n")
+		}
+		if d := m.ExtOutDuty(); d != extOutOnDuty && fw == Stock108 {
+			t.Fatalf("duty after refused M852 = %d, want %d", d, extOutOnDuty)
+		}
+		if got := h.diagnose(); !strings.Contains(got, "|V:0,0|") {
+			t.Fatalf("diagnose after refused M801 = %q, want vacuum off", got)
+		}
+		// M5 is on the firmware's halt allow list.
+		h.cmd("M5")
+		h.expect(frame.TypeText, "ok\r\n")
+		h.cmd("$X")
+		h.expect(frame.TypeText, "[Caution: Unlocked]\nok\n")
+		h.cmd("M852")
+		h.expect(frame.TypeText, "ok\r\n")
+		if d := m.ExtOutDuty(); d != 0 {
+			t.Fatalf("duty after M852 once unlocked = %d, want 0", d)
+		}
+	}
+}

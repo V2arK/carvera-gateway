@@ -31,6 +31,32 @@ type switchWord struct {
 // "..,beep,extin,extout,val".
 const extOutIndex = 3
 
+// extOutOnDuty is the PWM duty, in percent, the external output drives once
+// switched on. The output is hwpwm (switch.extendout), so its duty, not its
+// state, is what runs the extractor.
+const extOutOnDuty = 100
+
+// switchNames are the switches `switch <name> on|off` sets, as the diagnose
+// value each one shows (FW/.../SimpleShell.cpp:931-1000).
+var switchNames = map[string]switchWord{
+	"vacuum":     {"V", 0, ""},
+	"spindlefan": {"F", 0, ""},
+	"beep":       {"G", 1, ""},
+	"extendout":  {"G", extOutIndex, ""},
+}
+
+// haltAllowedMCodes are the M codes the G-code dispatcher still runs while
+// halted; every other one gets errorAlarmLock
+// (FW/modules/communication/GcodeDispatch.cpp:34,165-185, 22/... same).
+var haltAllowedMCodes = map[int]bool{
+	2: true, 5: true, 9: true, 30: true, 105: true, 114: true, 115: true, 119: true,
+	80: true, 81: true, 911: true, 503: true, 106: true, 107: true,
+}
+
+// errorAlarmLock is the dispatcher's refusal while halted in grbl mode,
+// which the Air's CNC build uses by default (FW/libs/Kernel.cpp:159).
+const errorAlarmLock = "error:Alarm lock\n"
+
 var switchWords = map[int]switchWord{
 	3:   {"S", 0, "1"},
 	5:   {"S", 0, "0"},
@@ -125,31 +151,117 @@ func (m *Machine) renderDiag() []byte {
 func (m *Machine) applySwitches(line string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	s := strings.ToUpper(line)
-	for i := 0; i < len(s); {
-		c := s[i]
-		if c < 'A' || c > 'Z' {
-			i++
-			continue
-		}
-		j := i + 1
-		for j < len(s) && s[j] >= '0' && s[j] <= '9' {
-			j++
-		}
-		n, err := strconv.Atoi(s[i+1 : j])
-		i = j
-		if err != nil {
-			continue
-		}
+	for c, n := range gcodeWords(line) {
 		switch c {
 		case 'M':
 			if w, ok := switchWords[n]; ok {
 				m.setDiagValue(w.field, w.index, w.value)
+				m.noteExtOutLocked(w)
 			}
 		case 'S':
 			m.setDiagValue("S", 1, strconv.Itoa(n))
 		}
 	}
+}
+
+// gcodeWords yields each letter and its integer of a G-code line.
+func gcodeWords(line string) func(yield func(byte, int) bool) {
+	return func(yield func(byte, int) bool) {
+		s := strings.ToUpper(line)
+		for i := 0; i < len(s); {
+			c := s[i]
+			if c < 'A' || c > 'Z' {
+				i++
+				continue
+			}
+			j := i + 1
+			for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+				j++
+			}
+			n, err := strconv.Atoi(s[i+1 : j])
+			i = j
+			if err != nil {
+				continue
+			}
+			if !yield(c, n) {
+				return
+			}
+		}
+	}
+}
+
+// isRefusedWhileHalted reports a G-code line the dispatcher refuses while
+// halted: one with a switch M word not on its allow list. Other refused
+// words are not modelled.
+func isRefusedWhileHalted(line string) bool {
+	for c, n := range gcodeWords(line) {
+		if _, isSwitch := switchWords[n]; c == 'M' && isSwitch && !haltAllowedMCodes[n] {
+			return true
+		}
+	}
+	return false
+}
+
+// noteExtOutLocked drives the external output's duty when w sets its state.
+func (m *Machine) noteExtOutLocked(w switchWord) {
+	if w.field != "G" || w.index != extOutIndex {
+		return
+	}
+	m.extOutDuty = 0
+	if w.value == "1" {
+		m.extOutDuty = extOutOnDuty
+	}
+}
+
+// switchCommand runs the console's `switch <name> on|off`, which no halt
+// gates (FW/.../SimpleShell.cpp:1710-1759).
+func (m *Machine) switchCommand(arg string) {
+	name, value, _ := strings.Cut(strings.TrimSpace(arg), " ")
+	value = strings.TrimSpace(value)
+	w, ok := switchNames[name]
+	if ok && value == "" {
+		m.mu.Lock()
+		state := strings.Split(m.diag[w.field], ",")[w.index]
+		m.mu.Unlock()
+		m.reply(0, frame.Text(fmt.Sprintf("switch %s is %s\n", name, state)))
+		return
+	}
+	if value != "on" && value != "off" {
+		m.reply(0, frame.Text("must be either on or off\n"))
+		return
+	}
+	if !ok {
+		m.reply(0, frame.Text(name+" is not a known switch device\n"))
+		return
+	}
+	w.value = "0"
+	if value == "on" {
+		w.value = "1"
+	}
+	m.mu.Lock()
+	m.setDiagValue(w.field, w.index, w.value)
+	m.noteExtOutLocked(w)
+	m.mu.Unlock()
+	m.reply(0, frame.Text(fmt.Sprintf("switch %s set to: %s\n", name, value)))
+}
+
+// extOutOnHaltLocked models Switch::on_halt for the external output: its
+// state goes to the failsafe off, while stock keeps writing the PWM duty it
+// had (FW/modules/tools/switch/Switch.cpp:64-80) and Community Firmware
+// writes 0 (22/modules/tools/switch/Switch.cpp:64-80). Other switches' halt
+// is not modelled.
+func (m *Machine) extOutOnHaltLocked() {
+	m.setDiagValue("G", extOutIndex, "0")
+	if m.fw.isCommunity() {
+		m.extOutDuty = 0
+	}
+}
+
+// ExtOutDuty returns the PWM duty, in percent, the external output drives.
+func (m *Machine) ExtOutDuty() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.extOutDuty
 }
 
 func (m *Machine) setDiagValue(field string, index int, value string) {

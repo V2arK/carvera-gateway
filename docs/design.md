@@ -187,6 +187,38 @@ support" says so and wins:
   nobody tracks, deaf to `0x18`, and outside a transfer it ignores B5. (A cancelled
   firmware may ignore the first B5 and stay deaf for up to 29 s; status may show
   `Tool`/`Pause` instead of `Alarm`.)
+- **Extractor off after a stock halt** (`-stock-halt-ext-off`, `Config.StockHaltExtOff`,
+  default off because unverified on hardware). Stock's halt sets every switch to its
+  failsafe state but keeps writing the PWM duty of a hwpwm switch
+  (`FW/modules/tools/switch/Switch.cpp:64-80`); the Air's external output (EXT) is
+  `switch.extendout`, hwpwm, so an extractor on EXT keeps running. `M852` is refused
+  while halted (`error:Alarm lock`, `FW/modules/communication/GcodeDispatch.cpp:165-185`);
+  `switch extendout off` is not gated by halt
+  (`FW/modules/utils/simpleshell/SimpleShell.cpp:1710-1759`). With the flag, the link
+  writes one gateway-owned console line `switch extendout off` (origin `gateway`, logged
+  at Info) per **halt episode**:
+  - An episode starts when a halt is confirmed: the halt confirmation above, or a status
+    turning `Alarm` (a limit or motor alarm the machine raised itself; the first status
+    after a port open counts as turning). A status while a client's `$X`, `M999`, `$H` or
+    `reset` is in flight does not count: it may still show the halt that line clears (the
+    firmware has not run it yet, or a `Tool`/`Wait` state that outranked `Alarm` ended
+    first), and an episode opened then would stay open on the unlocked machine. It ends when a client's `$X`, `M999`, `$H` (the
+    firmware clears the halt for it too, `FW/.../SimpleShell.cpp:337-338`) or `reset` is
+    written, and at link loss, so a reopen onto a machine still in `Alarm` starts a new one.
+    A second halt within an episode writes no second line.
+  - The line is the next A2 after the confirmation, ahead of the client queue and any
+    transfer grant, with the stock end marker and a 500 ms limit (the command answers at
+    once while halted), so a lost line holds a following `$X` for at most 500 ms. Its
+    output up to the marker reaches no client (Debug log); broadcast-class text in that
+    time is broadcast as usual. When it reaches its limit, it leaves a late record for
+    `switch extendout set to: off` with no client: that text, arriving later, is dropped
+    (Debug log), also while a client line is in flight ("Command queue and reply
+    routing").
+  - It is deferred while the firmware kind is unknown or the decompress state is on, and
+    written once the kind is stock and the state is off, within the same episode. It is
+    never written on Community Firmware, whose halt writes duty 0 to such an output
+    (`22/modules/tools/switch/Switch.cpp:64-80`).
+  - Its end is a switch-state trigger ("Switch state (diagnose)").
 - A2 lines `abort`, `suspend`, `resume` are priority lines: written ahead of the queue
   (cancelling a transfer session first, like realtime bytes), without waiting for the
   in-flight transaction to end. Their output is broadcast. Each is confirmed by its reply
@@ -719,7 +751,8 @@ others. The gateway keeps one copy and shares it.
   on, it also reads when dirty and on a slow refresh, and pushes:
   - Triggers: the end of any client line with, on any of its `\n` lines, an M or S word,
     `$H`, `G38.*`, `$X`, `M999`, `play`, `abort`, `suspend`, `resume`; a halt or
-    priority-line confirmation; a session end; a link reopen; a change between
+    priority-line confirmation; the end of the gateway's extractor-off line ("Realtime
+    and priority"); a session end; a link reopen; a change between
     consecutive 81 frames in state name, `H:` present or not, spindle target zero or
     not, tool number, `L:` fields, vacuum/ext-out mode flags. A triggered read waits 150 ms after the trigger.
   - Slow refresh: every 10 s while at least one client is connected and no session runs.
@@ -1050,7 +1083,7 @@ on CFW. No controller change is needed.
 Flags: `-serial` (default `/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A50285BI-if00-port0`),
 `-baud` (115200), `-listen` (`:2222`), `-name` (`Carvera Air (Pi)`), `-pace` (5ms),
 `-log-level` (info), `-state-dir` (`/var/lib/carvera-gateway`), `-sync-clients` (false),
-`-trace` (empty: off).
+`-stock-halt-ext-off` (false), `-trace` (empty: off).
 
 ## Known limitations
 
@@ -1110,6 +1143,9 @@ Flags: `-serial` (default `/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A50285BI-i
   run late (by one progress gap at most). A `?` the link wrote before such a state started
   can still expire unanswered; the status loss then resets the firmware kind, which is
   re-detected after the decompression.
+- `-stock-halt-ext-off` rests on the stock firmware source only: that the halt leaves EXT
+  running and that `switch extendout off` stops it are not yet seen on hardware
+  (`docs/hardware-testing.md`, stock gate).
 - `DecompressQuiet` (15 s) is set before the hardware gate has measured the largest gap
   between progress texts and is revised from that measurement; a longer gap ends the state
   early, and a line written then runs late (stock) or is lost (Community Firmware).

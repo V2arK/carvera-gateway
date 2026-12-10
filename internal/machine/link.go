@@ -151,6 +151,10 @@ type Config struct {
 	// or after the last decompress text, when no terminal text came
 	// (decompress.go).
 	DecompressQuiet time.Duration
+	// StockHaltExtOff writes `switch extendout off` after a confirmed halt
+	// on stock firmware, whose halt leaves the external output's PWM duty
+	// running (extoff.go). Off by default: unverified on hardware.
+	StockHaltExtOff bool
 	// FirstMD5Wait is how long a download waits for the machine's first
 	// frame, its MD5: Community Firmware 2.3.0c hashes a file that has no
 	// usable .md5 sidecar before sending it, and reads no input meanwhile
@@ -310,6 +314,8 @@ type Link struct {
 	blackout blackoutHold
 	// decompress is the decompress state (decompress.go).
 	decompress decompressState
+	// extOff is the halt episode for StockHaltExtOff (extoff.go).
+	extOff extOffState
 }
 
 // conn is one opened port and its reader goroutine.
@@ -574,6 +580,7 @@ func (l *Link) closeConn() {
 	l.late = lateReplies{}
 	// The first decompress text on the next port starts the state again.
 	l.endDecompress("link lost")
+	l.extOffLinkLost()
 	// No status will say when the job ends, and after a reopen it may have
 	// ended long ago; the job mark stays, so downloads stay refused until a
 	// status shows the machine idle.
@@ -711,6 +718,7 @@ func (l *Link) route(it frame.Item) {
 		l.noteJobStatus(f.Payload, now)
 		l.notePriorityStatus(answered, now)
 		l.checkHaltStatus(now)
+		l.noteExtOffStatus()
 		l.noteStatusDiag(f.Payload)
 		l.endOnStatus(answered)
 		return
@@ -742,6 +750,8 @@ func (l *Link) route(it frame.Item) {
 	case l.routeLate(f, it.Wire, now):
 	case l.cur != nil && !l.cur.isGateway:
 		l.routeTxn(f, it.Wire)
+	case l.cur != nil && l.cur.isMarked:
+		l.routeGatewayLine(f, it.Wire, now)
 	default:
 		l.routeIdle(f, it.Wire, now)
 	}

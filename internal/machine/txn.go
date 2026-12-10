@@ -57,8 +57,9 @@ type txn struct {
 	quietGen    uint64
 	// queued is when the line entered the queue, for QueueMaxWait.
 	queued time.Time
-	// isGateway marks the link's own diagnose read: its output is routed as
-	// if no transaction were in flight.
+	// isGateway marks the link's own lines. The diagnose read's output is
+	// routed as if no transaction were in flight; a marked line's output up
+	// to its marker reaches no client (routeGatewayLine).
 	isGateway bool
 }
 
@@ -82,11 +83,13 @@ type lateReplies struct {
 }
 
 // lateRecord is one timed-out query's owed reply. isGone marks a requester
-// that has left: its reply is dropped, not broadcast.
+// that has left, isGateway a gateway line: the reply is dropped, not
+// broadcast.
 type lateRecord struct {
-	client uint64
-	isGone bool
-	until  time.Time
+	client    uint64
+	isGone    bool
+	isGateway bool
+	until     time.Time
 }
 
 // lateDrop counts owed replies that a later same-prefix transaction made
@@ -403,6 +406,7 @@ func (l *Link) start(t *txn) {
 	}
 	t.seq = l.wseq
 	l.noteJobLine(t)
+	l.endHaltEpisode(t)
 	if t.isStatusEnded {
 		// Not the ticker, nor the deferral after out-of-band frames: the
 		// `?` must follow the line so its reply marks the end.
@@ -417,10 +421,13 @@ func (l *Link) start(t *txn) {
 			if l.cur != t {
 				return
 			}
-			if t.isGateway {
+			switch {
+			case t.isGateway && t.text == extOffLine:
+				l.extOffTimedOut(time.Now())
+			case t.isGateway:
 				// Expected during a dwell; the read stays outstanding.
 				l.log.Debug("diagnose read not answered yet; queue moves on", "after", t.rule.Limit)
-			} else {
+			default:
 				l.log.Warn("transaction timed out", "client", t.client, "line", t.text, "limit", limit)
 				// Before endTxn, which gives a continuous jog its "^Y".
 				l.noteTimeout(t, limit)
@@ -514,6 +521,10 @@ func (l *Link) routeLate(f frame.Frame, wire []byte, now time.Time) bool {
 	}
 	if prefix, r, ok := l.lateRecordFor(f.Payload, now); ok {
 		delete(l.late.records, prefix)
+		if r.isGateway {
+			l.log.Debug("dropping late reply to a gateway line", "prefix", prefix)
+			return true
+		}
 		if r.isGone {
 			l.log.Debug("dropping late reply of departed client", "client", r.client, "prefix", prefix)
 			return true
@@ -560,7 +571,11 @@ func (l *Link) endTxn(t *txn) {
 	}
 	l.cur = nil
 	close(t.done)
-	if !t.isGateway && proto.IsDiagTrigger(t.text) {
+	l.extOffTxnEnded(t)
+	switch {
+	case t.isGateway && t.text == extOffLine:
+		l.diagTrigger("extractor turned off")
+	case !t.isGateway && proto.IsDiagTrigger(t.text):
 		l.diagTrigger("line ended")
 	}
 }

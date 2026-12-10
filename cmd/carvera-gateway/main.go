@@ -44,6 +44,8 @@ type options struct {
 	trace    string
 	// syncClients pushes switch changes to every app.
 	syncClients bool
+	// stockHaltExtOff turns the external output off after a stock halt.
+	stockHaltExtOff bool
 }
 
 func main() {
@@ -78,6 +80,7 @@ func parseFlags(args []string) (options, error) {
 	fs.StringVar(&opts.stateDir, "state-dir", defaultStateDir, "directory for the config.txt fallback copy and copies of uploaded files")
 	fs.StringVar(&opts.trace, "trace", "", "append every serial frame to this file (empty: off)")
 	fs.BoolVar(&opts.syncClients, "sync-clients", false, "read switch state on changes and push it to every app; announce the playing file to the other apps")
+	fs.BoolVar(&opts.stockHaltExtOff, "stock-halt-ext-off", false, "on stock firmware, turn the external output (EXT) off after a halt, which leaves it running; unverified on hardware")
 	if err := fs.Parse(args); err != nil {
 		return opts, err
 	}
@@ -117,6 +120,7 @@ func run(opts options, log *slog.Logger) error {
 	cfg := machine.DefaultConfig()
 	cfg.Pace = opts.pace
 	cfg.SyncClients = opts.syncClients
+	cfg.StockHaltExtOff = opts.stockHaltExtOff
 	// serial.Open keeps the library defaults of 8N1 with DTR and RTS
 	// asserted, which is what pyserial and the stock controllers use.
 	open := func() (io.ReadWriteCloser, error) {
@@ -127,6 +131,6 @@ func run(opts options, log *slog.Logger) error {
 		}
 		return port, nil
 	}
-	log.Info("gateway starting", "serial", opts.serial, "baud", opts.baud, "listen", ln.Addr().String(), "name", opts.name, "pace", opts.pace, "state_dir", opts.stateDir, "trace", opts.trace, "sync_clients", opts.syncClients)
+	log.Info("gateway starting", "serial", opts.serial, "baud", opts.baud, "listen", ln.Addr().String(), "name", opts.name, "pace", opts.pace, "state_dir", opts.stateDir, "trace", opts.trace, "sync_clients", opts.syncClients, "stock_halt_ext_off", opts.stockHaltExtOff)
 	return gateway.Run(ctx, gateway.Config{Name: opts.name, Port: port, Advertise: true, StateDir: opts.stateDir, TracePath: opts.trace, Link: cfg}, open, ln, log)
 }

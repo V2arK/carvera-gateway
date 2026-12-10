@@ -173,13 +173,16 @@ func (l *Link) writeNext(now time.Time) bool {
 	// A grant also waits out a pending priority re-send, which must not land
 	// inside the transfer, a draining abort (a B0 then is useless on stock
 	// and freezes halt on Community Firmware) and a held priority line.
-	isOpenWaiting := l.pendingOpen != nil && l.halt == nil && l.pendingPriority == nil && l.heldPriority == nil
+	// The extractor-off line owed after a stock halt goes ahead of every
+	// client line and grant (extoff.go).
+	isExtOffDue := l.isExtOffDue()
+	isOpenWaiting := !isExtOffDue && l.pendingOpen != nil && l.halt == nil && l.pendingPriority == nil && l.heldPriority == nil
 	// The gateway's own A2 diagnose read goes only when no client line waits.
 	isReadDue := false
-	if !isOpenWaiting && len(l.queue) == 0 && !l.isStarRead() {
+	if !isExtOffDue && !isOpenWaiting && len(l.queue) == 0 && !l.isStarRead() {
 		isReadDue, _ = l.diagReadDue(now)
 	}
-	if !isOpenWaiting && len(l.queue) == 0 && !isReadDue {
+	if !isExtOffDue && !isOpenWaiting && len(l.queue) == 0 && !isReadDue {
 		// A priority line's hold outlives an empty queue: the line queued
 		// next still meets its handler.
 		if !l.lineHold.After(now) {
@@ -187,7 +190,7 @@ func (l *Link) writeNext(now time.Time) bool {
 		}
 		return false
 	}
-	if !isOpenWaiting && !isReadDue && !l.isHeadReady(l.queue[0], now) {
+	if !isExtOffDue && !isOpenWaiting && !isReadDue && !l.isHeadReady(l.queue[0], now) {
 		return false
 	}
 	if l.cur != nil || l.unanswered != nil || now.Before(l.sessionEnded.Add(l.cfg.AfterSessionGap)) ||
@@ -205,6 +208,10 @@ func (l *Link) writeNext(now time.Time) bool {
 		return false
 	}
 	l.lineHold = time.Time{}
+	if isExtOffDue {
+		l.startExtOff()
+		return true
+	}
 	if isOpenWaiting {
 		l.grantOpen()
 		return true

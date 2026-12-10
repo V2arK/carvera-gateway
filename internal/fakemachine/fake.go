@@ -140,6 +140,8 @@ type Machine struct {
 	isHalted bool
 	// limitAxis is the axis whose hard limit is latched, 0 for none.
 	limitAxis byte
+	// extOutDuty is the PWM duty the external output drives (switches.go).
+	extOutDuty int
 	// hasLastProgress keeps CFW's P: after a job ends (cfw.go).
 	hasLastProgress bool
 	statusFrom      time.Time
@@ -585,6 +587,7 @@ func (m *Machine) halt(text string, isLimit bool) {
 	isTextFirst := isLimit || m.fw.isCommunity()
 	before := m.state
 	m.isHalted = true
+	m.extOutOnHaltLocked()
 	// Halt prints in every state, but Tool/Pause/Sleep/Wait outrank
 	// Alarm in the reported state (Kernel.cpp:229-253).
 	switch m.state {
@@ -678,6 +681,10 @@ func (m *Machine) handleLine(line string, at time.Time) {
 			m.unlock()
 			m.reply(0, frame.Text("[Caution: Unlocked]\nok\n"))
 		}
+	case cmd == "switch":
+		m.switchCommand(arg)
+	case isHalted && strings.ContainsRune("GMTS", rune(line[0])) && isRefusedWhileHalted(line):
+		m.reply(0, frame.Text(errorAlarmLock))
 	case line == "$H" || strings.ContainsRune("GMTS", rune(line[0])):
 		switch line {
 		case "$H":

@@ -378,9 +378,9 @@ func (l *Link) noteDiag(f frame.Frame, wire []byte, now time.Time) {
 			d.isDirty = false
 		}
 	}
-	// Only the gateway's read ends on an 82; a client transaction in flight
-	// is left alone, so a late reply never ends another line.
-	if l.cur != nil && l.cur.isGateway {
+	// Only the gateway's read ends on an 82; a client transaction or another
+	// gateway line in flight is left alone, so a late reply never ends it.
+	if l.cur != nil && l.cur.isGateway && l.cur.text == diagnoseLine {
 		l.endTxn(l.cur)
 	}
 	if !l.cfg.SyncClients {
