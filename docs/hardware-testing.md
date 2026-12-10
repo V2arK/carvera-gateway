@@ -270,3 +270,8 @@ fail, and every measured time).
     docs/design.md), and the gateway waits 30 s while a job plays before it reports
     `gateway: no reply within 30 s`. Only the laptop shows the reply; the journal shows no
     `transaction timed out`. Do not press halt in this step.
+22. Batch upload: select three small G-code files (about 100 kB each) on the Pi and upload
+    them in one batch. Each B0 ends in `.lz`; the second and third uploads start right
+    after the previous `Info: upload success` and are not refused (no `job running` in
+    the trace); all three files are on the SD card. The batch upload is covered by the
+    fake firmware only before this step.
