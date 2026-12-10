@@ -259,6 +259,9 @@ type Link struct {
 	// transfer; sessionEnded starts the after-session gap.
 	quietUntil   time.Time
 	sessionEnded time.Time
+	// pollsResumed is when polls last resumed after a pause for a transfer
+	// session or a decompression (isStatusStaleOnly).
+	pollsResumed time.Time
 	queue        []*txn
 	cur          *txn
 	markerN      uint64
@@ -716,6 +719,7 @@ func (l *Link) route(it frame.Item) {
 		l.noteFirmware(f.Payload, it.Wire)
 		l.noteStatusAfterLoss(now)
 		l.noteJobStatus(f.Payload, now)
+		l.refuseOpenOnStatus(now)
 		l.notePriorityStatus(answered, now)
 		l.checkHaltStatus(now)
 		l.noteExtOffStatus()

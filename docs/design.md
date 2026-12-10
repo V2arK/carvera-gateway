@@ -627,11 +627,21 @@ Upload (client → machine):
        (progress, errors, the terminal text) go to that client only, however long the
        follow-up route's quiet. If that client has left, or the state started from text,
        they are broadcast, so every app sees why its lines are refused. A transfer
-       session's own text still goes to it first (the 200 ms session tail).
-     Community Controller sends its post-upload `ls`, or a batch's next B0, on the final
-     `#Info: decompart` (or after 8 s without progress); the final progress text and the
-     success text are printed back to back, so a refusal there is unlikely (inferred, not
-     measured).
+       session's own text still goes to it first: the upload's relay keeps the session
+       until 200 ms pass without machine text, which with progress texts closer together
+       than that is the whole decompression and 200 ms after the success text.
+     Community Controller sends its post-upload `ls`, or a batch's next B0 (2.3.0 uploads
+     several files in one batch, each `.lz`), about 0.1 s after the final
+     `#Info: decompart` (or after 8 s without progress). The final progress text and the
+     success text are printed back to back, so a `decompressing` refusal there is unlikely
+     (inferred, not measured). The status is stale by then, though: no `?` went out during
+     the session or the decompression. A B0 whose only obstacle is that stale status (the
+     last one showed `Idle` with no job playing, no job is marked, and polls resumed less
+     than 1.5 s ago) waits, within the
+     5 s an Open may wait, for the next status, polled at once, and is granted only if that
+     status still shows no job ("Downloads while a job runs"). Refused at once instead, the
+     batch's next file got `job running` until the first `?` after the session, about
+     0.35 s after the success text (measured on the fake firmwares), and the batch stopped.
 6. Machine B5 or client B5 or client disconnect → B5 to the other side; release.
 7. Machine retries: machine B6 → resend the last frame sent to the machine; machine B1
    (a re-request for the MD5) → resend the client's B1; a repeated machine B2 `ok\r\n` →
@@ -795,9 +805,16 @@ the patched app downloads the announced file at once). Only `play` and `Playing 
 job at once; a job started otherwise (e.g. `M32`) is caught by the next 81 that shows it playing.
 While a job may be active, the download
 is served from a stored copy if one exists, otherwise refused at once with B5 and the
-busy refusal with reason `job running`. Status polls stop during a transfer session, so a
-download that arrives straight after a long transfer is refused as busy until the next
-81 arrives (about 200 ms later); the client's retry then goes through.
+busy refusal with reason `job running`. Status polls stop during a transfer session and
+during a decompression, so a transfer that arrives straight after one meets a stale
+status. When that is the only sign of a job (the last 81 showed `Idle` with no job
+playing, no job is marked, no `?` went unanswered, and polls resumed less than 1.5 s
+ago), the request is not refused at once: the link polls at once and the request waits, within the 5 s an Open may wait, for an 81 younger than
+1.5 s. It is granted only when that 81 shows no job, and refused with `job running` as
+soon as an 81 shows one (or when the wait ends without a fresh 81). A fresh 81 that shows
+a job, a marked job, or a status stale for any other reason (a machine that does not
+answer) still refuses at once. Another transfer or a decompression is
+named first: `transfer running` and `upload decompressing` come before `job running`.
 
 An upload B0 while a job may be active (as for downloads: any state other than `Idle`,
 including `Alarm`, `Pause` and `Sleep`, a job playing or marked, or no fresh status) is

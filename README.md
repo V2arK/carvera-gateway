@@ -204,9 +204,11 @@ Firmware a halt pressed then acts when the decompression ends.
   on the SD card) is noticed at the next relayed download.
 - After a gateway restart in the middle of a job the playing file is unknown, so it is not
   announced to apps that connect later.
-- Status polls stop during a transfer, so a download sent straight after a long transfer
-  is refused with `error: Machine is busy. (job running)` until the next status reply
-  (about 200 ms); retrying then works.
+- Status polls stop during a transfer and while an upload decompresses, so the status is
+  stale right after one. A download or upload sent then (such as the next file of a
+  Community Controller 2.3.0 batch upload) waits for the next status reply, polled at
+  once, usually well under a second, and is refused with `error: Machine is busy. (job
+  running)` only if that reply shows a job may be active.
 
 ## License
 

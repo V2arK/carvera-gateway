@@ -3,6 +3,7 @@ package itest_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -771,6 +772,32 @@ func TestLinesRefusedWhileUploadDecompresses(t *testing.T) {
 		if n := h.received(isM851); n != 1 {
 			t.Fatalf("machine received M851 %d times, want the one after the decompression", n)
 		}
+	})
+}
+
+// TestBatchUploadAfterDecompression: Community Controller 2.3.0 sends a
+// batch's next .lz upload about 0.1 s after the last one's success text,
+// while the status is still stale from the polls paused for the upload and
+// its decompression. The next upload waits for a fresh status and goes
+// through; a refusal stops the batch.
+func TestBatchUploadAfterDecompression(t *testing.T) {
+	forEachFirmware(t, func(t *testing.T, fw fakemachine.Firmware, isRealistic bool) {
+		h := newHarness(t, fakemachine.Options{Firmware: fw, RealisticRx: isRealistic, DecompressTime: 2 * time.Second})
+		c := h.dial(t)
+		askVersion(t, c)
+		for i, after := range []time.Duration{-1, 0, 100 * time.Millisecond, 250 * time.Millisecond} {
+			if after > 0 {
+				time.Sleep(after)
+			}
+			path := fmt.Sprintf("/sd/gcodes/batch%d.nc.lz", i)
+			if err := c.Upload(path, []byte("not really QuickLZ")); err != nil {
+				t.Fatalf("upload %d (%v after the last success text): %v", i, after, err)
+			}
+			c.Expect(t, textPrefix("Info: upload success: "+strings.TrimSuffix(path, ".lz")), eventually)
+		}
+		// The gateway keeps its copy of the last upload just after the
+		// success text, inside the test's state dir.
+		time.Sleep(keepSettle)
 	})
 }
 

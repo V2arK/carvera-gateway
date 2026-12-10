@@ -99,21 +99,33 @@ func (l *Link) openReq(ctx context.Context, req *openReq) (*Session, error) {
 	}
 }
 
+// requestOpen answers an Open at once or leaves it waiting for the gate.
+// The refusals of openRefusal come before the job check: a transfer or a
+// decompression pauses polls, so the status goes stale under it and would
+// otherwise read as a job.
 func (l *Link) requestOpen(req *openReq) {
-	if l.refuseIdleOnly(req) {
-		return
-	}
 	if reason := l.openRefusal(); reason != "" {
 		req.finish(nil, &BusyError{Reason: reason})
 		return
 	}
+	if l.refuseIdleOnly(req, true) {
+		return
+	}
 	l.pendingOpen = req
+	if l.isAwaitingStatus(time.Now()) {
+		l.pollTick()
+	}
 	req.timer = time.AfterFunc(openWait, func() {
 		l.post(l.reqs, func() {
-			if l.pendingOpen == req {
-				l.pendingOpen = nil
-				req.finish(nil, &BusyError{Reason: l.waitReason(time.Now(), true)})
+			if l.pendingOpen != req {
+				return
 			}
+			l.pendingOpen = nil
+			if req.isIdleOnly && l.jobMayBeActive(time.Now()) {
+				req.finish(nil, ErrJobActive)
+				return
+			}
+			req.finish(nil, &BusyError{Reason: l.waitReason(time.Now(), true)})
 		})
 	})
 }
@@ -157,7 +169,7 @@ func (l *Link) grantOpen() {
 	req := l.pendingOpen
 	l.pendingOpen = nil
 	// A play line may have been written while the request waited.
-	if l.refuseIdleOnly(req) {
+	if l.refuseIdleOnly(req, false) {
 		return
 	}
 	l.poll = pollState{}
@@ -183,6 +195,7 @@ func (l *Link) endSession() {
 	l.session = nil
 	l.holding.Store(false)
 	l.sessionEnded = time.Now()
+	l.pollsResumed = l.sessionEnded
 	if !s.isCompleted {
 		l.startBlackout(l.sessionEnded)
 	}

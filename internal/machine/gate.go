@@ -176,7 +176,10 @@ func (l *Link) writeNext(now time.Time) bool {
 	// The extractor-off line owed after a stock halt goes ahead of every
 	// client line and grant (extoff.go).
 	isExtOffDue := l.isExtOffDue()
-	isOpenWaiting := !isExtOffDue && l.pendingOpen != nil && l.halt == nil && l.pendingPriority == nil && l.heldPriority == nil
+	// An OpenIdle grant also waits for a fresh status, which shows whether
+	// a job runs (isAwaitingStatus).
+	isOpenWaiting := !isExtOffDue && l.pendingOpen != nil && l.halt == nil && l.pendingPriority == nil && l.heldPriority == nil &&
+		!l.isAwaitingStatus(now)
 	// The gateway's own A2 diagnose read goes only when no client line waits.
 	isReadDue := false
 	if !isExtOffDue && !isOpenWaiting && len(l.queue) == 0 && !l.isStarRead() {

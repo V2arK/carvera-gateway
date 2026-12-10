@@ -211,3 +211,97 @@ func TestAnnouncementDroppedWhenCFWJobEnds(t *testing.T) {
 		t.Fatalf("client joining after the job ended got %d Playing frames", n)
 	}
 }
+
+// staleDecompress outlasts StatusMaxAge, so the status is stale when the
+// decompression ends: no `?` goes out while it runs.
+var staleDecompress = fakemachine.Options{DecompressTime: 2500 * time.Millisecond}
+
+// wantOpenIdleBusy checks that OpenIdle is refused at once with reason.
+func wantOpenIdleBusy(t *testing.T, l *Link, client uint64, reason string) {
+	t.Helper()
+	start := time.Now()
+	s, err := l.OpenIdle(context.Background(), client)
+	if s != nil {
+		s.Close(false)
+	}
+	var b *BusyError
+	if !errors.As(err, &b) || b.Reason != reason {
+		t.Fatalf("OpenIdle = %v, want ErrBusy with reason %q", err, reason)
+	}
+	if d := time.Since(start); d > silence {
+		t.Fatalf("refusal took %v, want at once", d)
+	}
+}
+
+// waitStatusStale waits until the cached status is older than StatusMaxAge.
+func waitStatusStale(h *harness) {
+	h.t.Helper()
+	h.waitFor(eventually, "stale status", func() bool {
+		_, ok := h.cache.Get(time.Now(), h.link.cfg.StatusMaxAge)
+		return !ok
+	})
+}
+
+func TestOpenIdleDuringStaleDecompressionNamesIt(t *testing.T) {
+	forBothFirmwares(t, func(t *testing.T, fw firmwareCase) {
+		h := newDecompressHarness(t, fw, staleDecompress)
+		s := h.uploadToB4(1, testLZPath)
+		s.Close(false)
+		waitStatusStale(h)
+		if !h.link.Decompressing() {
+			t.Fatal("decompression over before the status went stale; the test proves nothing")
+		}
+		wantOpenIdleBusy(t, h.link, 2, decompressReason)
+	})
+}
+
+func TestOpenIdleDuringStaleTransferNamesIt(t *testing.T) {
+	h := newHarness(t, fakemachine.Options{})
+	waitIdleStatus(h)
+	s := h.openWhenFree(1)
+	defer s.Close(false)
+	waitStatusStale(h)
+	wantOpenIdleBusy(t, h.link, 2, transferRunningReason)
+}
+
+func TestOpenIdleWaitsForStatusAfterDecompression(t *testing.T) {
+	forBothFirmwares(t, func(t *testing.T, fw firmwareCase) {
+		h := newDecompressHarness(t, fw, staleDecompress)
+		s := h.uploadToB4(1, testLZPath)
+		s.Close(false)
+		h.waitDecompressEnd(eventually)
+		if _, ok := h.cache.Get(time.Now(), h.link.cfg.StatusMaxAge); ok {
+			t.Fatal("status fresh when the decompression ended; the test proves nothing")
+		}
+		s2, err := h.link.OpenIdle(context.Background(), 2)
+		if err != nil {
+			t.Fatalf("OpenIdle right after the decompression = %v, want a session", err)
+		}
+		s2.Close(false)
+	})
+}
+
+func TestOpenIdleRefusedWhenStatusAfterDecompressionShowsJob(t *testing.T) {
+	forBothFirmwares(t, func(t *testing.T, fw firmwareCase) {
+		h := newDecompressHarness(t, fw, staleDecompress)
+		s := h.uploadToB4(1, testLZPath)
+		s.Close(false)
+		h.waitDecompressEnd(eventually)
+		// A job started on the machine's screen shows only in the next status.
+		h.m.SetState("Run")
+		start := time.Now()
+		s2, err := h.link.OpenIdle(context.Background(), 2)
+		if s2 != nil {
+			s2.Close(false)
+		}
+		if !errors.Is(err, ErrJobActive) {
+			t.Fatalf("OpenIdle = %v, want ErrJobActive", err)
+		}
+		if d := time.Since(start); d > time.Second {
+			t.Fatalf("refusal took %v, want with the first fresh status", d)
+		}
+		if n := h.received(isB0); n != 1 {
+			t.Fatalf("machine got %d B0, want only the upload's", n)
+		}
+	})
+}

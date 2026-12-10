@@ -42,10 +42,12 @@ type TextObserver func(payload []byte)
 func (l *Link) SetTextObserver(o TextObserver) { l.onText = o }
 
 // OpenIdle lends the link to clientID for a download or an upload. It
-// returns ErrJobActive, at once or when the link would be granted, while a
-// job may be active; ErrBusy at once if another session exists, a halt is
-// being confirmed, a priority line is pending, or a blocking (120 s) command
-// is in flight; and ErrBusy after 5 s if the gate keeps holding the grant.
+// returns ErrBusy at once if the machine decompresses, another session
+// exists, a halt is being confirmed, a priority line is pending, or a
+// blocking (120 s) command is in flight; ErrJobActive while a job may be
+// active, at once, with the first fresh status when the last one went stale
+// showing Idle, or when the link would be granted; and ErrBusy after 5 s if
+// the gate keeps holding the grant.
 func (l *Link) OpenIdle(ctx context.Context, clientID uint64) (*Session, error) {
 	return l.openReq(ctx, &openReq{client: clientID, reply: make(chan openResult, 1), isIdleOnly: true})
 }
@@ -154,10 +156,49 @@ func (l *Link) replayJob(clientID uint64) {
 }
 
 // refuseIdleOnly answers an OpenIdle request while a job may be active.
-func (l *Link) refuseIdleOnly(req *openReq) bool {
-	if !req.isIdleOnly || !l.jobMayBeActive(time.Now()) {
+// With canAwaitStatus, a request whose only obstacle is a stale status is
+// left to wait for the next one (isAwaitingStatus).
+func (l *Link) refuseIdleOnly(req *openReq, canAwaitStatus bool) bool {
+	now := time.Now()
+	if !req.isIdleOnly || !l.jobMayBeActive(now) || canAwaitStatus && l.isStatusStaleOnly(now) {
 		return false
 	}
 	req.finish(nil, ErrJobActive)
 	return true
+}
+
+// isStatusStaleOnly reports whether the only sign of a job is a status gone
+// stale while polls paused, since it showed Idle with no job playing: polls
+// pause while a transfer holds the link and while the machine decompresses,
+// so the next transfer of a batch, sent right after an upload's success
+// text, meets a stale status. A status still stale StatusMaxAge after polls
+// resumed, or after a lost reply, means the machine does not answer.
+func (l *Link) isStatusStaleOnly(now time.Time) bool {
+	if _, ok := l.cache.Get(now, l.cfg.StatusMaxAge); ok || l.job.isMarked || l.isStatusLost ||
+		now.Sub(l.pollsResumed) >= l.cfg.StatusMaxAge {
+		return false
+	}
+	payload, ok := l.cache.Last()
+	return ok && !proto.StatusPlaying(payload) && l.cache.State() == idleState
+}
+
+// isAwaitingStatus reports whether the waiting OpenIdle request needs a
+// fresh status before it may be granted.
+func (l *Link) isAwaitingStatus(now time.Time) bool {
+	if l.pendingOpen == nil || !l.pendingOpen.isIdleOnly {
+		return false
+	}
+	_, ok := l.cache.Get(now, l.cfg.StatusMaxAge)
+	return !ok
+}
+
+// refuseOpenOnStatus refuses a waiting OpenIdle request as soon as a fresh
+// status shows a job may be active, instead of at the grant.
+func (l *Link) refuseOpenOnStatus(now time.Time) {
+	req := l.pendingOpen
+	if req == nil || !req.isIdleOnly || !l.jobMayBeActive(now) || l.isStatusStaleOnly(now) {
+		return
+	}
+	l.pendingOpen = nil
+	req.finish(nil, ErrJobActive)
 }

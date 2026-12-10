@@ -69,6 +69,7 @@ func (l *Link) endDecompress(by string) {
 	}
 	l.decompress.isOn = false
 	l.decompressing.Store(false)
+	l.pollsResumed = time.Now()
 	l.log.Info("machine decompression over", "by", by)
 	if h := l.halt; h != nil && !h.pausedAt.IsZero() {
 		h.paused += time.Since(h.pausedAt)
