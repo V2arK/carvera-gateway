@@ -156,6 +156,20 @@ func TestStatusPlaying(t *testing.T) {
 	}
 }
 
+func TestStatusProgress(t *testing.T) {
+	cases := map[string]string{
+		"<Idle|MPos:0,0,0,0,0|C:2,0,0,1>\n":              "",
+		"<Run|MPos:0,0,0,0,0|P:10,5,3|C:2,0,0,1>\n":      "P:10,5,3",
+		"<Run|MPos:0,0,0,0,0|P:10,5,3,1,10|C:2,0,0,1>\n": "P:10,5,3,1,10",
+		"<Idle|MPos:0,0,0,0,0|C:2,0,0,1|PWM:1>\n":        "",
+	}
+	for payload, want := range cases {
+		if got := StatusProgress([]byte(payload)); got != want {
+			t.Errorf("StatusProgress(%q) = %q, want %q", payload, got, want)
+		}
+	}
+}
+
 func TestStatusFirmware(t *testing.T) {
 	const (
 		stockExample = "<Idle|MPos:-10.0000,-5.0000,-1.0000,0.0000,0.0000|WPos:0.0000,0.0000,0.0000,0.0000,0.0000|F:0.0,3000.0,100.0|S:0.0,0.0,100.0,0,24.5,31.0,0,0,0|T:1,0.000,-1|W:0.00|C:2,0,0,1>\n"

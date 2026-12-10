@@ -40,6 +40,11 @@ const (
 	diagRequestWait = 2 * time.Second
 	// diagTriggerDelay lets a burst of triggers settle into one read.
 	diagTriggerDelay = 150 * time.Millisecond
+
+	diagExpiredMessage = "diagnose read unanswered; reading again allowed"
+	// diagExpiredPlayingMessage logs a stock read that expired while a job
+	// plays: the firmware is busy cutting, not failing.
+	diagExpiredPlayingMessage = "diagnose read unanswered while a job plays; the next request or the end of the job reads again"
 )
 
 // diagState is the shared diagnose cache, owned by the Run goroutine.
@@ -106,9 +111,22 @@ func (r *diagRequest) isReady() bool {
 // SyncClients, reads run only while at least one client is joined.
 func (l *Link) Join(clientID uint64) {
 	l.post(l.reqs, func() {
-		l.diagClient(clientID)
+		l.pushCachedDiag(clientID)
 		l.replayJob(clientID)
 	})
+}
+
+// pushCachedDiag gives a joining client the cached frame with SyncClients,
+// without a read: the patched app sends its first diagnose only once idle,
+// and during a stock job no refresh reads for it.
+func (l *Link) pushCachedDiag(clientID uint64) {
+	c := l.diagClient(clientID)
+	d := &l.diag
+	if !l.cfg.SyncClients || d.wire == nil || c.req != nil || proto.DiagEqual(c.last, d.payload) {
+		return
+	}
+	c.last = d.payload
+	l.sink.Deliver(clientID, d.wire)
 }
 
 func (l *Link) diagClient(clientID uint64) *diagClient {
@@ -246,10 +264,11 @@ func (l *Link) diagReadDue(now time.Time) (bool, time.Time) {
 		return false, time.Time{}
 	}
 	var next time.Time
-	if l.cfg.DiagRefresh > 0 {
+	if l.cfg.DiagRefresh > 0 && !l.isStockJobPlaying() {
 		next = d.lastRead.Add(l.cfg.DiagRefresh)
 	}
-	// While a job plays only the slow refresh and client requests read.
+	// While a job plays only client requests read, and on Community Firmware
+	// the slow refresh.
 	if at := d.dirtyAt.Add(diagTriggerDelay); d.isDirty && !d.isPlaying && (next.IsZero() || at.Before(next)) {
 		next = at
 	}
@@ -264,10 +283,26 @@ func (l *Link) diagReadDue(now time.Time) (bool, time.Time) {
 
 // expireDiagRead gives up on a read unanswered for its expiry.
 func (l *Link) expireDiagRead(now time.Time) {
-	if r := l.diag.read; r != nil && now.Sub(r.at) >= r.expiry {
-		l.log.Warn("diagnose read unanswered; reading again allowed", "after", r.expiry)
-		l.diag.read = nil
+	r := l.diag.read
+	if r == nil || now.Sub(r.at) < r.expiry {
+		return
 	}
+	l.diag.read = nil
+	if l.isStockJobPlaying() {
+		payload, _ := l.cache.Last()
+		l.log.Info(diagExpiredPlayingMessage, "after", r.expiry, "status", proto.StatusProgress(payload))
+		return
+	}
+	l.log.Warn(diagExpiredMessage, "after", r.expiry)
+}
+
+// isStockJobPlaying reports whether stock firmware plays a job, by the last
+// status. Its A2 diagnose then lands in a console busy cutting: every status
+// loss on hardware came 40-100 ms after an A2 write during a cut, so the
+// gateway reads only when a client asks (docs/design.md "Switch state
+// (diagnose)").
+func (l *Link) isStockJobPlaying() bool {
+	return l.firmware == proto.FirmwareStock && l.diag.isPlaying
 }
 
 // isStarRead reports whether reads are the A1 byte `*`, written through the

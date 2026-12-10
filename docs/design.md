@@ -724,8 +724,21 @@ others. The gateway keeps one copy and shares it.
     not, tool number, `L:` fields, vacuum/ext-out mode flags. A triggered read waits 150 ms after the trigger.
   - Slow refresh: every 10 s while at least one client is connected and no session runs.
   - While the last 81 frame shows a job playing (`P:` present on stock 1.0.8; its 4th
-    value `1` on Community Firmware, see "Community Firmware support") only the slow
-    refresh and client requests read.
+    value `1` on Community Firmware, see "Community Firmware support") triggers do not
+    read. On Community Firmware the slow refresh and client requests read. On stock only
+    client requests read (a client asking after its own switch change still gets a fresh
+    frame) and the slow refresh is paused until the job ends: on hardware every status
+    loss while cutting came 40-100 ms after an A2 write, and the 17-byte `diagnose` frame
+    exceeds the firmware's 16-byte receive FIFO (that this is what the busy firmware drops
+    is inferred). A stock read that expires while a job plays is logged at Info with the
+    last 81's `P:` field instead of Warn, and nothing re-issues it: the next client request
+    reads again, or the triggered read 150 ms after the first 81 that shows the job over
+    (its state name changes). This rule is stock-only and tested only against the fake
+    firmware.
+  - Join: a client that connects gets the cached 82, if any, without a read. The patched
+    app sends its first `diagnose` only after its config load, which waits for `Idle`, so
+    a client joining mid-job would otherwise see no switch state until the job ends on
+    stock, or until the next slow refresh on Community Firmware.
   - Push: after each read, a client whose last received 82 differs from the new one in any
     field except `RSSI` gets the new frame unsolicited. Stock Community Controller logs
     unsolicited diagnose lines instead of parsing them, so the flag is meant for the

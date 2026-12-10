@@ -229,8 +229,10 @@ type harness struct {
 	oobWaits []time.Duration
 	// warnings holds the message of every Warn or Error record, in order.
 	warnings []string
-	// messages holds the message of every Info or higher record, in order.
-	messages []string
+	// messages holds the message of every Info or higher record, in order;
+	// messageAttrs its attributes as key=value text.
+	messages     []string
+	messageAttrs []string
 }
 
 // originRecord is one origin log record: the frame kind and either the
@@ -248,8 +250,14 @@ func (w *waitLog) Enabled(context.Context, slog.Level) bool { return true }
 
 func (w *waitLog) Handle(_ context.Context, r slog.Record) error {
 	if r.Level >= slog.LevelInfo {
+		var attrs []string
+		r.Attrs(func(a slog.Attr) bool {
+			attrs = append(attrs, a.String())
+			return true
+		})
 		w.h.mu.Lock()
 		w.h.messages = append(w.h.messages, r.Message)
+		w.h.messageAttrs = append(w.h.messageAttrs, strings.Join(attrs, " "))
 		w.h.mu.Unlock()
 	}
 	if r.Level >= slog.LevelWarn {
@@ -431,6 +439,20 @@ func (h *harness) logCount(message string) int {
 		}
 	}
 	return n
+}
+
+// logAttrs returns the attributes of each Info or higher record with
+// message, as key=value text.
+func (h *harness) logAttrs(message string) []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var attrs []string
+	for i, m := range h.messages {
+		if m == message {
+			attrs = append(attrs, h.messageAttrs[i])
+		}
+	}
+	return attrs
 }
 
 func (h *harness) droppedInbound() int {

@@ -169,6 +169,18 @@ func StatusPlaying(payload []byte) bool {
 	return false
 }
 
+// StatusProgress returns an 81 payload's P: field as received, or "" if it
+// has none.
+func StatusProgress(payload []byte) string {
+	_, fields := statusFields(payload)
+	for _, f := range fields {
+		if strings.HasPrefix(f, "P:") {
+			return f
+		}
+	}
+	return ""
+}
+
 // Firmware is the machine firmware as told from its status replies.
 type Firmware int
 

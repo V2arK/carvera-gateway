@@ -206,3 +206,11 @@ fail, and every measured time).
     wait ends before the machine listens again (its SD card took more than 0.2 s to close
     and delete the file); report D, since the wait should then end only on that text (at
     most 3.2 s).
+17. Switch state during a job is covered by the fake firmware only
+    (`TestStockDiagRefreshPausedWhileJobPlays`, `TestStockDiagRequestReadsWhileJobPlays`,
+    `TestStockDiagExpiryWhileJobPlaysNotReissued`,
+    `TestDiagJoinDuringJobGetsCachedFrameWithoutRead`). With `-sync-clients`, the gateway
+    writes no `diagnose` of its own while a stock job plays, only those that a client's
+    request causes; this applies to stock only. If you run a job with the flag on, record
+    in the trace whether any `gateway` `diagnose` was written between the job's first and
+    last `P:` status.

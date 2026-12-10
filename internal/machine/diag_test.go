@@ -108,6 +108,13 @@ func TestDiagSyncOffNoPushOrTriggeredRead(t *testing.T) {
 	if n := h.sink.count(anyDiag); n != 0 {
 		t.Fatalf("clients got %d unsolicited 82 frames, want 0", n)
 	}
+	// A client joining once a frame is cached does not get it either.
+	h.diagnose(1, 1)
+	h.link.Join(3)
+	time.Sleep(silence)
+	if n := h.sink.count(diagTo(3, "")); n != 0 {
+		t.Fatalf("joining client got %d cached 82 frames without -sync-clients, want 0", n)
+	}
 }
 
 func TestDiagConcurrentRequestsShareOneRead(t *testing.T) {
@@ -283,7 +290,7 @@ func TestDiagRefreshCatchesSpontaneousFanChange(t *testing.T) {
 	}
 }
 
-func TestDiagWhilePlayingOnlyRefreshAndRequestsRead(t *testing.T) {
+func TestDiagWhilePlayingOnlyRequestsRead(t *testing.T) {
 	h := newRealisticHarness(t, fakemachine.Options{}, syncClients)
 	h.m.SetPlaying(true)
 	h.waitFor(eventually, "playing status", func() bool {
@@ -291,7 +298,7 @@ func TestDiagWhilePlayingOnlyRefreshAndRequestsRead(t *testing.T) {
 		return ok && strings.Contains(string(p), "|P:")
 	})
 	h.link.Join(1)
-	h.waitFor(eventually, "first refresh push", func() bool { return h.sink.count(diagTo(1, "")) == 1 })
+	h.diagnose(1, 1)
 	mark := h.wire.len()
 	h.waitClosed(h.link.Submit(1, "M821"), eventually, "M821")
 	time.Sleep(time.Second)
@@ -304,6 +311,95 @@ func TestDiagWhilePlayingOnlyRefreshAndRequestsRead(t *testing.T) {
 	}
 	if n := h.sink.count(diagTo(1, "|L:1,")); n != 1 {
 		t.Fatal("request reply does not show the light on")
+	}
+}
+
+// Tests for stock diagnose reads during a job (docs/design.md "Switch state
+// (diagnose)").
+
+// stockJobRefreshWait spans several test refresh periods.
+const stockJobRefreshWait = 5 * testRefresh
+
+func TestStockDiagRefreshPausedWhileJobPlays(t *testing.T) {
+	h := newJobHarness(t, bothFirmwares[0], fakemachine.Options{}, syncClients, refreshEvery(testRefresh))
+	h.link.Join(1)
+	time.Sleep(stockJobRefreshWait)
+	if n := h.wire.count(isDiagWrite); n != 0 {
+		t.Fatalf("gateway wrote %d slow-refresh reads while a job plays, want 0", n)
+	}
+	h.m.StopJob()
+	h.waitState("Idle")
+	h.waitFor(eventually, "read after the job", func() bool { return h.wire.count(isDiagWrite) >= 1 })
+	h.waitFor(eventually, "push after the job", func() bool { return h.sink.count(diagTo(1, "")) == 1 })
+}
+
+func TestStockDiagRequestReadsWhileJobPlays(t *testing.T) {
+	h := newJobHarness(t, bothFirmwares[0], fakemachine.Options{}, syncClients, refreshEvery(testRefresh))
+	h.link.Join(1)
+	h.diagnose(1, 1)
+	if n := h.wire.count(isDiagWrite); n != 1 {
+		t.Fatalf("gateway wrote %d reads for a client request while a job plays, want 1", n)
+	}
+	time.Sleep(stockJobRefreshWait)
+	if n := h.wire.count(isDiagWrite); n != 1 {
+		t.Fatalf("gateway wrote %d reads after the request while a job plays, want only its 1", n)
+	}
+}
+
+func TestDiagJoinDuringJobGetsCachedFrameWithoutRead(t *testing.T) {
+	for _, fw := range bothFirmwares {
+		t.Run(fw.name, func(t *testing.T) {
+			h := newJobHarness(t, fw, fakemachine.Options{}, syncClients)
+			h.link.Join(1)
+			h.diagnose(1, 1)
+			isRead := func(f frame.Frame) bool { return isStarWrite(f) || isDiagWrite(f) }
+			mark := h.wire.len()
+			h.link.Join(2)
+			h.waitFor(designPushWithin, "cached frame for the joining client", func() bool { return h.sink.count(diagTo(2, "")) == 1 })
+			time.Sleep(silence)
+			if n := h.countWritten(mark, isRead); n != 0 {
+				t.Fatalf("gateway wrote %d diagnose reads for a client joining mid-job, want 0", n)
+			}
+		})
+	}
+}
+
+func TestStockDiagExpiryWhileJobPlaysNotReissued(t *testing.T) {
+	// Past the request's wait, so no request is pending at the expiry.
+	const expiry = designRequestWait + 500*time.Millisecond
+	h := newJobHarness(t, bothFirmwares[0], fakemachine.Options{}, syncClients, refreshEvery(testRefresh),
+		func(c *Config) { c.DiagReadExpiry = expiry })
+	h.link.Join(1)
+	h.m.DropNext(isDiagWrite, 1)
+	h.link.Diagnose(1)
+	h.waitFor(eventually, "lost read written", func() bool { return h.wire.count(isDiagWrite) == 1 })
+	h.waitFor(eventually, "expiry logged", func() bool { return h.logCount(diagExpiredPlayingMessage) == 1 })
+	if n := h.warningCount(diagExpiredMessage); n != 0 {
+		t.Fatalf("got %d expiry warnings while a job plays, want 0", n)
+	}
+	if attrs := h.logAttrs(diagExpiredPlayingMessage); !strings.Contains(attrs[0], "status=P:") {
+		t.Fatalf("expiry log %q does not carry the P: field", attrs[0])
+	}
+	time.Sleep(stockJobRefreshWait)
+	if n := h.wire.count(isDiagWrite); n != 1 {
+		t.Fatalf("gateway wrote %d reads after the expiry with no request, want 0", n-1)
+	}
+	// The next client request reads again.
+	h.diagnose(2, 1)
+	if n := h.wire.count(isDiagWrite); n != 2 {
+		t.Fatalf("gateway wrote %d reads after a request following the expiry, want 2", n)
+	}
+}
+
+func TestStockDiagExpiryWhenIdleStillWarns(t *testing.T) {
+	const expiry = time.Second
+	h := newHarness(t, fakemachine.Options{}, func(c *Config) { c.DiagReadExpiry = expiry })
+	h.waitKind(proto.FirmwareStock)
+	h.m.DropNext(isDiagWrite, 1)
+	h.link.Diagnose(1)
+	h.waitFor(eventually, "expiry warning", func() bool { return h.warningCount(diagExpiredMessage) == 1 })
+	if n := h.logCount(diagExpiredPlayingMessage); n != 0 {
+		t.Fatalf("got %d in-job expiry logs with no job, want 0", n)
 	}
 }
 
@@ -507,6 +603,19 @@ func TestCFWDiagnoseDuringJob(t *testing.T) {
 	}
 	if f := h.m.Freezes(); len(f) != 0 {
 		t.Fatalf("freezes %+v, want none", f)
+	}
+}
+
+func TestCFWLostStarDuringJobStillWarns(t *testing.T) {
+	h := newJobHarness(t, bothFirmwares[1], fakemachine.Options{})
+	h.m.DropNext(isStarWrite, 1)
+	h.link.Diagnose(1)
+	h.waitFor(eventually, "second `*`", func() bool { return h.wire.count(isStarWrite) == 2 })
+	if n := h.warningCount(diagExpiredMessage); n != 1 {
+		t.Fatalf("got %d expiry warnings for a `*` lost during a job, want 1", n)
+	}
+	if n := h.logCount(diagExpiredPlayingMessage); n != 0 {
+		t.Fatalf("got %d stock in-job expiry logs on Community Firmware, want 0", n)
 	}
 }
 
