@@ -94,6 +94,11 @@ type Config struct {
 	// reply text before it is written again; on hardware the reply comes
 	// about 2 s after the line while the machine moves.
 	PriorityResend time.Duration
+	// AbortDrainMax ends a taken abort's drain on Community Firmware, and
+	// while the kind is unknown, when neither its text nor a halt came this
+	// long after the later of the abort being taken and the last status
+	// showing Wait: the 3 s spindle-off dwell after it, plus margin.
+	AbortDrainMax time.Duration
 	// ShortLimit bounds a transaction whose command returns promptly
 	// (proto.ShortLimit rules) while no job is playing.
 	ShortLimit time.Duration
@@ -170,6 +175,7 @@ func DefaultConfig() Config {
 		OutOfBandWaitMax:   100 * time.Millisecond,
 		AfterSessionGap:    50 * time.Millisecond,
 		PriorityResend:     2500 * time.Millisecond,
+		AbortDrainMax:      8 * time.Second,
 		DiagRefresh:        10 * time.Second,
 		DiagReadExpiry:     time.Minute,
 		StarReadExpiry:     time.Second,

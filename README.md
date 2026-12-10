@@ -141,9 +141,9 @@ but it cannot see them all. What this means in practice:
 - A halt held back this way for more than 30 s is logged as `halt not confirmed; giving
   up`, but it still acts when the step ends.
 - `abort` during a job: the machine first finishes its queued moves (state `Wait`, an
-  estimated 12 s on hardware), and the gateway logs `abort accepted`. Pressing abort
-  again is not sent again; the controller is told `abort already in progress: the
-  machine finishes its queued moves; halt stops at once`. Halt still stops at once. A
+  estimated 12 s on hardware; Community Firmware 2.3.0c flushes them instead), and the
+  gateway logs `abort accepted`. Pressing abort again is not sent again; the controller
+  is told `abort already in progress; halt stops at once`. Halt still stops at once. A
   suspend or resume pressed while an abort is under way is refused the same way.
 - A priority line (abort, suspend, resume) that has to wait gets an immediate reply
   `<word> queued until ...; halt stops at once`, so the button does not look dead. While

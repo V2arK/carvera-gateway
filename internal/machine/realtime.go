@@ -73,15 +73,21 @@ type priorityLine struct {
 	firstSeq, lastSeq uint64
 	lastAt            time.Time
 	// stateBefore is the cached state at the first write; a Wait that was
-	// already there says nothing about an abort.
-	stateBefore string
+	// already there says nothing about an abort. isPlayingBefore is whether
+	// the last status then showed a job playing: only then does is_playing
+	// 0 afterwards show the abort was taken.
+	stateBefore     string
+	isPlayingBefore bool
 	// replacedSuspend marks an abort that replaced a pending suspend or came
 	// within PriorityResend of a suspend write: a Wait may be that
 	// suspend's drain.
 	replacedSuspend bool
-	// isDraining marks an abort the firmware took up (Wait), still waiting
-	// for its queued moves.
+	// isDraining marks an abort the firmware took up, not yet finished:
+	// it waits for its queued moves (Wait) or runs its spindle-off dwell.
+	// drainFrom is the later of when it was taken and the last status
+	// showing Wait, from which AbortDrainMax counts.
 	isDraining bool
+	drainFrom  time.Time
 	// isQueued is set while a write waits for the gate, so a second proof
 	// does not queue another.
 	isQueued bool
@@ -363,12 +369,17 @@ const (
 	resumeWord  = "resume"
 	waitState   = "Wait"
 	pauseState  = "Pause"
-	// abortAcceptedMessage logs an abort the firmware took up: it set Wait
-	// and prints nothing until every queued move has run
-	// (FW/modules/utils/player/Player.cpp:504-556, FW/modules/robot/Conveyor.cpp:130-149,
-	// 22/modules/utils/player/Player.cpp:734-806; on hardware about 12 s,
-	// measured from the serial trace).
-	abortAcceptedMessage        = "abort accepted; firmware is finishing queued moves"
+	// abortAcceptedMessage logs an abort the firmware took up. It prints
+	// nothing until it finished: stock and 2.2.0c first wait in Wait for
+	// every queued move (FW/modules/utils/player/Player.cpp:504-556,
+	// FW/modules/robot/Conveyor.cpp:130-149, 22/modules/utils/player/Player.cpp:734-806;
+	// on hardware about 12 s, measured from the serial trace), 2.3.0c
+	// flushes them without Wait (cfw23/Player.cpp:962-966,1116-1130); on
+	// Community Firmware the M5 dwell follows (cfw23/Player.cpp:968-993).
+	abortAcceptedMessage = "abort accepted; holding lines until it finishes"
+	// abortDrainEndedMessage logs a drain AbortDrainMax ended: the text
+	// never came, so the hold no longer covers anything known.
+	abortDrainEndedMessage      = "abort drain ended without its text"
 	priorityNotConfirmedMessage = "priority line not confirmed"
 	heldPriorityDroppedMessage  = "held priority line dropped: its hold did not end"
 	priorityHaltStopsText       = "; halt stops at once\n"
@@ -546,8 +557,10 @@ func (l *Link) tellPrioritySender(p *priorityLine, text string) {
 	}
 }
 
+// inProgressText says nothing of how the firmware finishes the line: 2.2.0c
+// waits for its queued moves, 2.3.0c flushes them.
 func inProgressText(word string) string {
-	return word + " already in progress: the machine finishes its queued moves" + priorityHaltStopsText
+	return word + " already in progress" + priorityHaltStopsText
 }
 
 func notSentHaltedText(word string) string {
@@ -617,6 +630,8 @@ func (l *Link) queuePriority(p *priorityLine) {
 			if p.writes == 1 {
 				p.firstSeq = l.wseq
 				p.stateBefore = l.cache.State()
+				last, _ := l.cache.Last()
+				p.isPlayingBefore = proto.StatusPlaying(last)
 				if p.word == abortWord && !l.lastSuspendWrite.IsZero() && now.Sub(l.lastSuspendWrite) < l.cfg.PriorityResend {
 					p.replacedSuspend = true
 				}
@@ -679,18 +694,16 @@ func (l *Link) resendPriority(p *priorityLine) {
 // proof, and after a status loss only one to a `?` at or after proofFloor:
 // the firmware may still be answering the expired `?`.
 //
-// An abort is accepted by Wait: it sets Wait and prints only after the
-// queued moves have run (FW/modules/utils/player/Player.cpp:504-556,
-// 22/modules/utils/player/Player.cpp:734-806) — unless Wait was there before
-// it or may be a suspend's drain (22/modules/utils/player/Player.cpp:1311-1335).
+// An abort is taken (abortTakenBy) once a status shows it; it then drains
+// (noteDrainStatus) and is never re-sent.
 //
 // On Community Firmware, and while the kind is unknown, an unconfirmed line
 // is re-sent only on proof showing a state other than Wait: that `?` was
 // decoded only after the line was taken up or lost, and every priority
-// handler prints, or sets Wait, before it waits
-// (22/modules/utils/player/Player.cpp:734-775,1311-1323,1369-1376). While the
-// kind is unknown a status proves nothing on stock, so the stock wait
-// applies too.
+// handler prints, sets Wait or clears is_playing before it waits
+// (22/modules/utils/player/Player.cpp:734-775,1311-1323,1369-1376,
+// cfw23/Player.cpp:1116-1130). While the kind is unknown a status proves
+// nothing on stock, so the stock wait applies too.
 func (l *Link) notePriorityStatus(answered *pollRecord, now time.Time) {
 	p := l.pendingPriority
 	if p == nil || answered == nil || p.writes == 0 || answered.seq < l.proofFloor {
@@ -699,18 +712,11 @@ func (l *Link) notePriorityStatus(answered *pollRecord, now time.Time) {
 	state := l.cache.State()
 	isProof := answered.seq > p.lastSeq
 	if p.isDraining {
-		if isProof && state != waitState {
-			l.log.Info("abort finished: the machine left Wait", "state", state)
-			l.pendingPriority = nil
-			l.diagTrigger("abort finished")
-		}
+		l.noteDrainStatus(p, state, isProof, now)
 		return
 	}
-	if p.word == abortWord && answered.seq > p.firstSeq && state == waitState &&
-		p.stateBefore != waitState && p.stateBefore != pauseState && !p.replacedSuspend {
-		p.isDraining = true
-		l.log.Info(abortAcceptedMessage, "client", p.origin.Client)
-		l.diagTrigger("abort accepted")
+	if by := l.abortTakenBy(p, answered, state); by != "" {
+		l.takeAbort(p, by, now)
 		return
 	}
 	if !isProof || state == waitState || p.isQueued || l.firmware == proto.FirmwareStock || l.isBlockingLineInFlight() {
@@ -722,12 +728,86 @@ func (l *Link) notePriorityStatus(answered *pollRecord, now time.Time) {
 	l.resendPriority(p)
 }
 
+// abortTakenBy names the status that shows p, an abort, taken up by the
+// firmware, or returns "". The status must answer a `?` written after the
+// abort. Wait counts unless it was there before the abort or may be a
+// suspend's drain (22/modules/utils/player/Player.cpp:1311-1335). On
+// Community Firmware is_playing going from 1 to 0 counts too: both 2.2.0c
+// and 2.3.0c clear it inside the abort handler
+// (22/modules/utils/player/Player.cpp:744-756, cfw23/Player.cpp:1116-1124),
+// and 2.3.0c never sets Wait for it. Stock drops P: instead, only after
+// the drain.
+func (l *Link) abortTakenBy(p *priorityLine, answered *pollRecord, state string) string {
+	if p.word != abortWord || answered.seq <= p.firstSeq {
+		return ""
+	}
+	if state == waitState && p.stateBefore != waitState && p.stateBefore != pauseState && !p.replacedSuspend {
+		return waitState
+	}
+	if l.firmware == proto.FirmwareStock || !p.isPlayingBefore {
+		return ""
+	}
+	if last, _ := l.cache.Last(); proto.StatusPlaying(last) {
+		return ""
+	}
+	return "job stopped playing"
+}
+
+// takeAbort starts p's drain: no client line, priority line or grant is
+// written until it ends (isDrainHeld), and p is not re-sent.
+func (l *Link) takeAbort(p *priorityLine, by string, now time.Time) {
+	p.isDraining = true
+	p.drainFrom = now
+	l.log.Info(abortAcceptedMessage, "client", p.origin.Client, "by", by)
+	l.diagTrigger("abort accepted")
+}
+
+// noteDrainStatus applies a status to a draining abort. On stock the drain
+// ends once proof shows the machine left Wait: stock holds no lines for it.
+// On Community Firmware, and while the kind is unknown, leaving Wait is not
+// the end: the abort's M5 then dwells with the main loop blocked
+// (22/modules/utils/player/Player.cpp:785-803, cfw23/Player.cpp:968-993),
+// so the drain ends on the abort's text, a confirmed halt or
+// expireAbortDrain, and a status showing Wait restarts that bound.
+func (l *Link) noteDrainStatus(p *priorityLine, state string, isProof bool, now time.Time) {
+	switch {
+	case l.firmware == proto.FirmwareStock:
+		if isProof && state != waitState {
+			l.log.Info("abort finished: the machine left Wait", "state", state)
+			l.pendingPriority = nil
+			l.diagTrigger("abort finished")
+		}
+	case state == waitState:
+		p.drainFrom = now
+	}
+}
+
+// expireAbortDrain ends a draining abort on Community Firmware, or while
+// the kind is unknown, AbortDrainMax after its drainFrom.
+func (l *Link) expireAbortDrain(now time.Time) {
+	p := l.pendingPriority
+	if p == nil || !p.isDraining || l.firmware == proto.FirmwareStock || now.Before(p.drainFrom.Add(l.cfg.AbortDrainMax)) {
+		return
+	}
+	l.log.Warn(abortDrainEndedMessage, "after", l.cfg.AbortDrainMax, "client", p.origin.Client)
+	l.pendingPriority = nil
+	l.diagTrigger("abort drain ended")
+}
+
 // confirmPriority ends the pending priority line that payload confirms;
-// `Aborted …` also ends a draining abort. Routing needs nothing extra:
-// every confirmation is broadcast-class text.
+// `Aborted …` also ends a draining abort. `Abort already pending` confirms
+// only a repeated write: the firmware took one of p's writes and still
+// finishes it, so p drains. Routing needs nothing extra: every
+// confirmation is broadcast-class text.
 func (l *Link) confirmPriority(payload []byte) {
 	p := l.pendingPriority
 	if p == nil || !proto.PriorityConfirmed(p.text, payload) {
+		return
+	}
+	if proto.IsAbortPending(payload) {
+		if !p.isDraining {
+			l.takeAbort(p, "Abort already pending", time.Now())
+		}
 		return
 	}
 	l.pendingPriority = nil

@@ -623,3 +623,68 @@ func TestFakeCFWDecompressKeepsFirstFIFOBytes(t *testing.T) {
 		}
 	}
 }
+
+func TestFakeCFW23AbortStopsWithoutWait(t *testing.T) {
+	const (
+		stop  = 200 * time.Millisecond
+		dwell = 400 * time.Millisecond
+	)
+	m, h := newMachine(t, Options{Firmware: Community230, AbortDrain: stop, AbortDwell: dwell})
+	m.StartJob("/sd/gcodes/a.nc")
+	start := time.Now()
+	h.cmd("abort")
+	s := h.status()
+	if p := progress(s); len(p) != 5 || p[3] != "0" || strings.HasPrefix(s, "<Wait") {
+		t.Fatalf("status after the abort = %q, want is_playing 0 and no Wait", s)
+	}
+	h.cmd("abort")
+	h.expect(frame.TypeText, "Abort already pending\r\n")
+	// The M5 dwell blocks the main loop: a line decoded then is held.
+	time.Sleep(time.Until(start.Add(stop + dwell/2)))
+	h.cmd("version")
+	h.expect(frame.TypeText, abortedText)
+	if el := time.Since(start); el < stop+dwell-quickReply {
+		t.Fatalf("abort text after %v, want after the %v stop and the %v dwell", el, stop, dwell)
+	}
+	h.expect(frame.TypeText, "version = 2.3.0c\n")
+	if f := m.Freezes(); len(f) != 1 || f[0].Cause != "version" {
+		t.Fatalf("freezes %+v, want version held by the dwell", f)
+	}
+	h.cmd("abort")
+	h.expect(frame.TypeText, "Not currently playing\r\n")
+	if st := m.State(); st != "Idle" {
+		t.Fatalf("state after the abort = %q, want Idle", st)
+	}
+}
+
+func TestFakeCFW23HaltEndsAbortDwell(t *testing.T) {
+	m, h := newMachine(t, Options{Firmware: Community230, AbortDwell: time.Hour})
+	m.StartJob("/sd/gcodes/a.nc")
+	h.cmd("abort")
+	h.expectSilence()
+	h.rt(0x18)
+	h.expect(frame.TypeText, "ERROR: Abort during cycle\r\n")
+	h.expect(frame.TypeText, abortedText)
+	h.expectSilence()
+	if s := m.State(); s != "Alarm" {
+		t.Fatalf("state after the halted dwell = %q, want Alarm", s)
+	}
+}
+
+func TestFakeCFW22AbortDwellsAfterWait(t *testing.T) {
+	const (
+		drain = 200 * time.Millisecond
+		dwell = 400 * time.Millisecond
+	)
+	m, h := newMachine(t, Options{Firmware: Community220, AbortDrain: drain, AbortDwell: dwell})
+	m.StartJob("/sd/gcodes/a.nc")
+	start := time.Now()
+	h.cmd("abort")
+	waitState(t, m, "Wait", quickReply)
+	waitState(t, m, "Idle", drain+quickReply)
+	h.expectSilence()
+	h.expect(frame.TypeText, abortedText)
+	if el := time.Since(start); el < drain+dwell-quickReply {
+		t.Fatalf("abort text after %v, want after the %v drain and the %v dwell", el, drain, dwell)
+	}
+}

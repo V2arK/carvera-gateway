@@ -135,6 +135,7 @@ func (l *Link) writeNext(now time.Time) bool {
 	l.expireDiagRead(now)
 	l.dropStaleOOB()
 	l.expireHeldPriority(now)
+	l.expireAbortDrain(now)
 	l.releaseHeldPriority()
 	l.replayRealtime(now)
 	// A `*` read is out of band: it waits for no line, line hold or
@@ -301,10 +302,15 @@ func (l *Link) waitReason(now time.Time, isGrant bool) string {
 // A suspend prints its reply before it sets Wait (Player.cpp:1321-1323), so
 // until a status answers a `?` written after the last abort or suspend, the
 // drain it may have started is held too; on Community Firmware that `?` is
-// decoded only after the line was taken up.
+// decoded only after the line was taken up. A taken abort is held until it
+// ends (noteDrainStatus), Wait or not: 2.3.0c never shows Wait for it, and
+// its M5 dwell blocks the main loop after Wait on both releases.
 func (l *Link) isDrainHeld(now time.Time) bool {
 	if l.firmware == proto.FirmwareStock {
 		return false
+	}
+	if p := l.pendingPriority; p != nil && p.isDraining {
+		return true
 	}
 	if l.lastStatusSeq < l.drainSeq {
 		return true
@@ -479,6 +485,9 @@ func (l *Link) armGate(now time.Time) {
 		}
 		if h := l.heldPriority; h != nil {
 			consider(h.heldAt.Add(heldPriorityLimit(h, l.cfg)))
+		}
+		if p := l.pendingPriority; p != nil && p.isDraining && l.firmware != proto.FirmwareStock {
+			consider(p.drainFrom.Add(l.cfg.AbortDrainMax))
 		}
 	}
 	if next.IsZero() {

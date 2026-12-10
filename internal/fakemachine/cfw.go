@@ -89,6 +89,7 @@ const (
 	stepHold
 	stepFeed
 	stepAbortDrain
+	stepAbortDwell
 	stepSuspendDrain
 	stepJog
 )
@@ -120,7 +121,17 @@ type cfwRun struct {
 	isStopRequest  bool
 	stopRequestAt  time.Time
 	isInternalStop bool
+	// isAbortPending is 2.3.0c's aborted flag, set from an abort until its
+	// text (cfw23/Player.cpp:962-966,988); abortGen tells the stop timer
+	// of the current abort from older ones, and isAbortStopDue marks a
+	// stop that ended while a step blocked the main loop.
+	isAbortPending bool
+	abortGen       int
+	isAbortStopDue bool
 }
+
+// abortedText is what an abort prints once it finished.
+const abortedText = "Aborted playing or paused file. \r\n"
 
 func versionOf(opts Options, fw Firmware) string {
 	if opts.Version != "" {
@@ -278,6 +289,13 @@ func (m *Machine) afterStep() {
 	if m.step != nil {
 		return
 	}
+	if m.isAbortStopDue {
+		m.isAbortStopDue = false
+		m.abortDwell()
+		if m.step != nil {
+			return
+		}
+	}
 	m.runDeferred()
 	m.release()
 	if m.step == nil {
@@ -344,6 +362,11 @@ func (m *Machine) haltSteps() {
 			m.stopStep()
 			m.leaveWait()
 			m.reply(0, frame.Text("Aborted by halt\n"))
+		case stepAbortDwell:
+			// The dwell returns on a halt and the abort goes on to its
+			// text (22/.../Player.cpp:785-806, cfw23/Player.cpp:968-993).
+			m.stopStep()
+			m.finishAbort()
 		case stepSuspendDrain:
 			m.stopStep()
 			m.leaveWait()
@@ -468,6 +491,70 @@ func (m *Machine) runScripted(r Reply) {
 		return
 	}
 	m.startStep(stepScript, r.Delay, func() { m.reply(0, r.Frames...) })
+}
+
+// cfw23Abort follows cfw23/Player.cpp:1083-1130: an abort of a playing job
+// clears is_playing, flushes the motion queue and returns without Wait or
+// text. Once the queue is idle (AbortDrain) the main loop finishes it
+// (:968-993,1224-1230). A repeated abort until then prints
+// `Abort already pending`.
+func (m *Machine) cfw23Abort(state string) {
+	switch {
+	case m.isAbortPending:
+		m.reply(0, frame.Text("Abort already pending\r\n"))
+		return
+	case !m.jobActive(state):
+		m.reply(0, frame.Text("Not currently playing\r\n"))
+		return
+	}
+	m.buffered = nil
+	m.mu.Lock()
+	m.isPlaying = false
+	m.hasLastProgress = true
+	m.mu.Unlock()
+	m.isAbortPending = true
+	m.abortGen++
+	gen := m.abortGen
+	if m.opts.AbortDrain == 0 {
+		m.abortDwell()
+		return
+	}
+	time.AfterFunc(m.opts.AbortDrain, func() {
+		m.do(func() {
+			if m.abortGen != gen || !m.isAbortPending {
+				return
+			}
+			if m.step != nil {
+				m.isAbortStopDue = true
+				return
+			}
+			m.abortDwell()
+		})
+	})
+}
+
+// abortDwell runs the M5 of a finishing abort: with a spindle-off dwell
+// (AbortDwell) it blocks the main loop before the text
+// (22/.../Player.cpp:785-803, cfw23/Player.cpp:968-993; the dwell is
+// G4P<delay_off_s>, 3 s by default). A halted machine does not dwell.
+func (m *Machine) abortDwell() {
+	m.mu.Lock()
+	if m.state != "Alarm" {
+		m.state = "Idle"
+	}
+	isHalted := m.isHalted
+	m.mu.Unlock()
+	if m.opts.AbortDwell == 0 || isHalted {
+		m.finishAbort()
+		return
+	}
+	m.startStep(stepAbortDwell, m.opts.AbortDwell, m.finishAbort)
+}
+
+// finishAbort prints the abort's text, to every stream on 2.3.0c.
+func (m *Machine) finishAbort() {
+	m.isAbortPending = false
+	m.reply(0, frame.Text(abortedText))
 }
 
 // cfwSuspend follows 22/.../Player.cpp:1311-1335; its drain lasts AbortDrain.
@@ -677,6 +764,8 @@ func (m *Machine) Reflash(fw Firmware, silence time.Duration) {
 		m.stopStep()
 		m.held, m.backlog, m.buffered = nil, nil, nil
 		m.isStopRequest, m.isInternalStop = false, false
+		m.isAbortPending, m.isAbortStopDue = false, false
+		m.abortGen++
 		m.xfer, m.notice, m.deferred = nil, "", nil
 		m.retry.Stop()
 		m.noticeTimer.Stop()

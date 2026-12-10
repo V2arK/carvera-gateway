@@ -69,8 +69,14 @@ type Options struct {
 
 	// AbortDrain is how long an abort of a playing job waits in state Wait
 	// for the motion queue to empty before it prints its text; zero ends it
-	// at once.
+	// at once. Community230 has no Wait: it is how long the flushed motion
+	// queue takes to go idle, while the main loop runs and a repeated abort
+	// prints `Abort already pending`.
 	AbortDrain time.Duration
+	// AbortDwell (CFW) is the spindle-off dwell of the M5 an abort runs after
+	// its drain and before its text: it blocks the main loop, and a halt
+	// ends it.
+	AbortDwell time.Duration
 	// StatusDelay: no `?` is answered until this long after New or Replug.
 	StatusDelay time.Duration
 	// JogKeepAlive (CFW) ends a continuous jog this long after its last
@@ -724,8 +730,16 @@ func (m *Machine) setState(s string) {
 
 // abort models Player.cpp:504-556 (22/.../Player.cpp:734-806). With an
 // AbortDrain it waits in Wait for the queue to empty before its text; CFW
-// clears is_playing before that wait, stock only after it.
+// clears is_playing before that wait, stock only after it, and CFW then
+// runs the M5 dwell (abortDwell).
 func (m *Machine) abort(state string) {
+	m.mu.Lock()
+	fw := m.fw
+	m.mu.Unlock()
+	if fw == Community230 {
+		m.cfw23Abort(state)
+		return
+	}
 	if !m.jobActive(state) {
 		m.reply(0, frame.Text("Not currently playing\r\n"))
 		return
@@ -740,7 +754,11 @@ func (m *Machine) abort(state string) {
 	finish := func() {
 		m.setState("Idle")
 		m.SetPlaying(false)
-		m.reply(0, frame.Text("Aborted playing or paused file. \r\n"))
+		if fw.isCommunity() {
+			m.abortDwell()
+			return
+		}
+		m.reply(0, frame.Text(abortedText))
 	}
 	// A suspended job's queue is already empty, so the wait returns at once
 	// (FW/.../Player.cpp:515-519, 22/.../Player.cpp:770-774).

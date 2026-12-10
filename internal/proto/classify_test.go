@@ -93,6 +93,8 @@ func TestPriorityConfirmed(t *testing.T) {
 	}{
 		{"abort", "Not currently playing\r\n", true},
 		{"abort", "Aborted\n", true},
+		{"abort", "Abort already pending\r\n", true},
+		{"suspend", "Abort already pending\r\n", false},
 		{"suspend", "Already suspended!\n", true},
 		{"suspend", "Suspending , waiting for queue to empty...\n", true},
 		{"suspend", "Suspended, waiting\n", true},
@@ -107,6 +109,17 @@ func TestPriorityConfirmed(t *testing.T) {
 	for _, c := range cases {
 		if got := PriorityConfirmed(c.line, []byte(c.reply)); got != c.want {
 			t.Errorf("PriorityConfirmed(%q, %q) = %v", c.line, c.reply, got)
+		}
+	}
+}
+
+func TestIsAbortPending(t *testing.T) {
+	if !IsAbortPending([]byte("Abort already pending\r\n")) {
+		t.Error("IsAbortPending(the 2.3.0c text) = false")
+	}
+	for _, s := range []string{"Aborted playing or paused file. \r\n", "Not currently playing\r\n"} {
+		if IsAbortPending([]byte(s)) {
+			t.Errorf("IsAbortPending(%q) = true", s)
 		}
 	}
 }
@@ -131,7 +144,7 @@ func TestIsBroadcastText(t *testing.T) {
 		"ALARM: Hard limit X\n", "HALTED, M999 or $X to exit HALT state\r\n", "echo: hi\r\n",
 		"Done ATC\n", "[PRB:1.0,2.0,3.0:1]\n", "Suspending , waiting for queue to empty...\n",
 		"Playing file resumed\n", "Not currently playing\r\n", "Resuming\n", "Not suspended\n",
-		"Already suspended\n", "Can not suspend when not playing file!\n",
+		"Already suspended\n", "Can not suspend when not playing file!\n", "Abort already pending\r\n",
 	} {
 		if !IsBroadcastText([]byte(s)) {
 			t.Errorf("IsBroadcastText(%q) = false", s)

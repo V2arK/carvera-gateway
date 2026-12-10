@@ -195,33 +195,59 @@ support" says so and wins:
   "Community Firmware support" (rule 5). While a job moves, the firmware takes up a
   console line only between queued moves (on hardware `Suspending …` came about 2 s after
   the line; a 500 ms re-send only produced repeated `Already suspended!` /
-  `Not currently playing` replies). `abort` then prints nothing until every move already
-  in the motion queue has finished: it closes the file, sets state `Wait`, waits for the
-  queue to drain and only then prints `Aborted …` (`FW/modules/utils/player/Player.cpp:504-556`,
+  `Not currently playing` replies). `abort` then prints nothing until it has finished.
+  Stock 1.0.8 and CFW 2.2.0c close the file, set state `Wait`, wait for every move already
+  in the motion queue and only then print `Aborted …` (`FW/modules/utils/player/Player.cpp:504-556`,
   `22/modules/utils/player/Player.cpp:734-806`). On hardware (2026-11-20) the drain was
   estimated at about 12 s for a shallow queue of 3 s moves; a halt ended it after 11 s, so
-  the text itself was never seen. Long slow moves make it longer.
-  - **Abort acceptance.** An `abort` is also confirmed by a status in state `Wait` that
-    answers a `?` written after the abort's first write, unless the cached state just
-    before that write was `Wait` or `Pause`, or the abort replaced a pending `suspend` or
-    came less than 2.5 s after a `suspend` was written (in each of those cases the `Wait`
-    may be the suspend's drain). Acceptance stops the re-sends and is logged at Info (the
-    firmware is finishing queued moves), not as "not confirmed". The gateway never turns
-    an unconfirmed abort into a halt, which is the operator's decision.
-  - **Draining.** From acceptance until a status answering a later `?` leaves `Wait`, an
-    `Aborted …` text arrives, or a halt is confirmed, the abort stays pending as
-    "draining": no re-send, and transfer grants and the gateway's own A2 `diagnose` wait
-    as for any pending priority line (a B0 or A2 written now is useless on stock and
-    freezes halt on Community Firmware).
+  the text itself was never seen. Long slow moves make it longer. CFW 2.3.0c flushes the
+  queue instead: queued motion stops at once, with no `Wait` and no text when the abort is
+  taken (`cfw23/Player.cpp:962-966,1083-1130`). On both CFW releases the abort then runs
+  `M5`, whose spindle-off dwell (`G4P3` with the default `spindle.delay_s`) blocks the
+  main loop, and prints `Aborted playing or paused file.` after it, about 3 s after the
+  abort on 2.3.0c (`22/.../Player.cpp:785-803`, `cfw23/Player.cpp:968-993,1224-1230`). An
+  `abort` that 2.3.0c decodes while one is still finishing gets `Abort already pending`
+  (`cfw23/Player.cpp:1085-1087`).
+  - **Abort acceptance (taken).** An `abort` is also taken by a status that answers a `?`
+    written after the abort's first write and shows either:
+    - state `Wait`, unless the cached state just before that write was `Wait` or `Pause`,
+      or the abort replaced a pending `suspend` or came less than 2.5 s after a `suspend`
+      was written (in each of those cases the `Wait` may be the suspend's drain); or
+    - on Community Firmware and while the kind is unknown, `is_playing` `0` where the last
+      status before the write showed `1` ("a job is playing", rule 3 of "Community
+      Firmware support"): 2.2.0c and 2.3.0c both clear it inside the abort handler
+      (`22/.../Player.cpp:744-756`, `cfw23/Player.cpp:1116-1124`), and 2.3.0c never sets
+      `Wait` for an abort. Stock is unchanged: its `P:` disappears only after the drain.
+
+    An `Abort already pending` reply also means one of the abort's writes was taken.
+    Taking stops the re-sends and is logged at Info with what took it, not as "not
+    confirmed". The gateway never turns an unconfirmed abort into a halt, which is the
+    operator's decision.
+  - **Draining.** From taking, the abort stays pending as "draining": no re-send, and
+    transfer grants and the gateway's own A2 `diagnose` wait as for any pending priority
+    line (a B0 or A2 written now is useless on stock and freezes halt on Community
+    Firmware). On Community Firmware, and while the kind is unknown, the drain also holds
+    every client line and priority line (`drain hold` of "Community Firmware support"),
+    `Wait` or not, until one of:
+    - an `Aborted …` text;
+    - a confirmed halt;
+    - `AbortDrainMax` (a `Config` field, default 8 s: the 3 s dwell plus margin) after the
+      later of "abort taken" and the last status showing `Wait`; this end is logged at
+      Warn.
+
+    Leaving `Wait` does not end it there: on 2.2.0c the `M5` dwell follows the `Wait`, and
+    on 2.3.0c the whole drain is that dwell, so the drain's own hold covers it and no
+    second `abort` or client line is decoded while the main loop is blocked.
+    `Abort already pending` does not end the drain. On stock the drain ends as before:
+    also when a status answering a later `?` leaves `Wait`.
   - **Duplicates and a draining abort.** On both firmwares a client `abort` while an abort
     is pending (unconfirmed or draining), a client `suspend` while a suspend is pending,
     and any `suspend` or `resume` while an abort is pending, is not written and does not
     replace the pending record: on stock a repeat only prints `Not currently playing` /
     `Already suspended!` after the drain, the abort makes `suspend`/`resume` pointless,
     and on Community Firmware a second line would freeze halt for the rest of the drain.
-    The sender gets 90 `<word> already in progress: the machine finishes its queued moves;
-    halt stops at once\n` (`<word>` is the pending line's first word), and it is logged at
-    Info. (On 2026-11-20 one client sent five `abort` lines in 1.7 s.)
+    The sender gets 90 `<word> already in progress; halt stops at once\n` (`<word>` is the
+    pending line's first word), and it is logged at Info. (On 2026-11-20 one client sent five `abort` lines in 1.7 s.)
   - **One priority line at the firmware (Community Firmware, and while the kind is
     unknown).** While a written priority line is neither confirmed (its text, or `Wait`
     for an abort) nor dropped, a different one is not written: it is held (a newer one
@@ -250,7 +276,7 @@ support" says so and wins:
 
 | Line | Confirmed by 90 text starting with |
 |---|---|
-| `abort` | `Aborted`, `Not currently playing` (or a status `Wait`, rule above) |
+| `abort` | `Aborted`, `Not currently playing`, `Abort already pending` (2.3.0c; confirms only the repeated write: the abort is taken and keeps draining), or a status, rule above |
 | `suspend` | `Suspending`, `Suspended,`, `Already suspended`, `Can not suspend` |
 | `resume` | `Resuming`, `Playing file resumed`, `Not suspended` |
 
@@ -454,7 +480,8 @@ support" says so and wins:
 - Output inside a transaction goes to the requesting client only, except broadcast-class
   90 text (starts with `ALARM`, `ERROR`, `HALTED`, `echo:`, `Done ATC`, `Done printing`,
   `[PRB:`, `Aborted`, `Not currently playing`, `Suspend`, `Playing file resumed`,
-  `Job restarted`, `Resuming`, `Not suspended`, `Already suspended`, `Can not suspend`), which goes to all
+  `Job restarted`, `Resuming`, `Not suspended`, `Already suspended`, `Can not suspend`,
+  `Abort already pending`), which goes to all
   clients. The list covers every priority-line confirmation, so replies to re-sends are
   broadcast too.
 - Output outside any transaction is broadcast, except a stray 90 `ok\r\n`/`ok\n`, which is
@@ -868,7 +895,7 @@ What differs, and the rule for each:
 | 2 | Receive path: an interrupt fills a 1024-byte ring (`:119-136`); frames are decoded in the idle loop only while no A2/B0 is waiting (`:196-204`); an A2 or B0 sets the wait (`:386-392`), which only the main loop clears when it runs the line (`:259-270`). Blocking steps pump only the idle loop (`22/modules/robot/Conveyor.cpp:130-166`, `22/libs/utils.cpp:410-421`); the job player feeds one file line per main-loop pass and blocks while the queue is full, and runs `buffer`ed lines at `play` in the same way (`22/modules/utils/player/Player.cpp:881-898,1051`) | the gateway writes no A2 or B0 of its own (no marker, no `diagnose` A2, priority re-sends only on proof, rule 5); it holds client lines, B0 grants and priority lines where it knows a step is running (below); the 16-byte-FIFO write discipline ("Serial writes") is kept and helps here: a `?` that expires because A1 is frozen sets the status-loss hold, so the gateway does not stack lines behind a freeze |
 | 3 | Status 81: `P:played,pct,secs,is_playing,parsed` (`22/libs/Kernel.cpp:458-466`); `is_playing` is `1` while a file plays or is suspended and `0` otherwise. After a job ends or is aborted the field stays, with `is_playing` `0`, until the next `play` or a reboot (`22/.../Player.cpp:658,749,1073,1142-1185`); an abort sets `is_playing` `0` before it drains (`:744-771`). Stock 1.0.8 prints `P:lines,pct,secs` only while a file plays (`FW/modules/utils/player/Player.cpp:803-805`), the same condition as `is_playing` | "a job is playing": with 4 or more `P:` values, the 4th is `1`; with 3, `P:` present. One rule, used by "job may be active", the playing announcement, the diagnose triggers and the job reply limit. During a CFW abort drain the state `Wait` still keeps "job may be active" true |
 | 4 | The A1 byte `*` asks for diagnose out of band (`22/libs/MakeraControl.h:13-14`, `22/.../SerialConsole.cpp:234-240,376-383`); the 82 reply is built by `Kernel::get_diagnose_string` with the same fields in the same order as the console `diagnose` (`22/libs/Kernel.cpp:526-666` vs `22/modules/utils/simpleshell/SimpleShell.cpp:1170-1319`; equality inferred from the format strings, checked in the hardware gate). Stock 1.0.8 ignores `*` (`FW/modules/communication/SerialConsole.cpp:159-170`) | the gateway's reads (its own and for client requests) are A1 `*` on CFW, A2 `diagnose` on stock, none while the kind is unknown; all other diagnose rules are unchanged |
-| 5 | After a transfer ends without success (upload refused while not idle, upload error or cancel, download busy, download error including a host B5), the firmware drops every received byte for 1 s (`22/.../SerialConsole.cpp:124-126`; `22/.../Player.cpp:1654-1656,2024-2026,2152-2154,2441-2443`). On the upload and download error paths the closing text (`error_msg`, e.g. `Info: Download canceled by Controller!`) is printed right after the blackout ends (`:2024-2027,2441-2444`), and a cancelled upload first closes and deletes files on the SD card (`:2003-2023`); a download refused busy prints `error: Machine is busy.` before its blackout (`:2140-2154`); a refused upload prints nothing (`:1644-1656`). A B5 outside a transfer is ignored (`22/.../SerialConsole.cpp:376-393`). Stock declares the wait but never uses it. Frames can also be lost to a CRC mismatch (`22/libs/MakeraFrame.cpp:122-124`) or ring overflow (`22/.../SerialConsole.cpp:130-131`) | **input-blackout hold**: after a transfer session ends other than by a completed B4 exchange (either side's B5, the machine's refusal, a timeout, a cancel for halt or a priority line, a client leaving), A2 lines and B frames wait until a closing text arrives or until `InputBlackout` (a `Config` field, default 1200 ms) after the session ended or after the busy text, whichever comes first. A closing text is one of the texts the firmware prints after its blackout (`Info: Upload canceled by Controller!`, `Info: Upload canceled by remote!`, `Info: Download canceled by Controller!`, `Info: Machine receive file too many retry error!`, an `Error:` line that does not end in `retry...`; `22/.../Player.cpp:1733,1811,1823,1996,2024-2027,2441-2444`), or any 90 text arriving at least 900 ms after the session ended; mid-transfer retry texts (`Error: Wrong data len:…,retry...`, `:1901-1910`) and text printed from the idle loop during the blackout do not end it. The same hold follows the B5 written at each port open while the kind is unknown, and starts at the error text of an `.lz` upload whose decompression fails after the machine's B4 (`decompress!`, `Error: failed to create file [`, `Error: decompress file error,`, `Error: decompress file sum check error.`; `22/.../Player.cpp:1505-1521,1564-1569,1585-1595,2048-2055`), which then enters the upload error path's blackout, and still applies after the failure text that ends it; a bad block or bad decompress size after the first progress text reprints the last `#Info: decompart = N` instead (`:1527-1539,1556-1559`), and the decompress state ("Files", upload step 5) refuses lines through that blackout until the failure text. A1 bytes are never held, nor is the halt loop's B5: 0x18 is written at once and the halt loop keeps re-sending it (and its B5 each second) until a halt is confirmed, so a 0x18 dropped in the blackout acts on the first re-send after it. `!`, `~` and 0x19 (no re-send loop) are written at once and written again when the hold ends, in the order first written; a `!` or `~` superseded by a later `!`/`~` is not re-written, and 0x19 is re-written only under the forwarding rule of "Realtime and priority". A `?` or `*` dropped in the blackout expires as usual (the status loss resets the kind, conservative; Known limitations). Priority lines: written once; re-sent (at most 3 writes) only on **status proof**: an 81 that answers a `?` written after the line's last write (matched by the link's write sequence), when neither the confirmation text nor, for `abort`, a `Wait` came and the state is not `Wait`; after a status loss (an expired `?`) no reply counts until a `?` written after the first reply that follows the loss is answered, because the firmware may be answering the expired `?`. On CFW that `?` is decoded only after the line was taken up or lost, and every priority handler prints, or sets `Wait`, before it waits (`22/.../Player.cpp:734-775,1311-1323,1369-1376`). No re-send on a timer. While the kind is unknown a re-send needs the status proof **and** 2.5 s since the last write (on stock a status proves nothing about a line) |
+| 5 | After a transfer ends without success (upload refused while not idle, upload error or cancel, download busy, download error including a host B5), the firmware drops every received byte for 1 s (`22/.../SerialConsole.cpp:124-126`; `22/.../Player.cpp:1654-1656,2024-2026,2152-2154,2441-2443`). On the upload and download error paths the closing text (`error_msg`, e.g. `Info: Download canceled by Controller!`) is printed right after the blackout ends (`:2024-2027,2441-2444`), and a cancelled upload first closes and deletes files on the SD card (`:2003-2023`); a download refused busy prints `error: Machine is busy.` before its blackout (`:2140-2154`); a refused upload prints nothing (`:1644-1656`). A B5 outside a transfer is ignored (`22/.../SerialConsole.cpp:376-393`). Stock declares the wait but never uses it. Frames can also be lost to a CRC mismatch (`22/libs/MakeraFrame.cpp:122-124`) or ring overflow (`22/.../SerialConsole.cpp:130-131`) | **input-blackout hold**: after a transfer session ends other than by a completed B4 exchange (either side's B5, the machine's refusal, a timeout, a cancel for halt or a priority line, a client leaving), A2 lines and B frames wait until a closing text arrives or until `InputBlackout` (a `Config` field, default 1200 ms) after the session ended or after the busy text, whichever comes first. A closing text is one of the texts the firmware prints after its blackout (`Info: Upload canceled by Controller!`, `Info: Upload canceled by remote!`, `Info: Download canceled by Controller!`, `Info: Machine receive file too many retry error!`, an `Error:` line that does not end in `retry...`; `22/.../Player.cpp:1733,1811,1823,1996,2024-2027,2441-2444`), or any 90 text arriving at least 900 ms after the session ended; mid-transfer retry texts (`Error: Wrong data len:…,retry...`, `:1901-1910`) and text printed from the idle loop during the blackout do not end it. The same hold follows the B5 written at each port open while the kind is unknown, and starts at the error text of an `.lz` upload whose decompression fails after the machine's B4 (`decompress!`, `Error: failed to create file [`, `Error: decompress file error,`, `Error: decompress file sum check error.`; `22/.../Player.cpp:1505-1521,1564-1569,1585-1595,2048-2055`), which then enters the upload error path's blackout, and still applies after the failure text that ends it; a bad block or bad decompress size after the first progress text reprints the last `#Info: decompart = N` instead (`:1527-1539,1556-1559`), and the decompress state ("Files", upload step 5) refuses lines through that blackout until the failure text. A1 bytes are never held, nor is the halt loop's B5: 0x18 is written at once and the halt loop keeps re-sending it (and its B5 each second) until a halt is confirmed, so a 0x18 dropped in the blackout acts on the first re-send after it. `!`, `~` and 0x19 (no re-send loop) are written at once and written again when the hold ends, in the order first written; a `!` or `~` superseded by a later `!`/`~` is not re-written, and 0x19 is re-written only under the forwarding rule of "Realtime and priority". A `?` or `*` dropped in the blackout expires as usual (the status loss resets the kind, conservative; Known limitations). Priority lines: written once; re-sent (at most 3 writes) only on **status proof**: an 81 that answers a `?` written after the line's last write (matched by the link's write sequence), when neither the confirmation text nor, for `abort`, a status that took it ("Realtime and priority") came and the state is not `Wait`; after a status loss (an expired `?`) no reply counts until a `?` written after the first reply that follows the loss is answered, because the firmware may be answering the expired `?`. On CFW that `?` is decoded only after the line was taken up or lost, and every priority handler prints, sets `Wait` or clears `is_playing` before it waits (`22/.../Player.cpp:734-775,1311-1323,1369-1376`, `cfw23/Player.cpp:1116-1130`). No re-send on a timer. While the kind is unknown a re-send needs the status proof **and** 2.5 s since the last write (on stock a status proves nothing about a line) |
 | 6 | Halt prints `ERROR: Abort during cycle` (`22/.../SerialConsole.cpp:243-249`); `ALARM: Abort during cycle` is gone | both texts confirm a halt |
 | 7 | Continuous jog `$J -c` (Community Controller only offers it on CFW, `CC/Controller.py:1791-1794`), stopped by 0x19 or by 400 ms without keepalive 0x1A, ends with `^Y`; a line that comes more than 500 ms after a 0x19 jogs anyway (`22/.../SimpleShell.cpp:2797-2806,2998-3016`) | end rule and the 400 ms queue limit in "Command queue and reply routing"; 0x19 urgent, 0x1A only from the jog's owner ("Realtime and priority") |
 | 8 | `baud…` (any command word starting with `baud`, the shell matches by prefix, `22/.../SimpleShell.cpp:366-371`) with an argument switches the serial rate until 15 s without received bytes (`:1666-1685`, `22/.../SerialConsole.cpp:206-211`); the gateway's polls would keep the link on the wrong rate until a power cycle. `M485.1` switches every stream to unframed output (`22/.../SimpleShell.cpp:340-347`). `config-set` of `protocol` or a `uart…` key changes the protocol or rate at the next boot (`22/config2.default:82,327`). Community Controller sends `baud` only over USB (`CC/main.py:6729-6755`) | a line whose command word starts with `baud` and has an argument, a G-code line (also as a `buffer` argument) with an `M485` word (any subcode: bare `M485` only reports the protocol and `M485.2` does nothing in framed mode), or a `config-set` whose key is `protocol` or starts with `uart` is never sent: its sender gets 90 `error: not allowed through the gateway: it would change the serial link\n`. Stock 1.0.8 knows none of these, so the rule is the same on both. Every `\n` line of a client A2 is checked |
@@ -882,11 +909,12 @@ line in flight) and `priority-line hold` (a pending priority line: the one-line 
 "Realtime and priority", and on both firmwares a transfer refused while one is pending).
 - **Drain:** while the last status is younger than 1.5 s and shows `Wait` (only `abort`
   and `suspend` set it, `22/.../Player.cpp:771,1323`, and both drains end on their own or
-  on a halt), no client line, priority line or transfer grant is written; nor until a
-  status answers a `?` written after the last `abort` or `suspend` (after a status loss,
-  only a reply that counts as status proof), because CFW prints `Suspending` before it
-  sets `Wait` (`22/.../Player.cpp:1321-1323`). The continuous-jog rule uses the same
-  replies.
+  on a halt), and while a taken abort drains ("Realtime and priority": until its text, a
+  confirmed halt or `AbortDrainMax`, which covers the `M5` dwell after it), no client
+  line, priority line or transfer grant is written; nor until a status answers a `?`
+  written after the last `abort` or `suspend` (after a status loss, only a reply that
+  counts as status proof), because CFW prints `Suspending` before it sets `Wait`
+  (`22/.../Player.cpp:1321-1323`). The continuous-jog rule uses the same replies.
 - **A blocking line in flight:** (bounded by that line's 120 s limit, and cleared by a
   confirmed halt) while a client's 120 s transaction (`$H`, `G28`, `M6`,
   probing, `G4`, `M400`, …) is in flight, priority lines are held too (client lines and
@@ -934,6 +962,10 @@ directions: a future stock release with a `G:` field would be read as CFW (statu
 `*`: no reply, so client requests get the cached frame), degraded but not corrupting; CFW
 read as stock would send combined marker frames (row 1, can corrupt `config.txt`), which
 the CRC check and the two-frame agreement guard against.
+CFW 2.2.0c and 2.3.0c are not told apart, because no rule differs between them: the
+diagnose triggers key the ext-out flag on the last two `S:` values, which hold it on
+every layout (`internal/proto/diag.go` `spindleKey`), and an abort
+is taken by `is_playing` and drained until its text on both ("Realtime and priority").
 
 **While the kind is unknown** every kind-dependent rule takes its conservative branch:
 lines that need an end marker or the status end wait; no gateway diagnose read; a priority
@@ -964,6 +996,12 @@ Rejected alternatives:
 - Never re-sending priority lines on CFW (first draft): the line written 50 ms after a
   transfer cancel falls in the 1 s input blackout and is always lost. Re-sending on a
   timer: a re-send that lands during a drain freezes status and halt for the rest of it.
+- Taking a 2.3.0c abort by a 2.3-only rule (telling the releases apart first): the
+  `is_playing` rule holds on both, and on 2.2.0c it also covers an abort of a paused job,
+  whose `Wait` does not count.
+- Ending a CFW abort drain when the machine leaves `Wait`: on 2.3.0c there is no `Wait`,
+  and on both releases the `M5` dwell after it blocks the main loop, so a re-sent `abort`
+  or a client line decoded then would freeze halt for up to 3 s.
 - Escalating an unconfirmed `abort` to a halt: an abort is a controlled drain-and-stop; an
   automatic 0x18 leaves the machine in `Alarm` (needs `$X`) and takes the decision from the
   operator.
@@ -978,8 +1016,6 @@ Rejected alternatives:
   otherwise avoids; first measure the halt latency in the hardware gate.
 
 Parked (no change now, with reason):
-- `Abort already pending` (2.3 only, a repeated abort while one finishes): 2.2.0c is the
-  target, and duplicates are no longer written.
 - `ERROR: error in gcode` as an error tail: the 150 ms quiet already ends the transaction.
 - Raising the 243/254-byte A2 limits to CFW's 535: no client sends such lines.
 - `buffer <G-code>` keeps its rule, although both firmwares only queue the line and answer
@@ -987,7 +1023,6 @@ Parked (no change now, with reason):
 - A file paused by `M25`/`M600` in the G-code reports `is_playing` `0` with the file open
   (`22/.../Player.cpp:1164-1175`), so downloads are relayed then: the machine does not
   move, and stock 1.0.8 behaves the same (no `P:` then).
-- Telling 2.2 from 2.3 (2.3 answers A2 `diagnose` out of band too).
 
 Community Controller through the gateway on CFW (fork `V2arK/Carvera_Controller`, branch
 `gateway-sync`, based on Community Controller 2.2.0): it detects CFW from `version`
@@ -1010,12 +1045,18 @@ Flags: `-serial` (default `/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A50285BI-i
   while their clocks differ by more than 10 s they may each reset the machine clock on
   connect. Harmless for machining.
 - During a transfer the machine is deaf; a halt first cancels the transfer.
+- An `abort` sent within one status poll (200 ms) of `play` is not taken by `is_playing`:
+  no status has shown the job playing yet ("Realtime and priority", Abort acceptance).
+  On Community Firmware the gateway may then re-send it on status proof; 2.3.0c answers
+  the re-send with `Abort already pending` (which takes the abort), but a re-send decoded
+  during the `M5` dwell waits behind it and holds status and halt for up to 3 s.
 - After a gateway restart in the middle of a job the playing file is unknown, so it is not
   announced to clients that connect later.
 - On Community Firmware 2.2.0c any A2 or B0 a client sends while the firmware is in a
   blocking step holds status, halt (0x18) and feed hold until that step ends
   ("Community Firmware support", rule 2). The gateway writes none of its own and holds
-  client and priority lines during a drain (`Wait`) and behind a blocking line it sent,
+  client and priority lines during a drain (`Wait`, or a taken abort until its text) and
+  behind a blocking line it sent,
   but it cannot see every step:
   - during a job the player is normally waiting for room in a full motion queue, so a line
     sent then (MDI, `M220`, `$F`/`$O` overrides, `abort`/`suspend`/`resume`, and the
