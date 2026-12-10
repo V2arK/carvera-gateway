@@ -549,3 +549,38 @@ func TestFakeCFWHaltEndsDwellAndHold(t *testing.T) {
 		})
 	}
 }
+
+func TestFakeCFWDecompressKeepsFirstFIFOBytes(t *testing.T) {
+	opts := cfwOptions()
+	opts.RetryIdle = time.Minute
+	opts.DecompressTime = decompressTime
+	opts.DecompressPoll = decompressPoll
+	m, h := newMachine(t, opts)
+	h.startUpload("/sd/gcodes/a.nc.lz")
+	h.uploadAfterView([]byte("G0"), 128)
+	// 0x18 fills 10 of the 16 FIFO bytes; the `?` behind it is cut short
+	// and the line is lost.
+	h.rt(0x18)
+	h.rt('?')
+	h.cmd("version")
+	for {
+		f := h.next()
+		if f.Type == frame.TypeText && strings.HasPrefix(string(f.Payload), "#Info: decompart = ") {
+			continue
+		}
+		if string(f.Payload) != "Info: upload success: /sd/gcodes/a.nc.\r\n" {
+			t.Fatalf("got %02X %q during decompression, want only progress and the success text", f.Type, f.Payload)
+		}
+		break
+	}
+	h.expect(frame.TypeText, "ERROR: Abort during cycle\r\n")
+	h.expectSilence()
+	if s := m.State(); s != "Alarm" {
+		t.Fatalf("state = %q, want Alarm from the 0x18 kept in the FIFO", s)
+	}
+	for _, f := range m.Received() {
+		if f.Type == frame.TypeCtrlMulti || (f.Type == frame.TypeCtrlSingle && f.Payload[0] == '?') {
+			t.Fatalf("fake received %02X %q, which the FIFO lost", f.Type, f.Payload)
+		}
+	}
+}

@@ -81,7 +81,7 @@ func newHarnessConfig(t *testing.T, opts fakemachine.Options, writeTimeout time.
 	// The server is the link's sink but needs the link first.
 	h.link = machine.New(open, cfg, h.cache, nil, log)
 	h.config = files.NewConfigCopy(t.TempDir(), log)
-	h.uploads = files.NewUploadCopies(t.TempDir(), log)
+	h.uploads = files.NewUploadCopies(t.TempDir(), machine.DefaultConfig().DecompressQuiet, log)
 	h.link.SetTextObserver(h.uploads.NoteText)
 	srv := New(h.link, files.NewRelay(h.link, h.config, h.uploads, log), h.config, h.uploads, h.cache, cfg, log)
 	srv.writeTimeout = writeTimeout

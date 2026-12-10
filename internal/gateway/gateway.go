@@ -54,7 +54,7 @@ func Run(ctx context.Context, cfg Config, open machine.Opener, ln net.Listener, 
 	// The server is the link's sink but needs the link first.
 	link := machine.New(open, cfg.Link, cache, nil, log.With("component", "link"))
 	config := files.NewConfigCopy(cfg.StateDir, log.With("component", "config"))
-	uploads := files.NewUploadCopies(cfg.StateDir, log.With("component", "uploads"))
+	uploads := files.NewUploadCopies(cfg.StateDir, cfg.Link.DecompressQuiet, log.With("component", "uploads"))
 	link.SetTextObserver(uploads.NoteText)
 	relay := files.NewRelay(link, config, uploads, log.With("component", "files"))
 	srv := server.New(link, relay, config, uploads, cache, cfg.Link, log.With("component", "server"))

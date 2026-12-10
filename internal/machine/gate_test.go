@@ -624,36 +624,10 @@ func TestAbortDuringUploadAtDefaultBlackout(t *testing.T) {
 }
 
 func TestDecompressFailureStartsHold(t *testing.T) {
-	h := newHarness(t, cfwOptions(fakemachine.Options{Blackout: fakeBlackout, DecompressFail: true}), designBlackout)
+	h := newHarness(t, cfwOptions(fakemachine.Options{Blackout: fakeBlackout, DecompressFail: true, RetryIdle: time.Minute}), designBlackout)
 	h.waitKind(proto.FirmwareCommunity)
 	s := h.openWhenFree(1)
-	data := []byte("not really QuickLZ")
-	steps := []struct {
-		send frame.Frame
-		want byte
-	}{
-		{frame.Frame{Type: frame.TypeFileStart, Payload: []byte("upload /sd/gcodes/a.nc.lz\n")}, 0},
-		{frame.Frame{Type: frame.TypeFileMD5, Payload: []byte("0123456789abcdef0123456789abcdef")}, frame.TypeFileView},
-		{frame.Frame{Type: frame.TypeFileView, Payload: []byte{0, 0, 0, 1, 0, 128}}, frame.TypeFileData},
-		{frame.Frame{Type: frame.TypeFileData, Payload: append([]byte{0, 0, 0, 1}, data...)}, frame.TypeFileEnd},
-	}
-	for _, st := range steps {
-		if err := s.Send(st.send); err != nil {
-			t.Fatalf("Send %x: %v", st.send.Type, err)
-		}
-		if st.want == 0 {
-			continue
-		}
-		for {
-			f, err := s.Recv(eventually)
-			if err != nil {
-				t.Fatalf("Recv waiting for %x: %v", st.want, err)
-			}
-			if f.Type == st.want {
-				break
-			}
-		}
-	}
+	h.uploadThrough(s, testLZPath)
 	// The relay reads the firmware's text after B4 while it holds the session.
 	for {
 		f, err := s.Recv(eventually)
@@ -664,11 +638,17 @@ func TestDecompressFailureStartsHold(t *testing.T) {
 			break
 		}
 	}
+	var isHeld bool
+	h.link.do(func() { isHeld = h.link.isBlackoutHeld(time.Now()) })
+	if !isHeld {
+		t.Fatal("no input-blackout hold after the decompress error")
+	}
 	s.Close(false)
-	move := h.link.Submit(2, "G0 X1")
+	// The decompress state refuses the line the hold would have kept.
+	h.wantRefused(2, "G0 X1", decompressReason)
 	h.waitFor(eventually, "closing text", func() bool { return h.sink.count(textIs("error: error in decompressing file!")) == 1 })
 	closing := h.firstAt(textIs("error: error in decompressing file!"), "closing text")
-	h.waitClosed(move, eventually, "G0 X1")
+	h.waitClosed(h.link.Submit(2, "G0 X1"), eventually, "G0 X1")
 	if at, _ := h.wroteAt(isA2("G0 X1")); at.Before(closing) {
 		t.Fatalf("G0 X1 written %v before the closing text", closing.Sub(at))
 	}

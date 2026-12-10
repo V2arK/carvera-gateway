@@ -232,7 +232,7 @@ func (l *Link) diagReadDue(now time.Time) (bool, time.Time) {
 	d := &l.diag
 	// A pending priority line (a draining abort too) or a held one waits
 	// for the firmware's console: a read now would land behind it.
-	if l.conn == nil || l.session != nil || l.halt != nil || l.pendingPriority != nil || l.heldPriority != nil ||
+	if l.conn == nil || l.session != nil || l.isDecompressing() || l.halt != nil || l.pendingPriority != nil || l.heldPriority != nil ||
 		len(d.clients) == 0 || l.firmware == proto.FirmwareUnknown || l.isStarQueued() {
 		return false, time.Time{}
 	}

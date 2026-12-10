@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/V2arK/carvera-gateway/internal/proto"
 )
 
 // An app that did not start a job has no copy of the playing file, and the
@@ -34,16 +36,8 @@ const (
 	dataSuffix     = ".copy"
 	uploadTempName = "upload-*" + tmpSuffix
 	// copiesLimit caps the bytes kept on the Pi's SD card.
-	copiesLimit = 200 << 20
-	// successQuiet is how long an upload's bytes wait for the firmware's
-	// success text, counted from the last packet or decompression progress
-	// line: the link's follow-up route allows as long between them.
-	successQuiet = 5 * time.Second
-	// uploadSuccessPrefix and decompartPrefix are the firmware's texts after
-	// an upload (Player.cpp:1444-1464,1094-1116).
-	uploadSuccessPrefix = "Info: upload success: "
-	decompartPrefix     = "#Info: decompart"
-	successPathEnd      = ".\r\n"
+	copiesLimit    = 200 << 20
+	successPathEnd = ".\r\n"
 	// ambiguousEscape is a path byte Community decodes as & and the official
 	// controller as *, so the remote name it stands for is unknown.
 	ambiguousEscape = '\x03'
@@ -78,8 +72,12 @@ type UploadCopies struct {
 	log *slog.Logger
 	// dir is <state dir>/files, or "" when no copies can be kept.
 	dir string
-	// limit and quiet are copiesLimit and successQuiet; tests shrink them.
+	// limit is copiesLimit; tests shrink it.
 	limit int64
+	// quiet is how long an upload's bytes wait for the firmware's success
+	// text, counted from the last packet or decompression progress line: the
+	// link's DecompressQuiet, so the copy waits as long as the decompress
+	// state lasts.
 	quiet time.Duration
 
 	mu      sync.Mutex
@@ -90,10 +88,11 @@ type UploadCopies struct {
 	timer   *time.Timer
 }
 
-// NewUploadCopies loads the copies kept under stateDir. If the dir cannot
-// be used, no copies are kept: they are served from disk, never memory.
-func NewUploadCopies(stateDir string, log *slog.Logger) *UploadCopies {
-	c := &UploadCopies{log: log, limit: copiesLimit, quiet: successQuiet}
+// NewUploadCopies loads the copies kept under stateDir; an upload waits
+// quiet for its success text. If the dir cannot be used, no copies are
+// kept: they are served from disk, never memory.
+func NewUploadCopies(stateDir string, quiet time.Duration, log *slog.Logger) *UploadCopies {
+	c := &UploadCopies{log: log, limit: copiesLimit, quiet: quiet}
 	dir := filepath.Join(stateDir, copiesDir)
 	if err := probeDir(dir); err != nil {
 		log.Warn("state dir unusable; uploaded files are not kept", "dir", dir, "err", err)
@@ -354,12 +353,12 @@ func downloadSuccessText(p string) string { return "Info: download success: " + 
 // on the link's goroutine, so the disk work goes elsewhere.
 func (c *UploadCopies) NoteText(payload []byte) {
 	switch {
-	case bytes.HasPrefix(payload, []byte(uploadSuccessPrefix)):
+	case bytes.HasPrefix(payload, []byte(proto.UploadSuccessPrefix)):
 		// Community Firmware echoes the B0's trailing `\n` before the `.`
 		// (22/modules/utils/player/Player.cpp:2045-2065).
-		p := strings.TrimRight(strings.TrimSuffix(string(payload[len(uploadSuccessPrefix):]), successPathEnd), "\r\n")
+		p := strings.TrimRight(strings.TrimSuffix(string(payload[len(proto.UploadSuccessPrefix):]), successPathEnd), "\r\n")
 		go c.keep(p)
-	case bytes.HasPrefix(payload, []byte(decompartPrefix)):
+	case proto.IsDecompressProgress(payload):
 		go c.extend()
 	}
 }

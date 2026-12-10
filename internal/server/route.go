@@ -57,11 +57,12 @@ func (s *Server) routeA1(c *client, payload []byte) {
 }
 
 // answerStatus replies from the cache. A stale status gets no reply, so the
-// client shows that communication is lost; during a transfer the machine
-// cannot answer, so the last status is served unchanged.
+// client shows that communication is lost; during a transfer or a
+// decompression the link does not poll, so the last status is served
+// unchanged.
 func (s *Server) answerStatus(c *client) {
 	payload, ok := s.cache.Get(time.Now(), s.cfg.StatusMaxAge)
-	if !ok && s.link.SessionActive() {
+	if !ok && (s.link.SessionActive() || s.link.Decompressing()) {
 		payload, ok = s.cache.Last()
 	}
 	if !ok {

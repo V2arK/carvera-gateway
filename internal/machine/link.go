@@ -142,6 +142,10 @@ type Config struct {
 	// Firmware then drops every received byte for 1 s
 	// (22/modules/communication/SerialConsole.cpp:124-126).
 	InputBlackout time.Duration
+	// DecompressQuiet ends the decompress state this long after it started
+	// or after the last decompress text, when no terminal text came
+	// (decompress.go).
+	DecompressQuiet time.Duration
 }
 
 // DefaultConfig returns the timings from the design.
@@ -168,6 +172,7 @@ func DefaultConfig() Config {
 		JogQueueMax:        400 * time.Millisecond,
 		JogStopMemory:      time.Second,
 		InputBlackout:      1200 * time.Millisecond,
+		DecompressQuiet:    15 * time.Second,
 	}
 }
 
@@ -205,6 +210,8 @@ type Link struct {
 
 	up      atomic.Bool
 	holding atomic.Bool
+	// decompressing mirrors decompress.isOn for other goroutines.
+	decompressing atomic.Bool
 
 	// Owned by the Run goroutine.
 	conn      *conn
@@ -289,6 +296,8 @@ type Link struct {
 	drainSeq uint64
 	// blackout is the input-blackout hold (session.go).
 	blackout blackoutHold
+	// decompress is the decompress state (decompress.go).
+	decompress decompressState
 }
 
 // conn is one opened port and its reader goroutine.
@@ -341,6 +350,10 @@ func (l *Link) Up() bool { return l.up.Load() }
 
 // SessionActive reports whether a transfer session holds the link.
 func (l *Link) SessionActive() bool { return l.holding.Load() }
+
+// Decompressing reports whether the machine is decompressing an upload
+// (decompress.go): it answers no status then.
+func (l *Link) Decompressing() bool { return l.decompressing.Load() }
 
 // Run owns the port until ctx ends, reopening it after every error.
 func (l *Link) Run(ctx context.Context) error {
@@ -547,6 +560,8 @@ func (l *Link) closeConn() {
 	l.forgetFirmware()
 	// A reply owed on the old port will not come.
 	l.late = lateReplies{}
+	// The first decompress text on the next port starts the state again.
+	l.endDecompress("link lost")
 	// No status will say when the job ends, and after a reopen it may have
 	// ended long ago; the job mark stays, so downloads stay refused until a
 	// status shows the machine idle.
@@ -667,6 +682,7 @@ func (l *Link) route(it frame.Item) {
 		return
 	}
 	f := *it.Frame
+	isDecompressText := false
 	if f.Type == frame.TypeStatus {
 		l.cache.Set(f.Payload, now)
 		// A reply that comes after its `?` expired follows a status loss: the
@@ -704,15 +720,21 @@ func (l *Link) route(it frame.Item) {
 		if proto.IsHaltConfirmation(f.Payload) && l.halt != nil && l.halt.isSent {
 			l.confirmHalt("halt text")
 		}
+		isDecompressText = l.noteDecompressText(f.Payload)
 	}
 	switch {
 	case l.session != nil:
 		l.routeSession(f, it.Wire)
+	case isDecompressText:
+		l.routeDecompress(it.Wire)
 	case l.routeLate(f, it.Wire, now):
 	case l.cur != nil && !l.cur.isGateway:
 		l.routeTxn(f, it.Wire)
 	default:
 		l.routeIdle(f, it.Wire, now)
+	}
+	if isDecompressText && proto.IsDecompressEnd(f.Payload) {
+		l.endDecompress("terminal text")
 	}
 }
 

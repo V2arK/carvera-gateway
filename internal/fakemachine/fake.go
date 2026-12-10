@@ -85,9 +85,16 @@ type Options struct {
 	// CancelSDDelay (CFW) is the time a cancelled upload spends closing and
 	// deleting its files before the blackout.
 	CancelSDDelay time.Duration
-	// DecompressFail (CFW) makes every .lz upload fail to decompress after
-	// the B4 exchange, which starts the blackout.
+	// DecompressFail makes every .lz upload fail to decompress after the
+	// B4 exchange: CFW then starts the blackout, stock waits out its error
+	// path's delay with lines held.
 	DecompressFail bool
+	// DecompressTime is how long an .lz upload decompresses after its B4;
+	// zero prints one progress text and the success text at once.
+	DecompressTime time.Duration
+	// DecompressPoll is the gap between progress texts while it
+	// decompresses; zero means 100 ms.
+	DecompressPoll time.Duration
 	// MotionQueueBusy refuses every transfer busy whatever the reported
 	// state: the firmware checks its motion queue, not the state it last
 	// reported (Player.cpp:1515).
@@ -147,6 +154,8 @@ type Machine struct {
 	deferred     []string
 	retry        *time.Timer
 	noticeTimer  *time.Timer
+	dec          *decompression
+	decTimer     *time.Timer
 	ctl          chan func()
 	cfwRun
 }
@@ -155,6 +164,8 @@ type input struct {
 	f     frame.Frame
 	at    time.Time
 	crcOK bool
+	// wire is the frame as received, for CFW's FIFO during a decompression.
+	wire []byte
 }
 
 type dropRule struct {
@@ -181,6 +192,9 @@ func New(opts Options) *Machine {
 	if opts.Blackout == 0 {
 		opts.Blackout = scaleDuration(cfwBlackout, max(opts.TimeScale, 1))
 	}
+	if opts.DecompressPoll == 0 {
+		opts.DecompressPoll = defaultDecompressPoll
+	}
 	m := &Machine{
 		opts:        opts,
 		in:          make(chan input, inputQueueLen),
@@ -192,10 +206,12 @@ func New(opts Options) *Machine {
 		files:       make(map[string][]byte, len(opts.Files)),
 		retry:       time.NewTimer(time.Hour),
 		noticeTimer: time.NewTimer(time.Hour),
+		decTimer:    time.NewTimer(time.Hour),
 		ctl:         make(chan func()),
 	}
 	m.retry.Stop()
 	m.noticeTimer.Stop()
+	m.decTimer.Stop()
 	m.stepTimer = time.NewTimer(time.Hour)
 	m.stepTimer.Stop()
 	if opts.RealisticRx {
@@ -376,7 +392,7 @@ func (m *Machine) readLoop(l *link) {
 func toInput(it frame.Item, at time.Time) input {
 	w := it.Wire
 	crc := uint16(w[len(w)-4])<<8 | uint16(w[len(w)-3])
-	return input{f: *it.Frame, at: at, crcOK: frame.CRC16(w[2:len(w)-4]) == crc}
+	return input{f: *it.Frame, at: at, crcOK: frame.CRC16(w[2:len(w)-4]) == crc, wire: bytes.Clone(w)}
 }
 
 func (m *Machine) run() {
@@ -384,6 +400,7 @@ func (m *Machine) run() {
 	defer m.retry.Stop()
 	defer m.noticeTimer.Stop()
 	defer m.stepTimer.Stop()
+	defer m.decTimer.Stop()
 	var pass <-chan time.Time
 	if m.rx != nil {
 		defer m.rx.timer.Stop()
@@ -403,6 +420,8 @@ func (m *Machine) run() {
 			m.retryIdle()
 		case <-m.noticeTimer.C:
 			m.finishCancel()
+		case <-m.decTimer.C:
+			m.decompressTick()
 		case <-m.stepTimer.C:
 			m.stepDue()
 		case fn := <-m.ctl:
@@ -415,6 +434,9 @@ func (m *Machine) run() {
 }
 
 func (m *Machine) accept(in input) {
+	if m.keepInFIFO(in) {
+		return
+	}
 	if m.unheard(in) {
 		return
 	}
@@ -442,6 +464,10 @@ func (m *Machine) accept(in input) {
 func (m *Machine) decode(in input) {
 	if m.xfer != nil {
 		m.transferFrame(in)
+		return
+	}
+	if m.dec != nil && in.f.Type == frame.TypeCtrlSingle {
+		m.dec.a1 = append(m.dec.a1, in.f.Payload...)
 		return
 	}
 	switch in.f.Type {
@@ -569,14 +595,14 @@ func (m *Machine) halt(text string, isLimit bool) {
 
 // processLines runs console lines in order, like the firmware's console
 // queue (SerialConsole.cpp:212-228). Lines that arrive while a transfer, its
-// cancel notice or a blocking step (an abort drain) is pending wait until it
-// ends.
+// cancel notice, a decompression or a blocking step (an abort drain) is
+// pending wait until it ends.
 func (m *Machine) processLines(lines []string, at time.Time) {
 	for _, line := range lines {
 		if line == "" {
 			continue
 		}
-		if m.xfer != nil || m.notice != "" || m.step != nil {
+		if m.xfer != nil || m.notice != "" || m.dec != nil || m.step != nil {
 			m.deferred = append(m.deferred, line)
 			continue
 		}

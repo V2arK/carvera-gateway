@@ -151,7 +151,7 @@ func newHarness(t *testing.T, opts fakemachine.Options) *harness {
 	h.cache = cache
 	h.link = machine.New(open, cfg, cache, h.sink, log)
 	h.config = NewConfigCopy(t.TempDir(), log)
-	h.uploads = NewUploadCopies(t.TempDir(), log)
+	h.uploads = NewUploadCopies(t.TempDir(), machine.DefaultConfig().DecompressQuiet, log)
 	h.link.SetTextObserver(h.uploads.NoteText)
 	h.relay = NewRelay(h.link, h.config, h.uploads, log)
 	ctx, cancel := context.WithCancel(context.Background())

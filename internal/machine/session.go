@@ -58,6 +58,9 @@ type Session struct {
 	// the transfer ended with the B4 exchange, which starts no input
 	// blackout.
 	isCompleted bool
+	// isDecompressed is set, on the Run goroutine, once the session wrote
+	// an upload B0 that makes the firmware decompress after its B4.
+	isDecompressed bool
 }
 
 type openReq struct {
@@ -120,6 +123,8 @@ func (l *Link) requestOpen(req *openReq) {
 // being confirmed or a blocking line outlasts the wait.
 func (l *Link) openRefusal() string {
 	switch {
+	case l.isDecompressing():
+		return decompressReason
 	case l.session != nil || l.pendingOpen != nil:
 		return transferRunningReason
 	case l.halt != nil:
@@ -200,6 +205,9 @@ func (l *Link) routeSession(f frame.Frame, wire []byte) {
 		}
 		if f.Type == frame.TypeFileEnd {
 			l.session.isCompleted = true
+			if l.session.isDecompressed {
+				l.startDecompress(l.session.owner, true, "upload B4")
+			}
 		}
 		select {
 		case l.session.in <- f:
@@ -351,14 +359,16 @@ func (l *Link) isBlackoutHeld(now time.Time) bool {
 // noteBlackoutText ends the hold on the closing text, and restarts it from
 // the busy text the firmware prints before a download's blackout: the owner
 // may close the session on the machine's B5 before the text that follows
-// that B5 is read, so the hold can start before the text. A failed
-// decompression of an .lz upload starts it: the firmware sent B4 before it
-// decompressed, then prints decompress's error and enters the upload error
-// path's blackout (22/modules/utils/player/Player.cpp:1564-1569,1585-1595,
-// 2048-2055,2024-2027).
+// that B5 is read, so the hold can start before the text. A decompress error
+// text of an .lz upload starts it: the firmware sent B4 before it
+// decompressed, then enters the upload error path's blackout
+// (22/modules/utils/player/Player.cpp:1564-1569,1585-1595,2048-2055,
+// 2024-2027). A bad block reprints the last progress text there instead
+// (:1527-1539,1556-1559); the decompress state (decompress.go) covers that
+// blackout.
 func (l *Link) noteBlackoutText(payload []byte, now time.Time) {
 	text := strings.TrimSpace(string(payload))
-	if isDecompressFailure(text) {
+	if proto.IsDecompressError(payload) {
 		l.startBlackout(now)
 		return
 	}
@@ -372,16 +382,6 @@ func (l *Link) noteBlackoutText(payload []byte, now time.Time) {
 		l.blackout.isOpen = false
 		l.log.Debug("input blackout over: closing text", "text", text)
 	}
-}
-
-// decompressFailures are the texts decompress prints when it fails
-// (Player.cpp:1505-1521,1564-1569,1585-1595). A bad block or bad
-// decompress size after the first progress text instead reprints the last
-// `#Info: decompart = N` (:1527-1539,1556-1559), which is not recognised.
-var decompressFailures = []string{"decompress!", "Error: failed to create file [", "Error: decompress file sum check error."}
-
-func isDecompressFailure(text string) bool {
-	return slices.ContainsFunc(decompressFailures, func(p string) bool { return strings.HasPrefix(text, p) })
 }
 
 func isClosingText(text string) bool {

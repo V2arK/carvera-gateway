@@ -147,13 +147,19 @@ support" says so and wins:
   254 bytes are rejected (logged, the sender gets 90 `error: line too long\n`).
 
 ### Status (G3)
-- The gateway sends `?` every 200 ms except while a transfer session holds the link,
+- The gateway sends `?` every 200 ms except while a transfer session holds the link or
+  the machine decompresses an upload (the decompress state, "Files", upload step 5),
   and stores each 0x81 reply in `status.Cache` with its arrival time. 81 frames never go
-  to clients directly and never count as command output.
+  to clients directly and never count as command output. During a decompression
+  Community Firmware would lose a `?` (or let it fill the FIFO ahead of a halt), and on
+  stock a reply adds nothing while nothing moves. A state started at the B4 has no `?`
+  outstanding (polls pause during the session), so none expires and the firmware kind is
+  kept; a state started by text can still expire a `?` written before it (Known
+  limitations).
 - A client's `?` is answered from the cache with an 0x81 frame if the cached status is
-  younger than 1.5 s, or if a transfer session is running (the machine is deaf then; the
-  last status is served unchanged). Otherwise the client gets no reply, so its UI shows
-  that communication is lost.
+  younger than 1.5 s, or if a transfer session is running or the decompress state is on
+  (the link does not poll then; the last status is served unchanged). Otherwise the
+  client gets no reply, so its UI shows that communication is lost.
 
 ### Realtime and priority (G5)
 - A1 `!`, `~`, `0x18` from any client are written ahead of everything queued.
@@ -169,11 +175,18 @@ support" says so and wins:
   The loop also stops when any client sends `$X` or `M999` (the operator has seen the halt
   and is unlocking), and concurrent halts share one loop. Until one
   arrives it writes `0x18` again every 200 ms, for at most 30 s, and every 1 s it writes B5
-  first and that tick's `0x18` 50 ms after it. The B5 is written whether or not the link
-  knows of a transfer: after a gateway restart, a port drop mid-transfer or a lost machine
-  reply the firmware may still be in a transfer nobody tracks, deaf to `0x18`, and outside
-  a transfer it ignores B5. (A cancelled firmware may ignore the first B5 and stay deaf for
-  up to 29 s; status may show `Tool`/`Pause` instead of `Alarm`.)
+  first and that tick's `0x18` 50 ms after it. Time while the decompress state is on
+  ("Files", upload step 5) does not count towards the 30 s: Community Firmware reads the
+  first `0x18`, which waits in its 16-byte FIFO because no `?` is written ahead of it,
+  only when the decompression ends, and the halt is then confirmed by its text as usual.
+  The re-sends go on meanwhile; if something reached the FIFO before the first `0x18` (a
+  halt inside the 200 ms session tail writes B5 first, or a client's `!`/`~`), that `0x18`
+  may be lost and a re-send written after the decompression acts. Nothing moves then. The
+  B5 is written whether or not the link knows of a transfer: after a gateway restart, a
+  port drop mid-transfer or a lost machine reply the firmware may still be in a transfer
+  nobody tracks, deaf to `0x18`, and outside a transfer it ignores B5. (A cancelled
+  firmware may ignore the first B5 and stay deaf for up to 29 s; status may show
+  `Tool`/`Pause` instead of `Alarm`.)
 - A2 lines `abort`, `suspend`, `resume` are priority lines: written ahead of the queue
   (cancelling a transfer session first, like realtime bytes), without waiting for the
   in-flight transaction to end. Their output is broadcast. Each is confirmed by its reply
@@ -283,19 +296,24 @@ support" says so and wins:
     transfer's own client may already send its next line, so lines queue again (reason
     `transfer running`);
   - when its client already has 32 lines queued, except `$X` and `M999` (the operator
-    clearing a halt), which are still refused during a transfer (reason `queue wait`).
+    clearing a halt), which are still refused during a transfer (reason `queue wait`);
+  - while the machine decompresses an upload (the decompress state, "Files", upload
+    step 5): every line, `$X`, `M999` and priority lines included (reason
+    `upload decompressing`). When the state starts, every line already queued is refused
+    the same way: a line queued before the upload's grant would otherwise be written right
+    after the B4, into the decompression.
 - The busy refusal is 90 `error: Machine is busy. (<reason>)\r\n`: the firmware's own
   text, which the controllers already show, with the reason the gateway refused the line
-  or transfer. The reasons are `transfer running`; `waiting for a slow reply` (a line in
-  flight has not answered); the name of the hold that kept the line or grant waiting
-  (`input-blackout hold`, `drain hold`, `priority-line hold`, `blocking-line hold`;
-  "Community Firmware support", "Holds"); for a transfer, `job running` (a job may be
-  active) and `halt pending` (a halt is being confirmed); and `queue wait` for every
-  other wait (the 32-line limit, a continuous jog's limits below, another client's
-  continuous jog in flight). The firmware's own `error: Machine is busy.\r\n` is matched
-  exactly in the config fallback and by its prefix in the input-blackout hold, and
-  reaches a client unchanged only for a download the machine itself refused when no
-  stored copy serves it.
+  or transfer. The reasons are `transfer running`; `upload decompressing`; `waiting for a
+  slow reply` (a line in flight has not answered); the name of the hold that kept the line
+  or grant waiting (`input-blackout hold`, `drain hold`, `priority-line hold`,
+  `blocking-line hold`; "Community Firmware support", "Holds"); for a transfer, `job
+  running` (a job may be active) and `halt pending` (a halt is being confirmed); and
+  `queue wait` for every other wait (the 32-line limit, a continuous jog's limits below,
+  another client's continuous jog in flight). The firmware's own `error: Machine is
+  busy.\r\n` is matched exactly in the config fallback and by its prefix in the
+  input-blackout hold, and reaches a client unchanged only for a download the machine
+  itself refused when no stored copy serves it.
 - A query identical to one its client already has queued (`version`, `model`, `ftype`,
   `time` without an argument; repeated polls while the machine is slow) is
   dropped without a reply. No other line is ever deduplicated: a macro arrives as one
@@ -465,7 +483,8 @@ support" says so and wins:
     take the following lines' replies. With `JobLimit` most of them no longer time out;
     behind the end-of-file `M5` drain a marked line ran 53 s late, and such output (a late
     `ls` listing included) still reaches the wrong client or every client.
-  - Order for a machine 90 frame: a transfer session's text, then broadcast-class text,
+  - Order for a machine 90 frame: a transfer session's text, then decompress texts while
+    the decompress state is on ("Files", upload step 5), then broadcast-class text,
     then late records, then a client's transaction in flight; otherwise drops, then
     the follow-up route of a finished transfer, then the rules for output outside one. A
     late `version = ` is never transfer text, so taking it before the follow-up route is
@@ -483,7 +502,8 @@ third write at 5 s has waited its 2.5 s, i.e. up to 7.5 s after a Pause/Stop pre
 5 s, gets
 B5 and the busy refusal: reason `transfer running` while another transfer runs,
 `blocking-line hold` behind a 120 s-limit command, `priority-line hold` while a priority
-line is pending, `halt pending` while a halt is being confirmed, `job running` while a
+line is pending, `halt pending` while a halt is being confirmed, `upload decompressing`
+while the machine decompresses an upload (upload step 5), `job running` while a
 job may be active ("Downloads while a job runs"), and after the 5 s wait the
 reason a queued line would get, with the same precedence ("Command queue and reply
 routing"), except that a pending or held priority line, which holds back only grants,
@@ -505,8 +525,51 @@ Upload (client → machine):
 4. Machine B3 seq k → gateway serves bytes `[(k-1)*128, min(k*128,size))`, requesting client
    packet `((k-1)*128)/P + 1` when it is not the one held (clients seek on any seq).
 5. Machine B4 `ok\r\n` → client B4 `ok\r\n`; session released. The machine's following 90
-   text (`#Info: decompart`, `Info: upload success`, errors) goes to the uploader until
-   5 s pass with no such text (the link's follow-up route).
+   text (`Info: upload success`, errors) goes to the uploader until 5 s pass with no such
+   text (the link's follow-up route).
+   - **Decompress state.** After the B4 of an upload whose raw B0 path contains `.lz`
+     anywhere (the firmware's `filename.find(".lz")`), the firmware decompresses the file
+     inside the upload handler (stock 1.0.9 `Player.cpp:1050-1124,1443-1459`,
+     `22/.../Player.cpp:1497-1595,2044-2065`). It cannot be cancelled, and a halt does not
+     end it. Stock runs no console line meanwhile and serves `?` and `0x18` only where it
+     prints its progress (every 11 blocks); lines wait in its 255-byte ring and run after it
+     (an `M851` sent then ran late). Community Firmware 2.2.0c and 2.3.0c detach the serial
+     receive interrupt for the whole upload, decompression included
+     (`cfw23/Player.cpp:2059-2062`, re-attached at `:2470-2485`): nothing is decoded, `?`
+     and `0x18` included, received bytes wait in the 16-byte UART FIFO and later ones are
+     lost; output still works. Nothing moves on either firmware: stock disables the motion
+     timers until the end, and uploads are refused while a job may be active. The link
+     keeps a decompress state:
+     - **Start**: at the machine's B4 of such an upload, or at any decompress text
+       (`#Info: decompart`, or an error text `decompress!`, `Error: failed to create
+       file [`, `Error: decompress file error,`, `Error: decompress file sum check
+       error.`) while the state is off: a gateway restart, a port reopen or a lost B4 hid
+       the start. A state started by text has no owner.
+     - **End**: `Info: upload success:` or `error: error in decompressing file!` (exactly
+       one ends every decompression; the failure text comes 1 s after an error text), link
+       loss, or `DecompressQuiet` (a `Config` field, default 15 s) after the state started
+       or after the last decompress text, each of which restarts it. A terminal text that
+       comes later starts nothing. 15 s is a judgment call: above the 1 s failure delay
+       plus one progress gap, and above Community Controller's 8 s no-progress fallback
+       (v2.3.0 `main.py:4350-4356,7147-7159`); the hardware gate records the largest
+       progress gap.
+     - **While on**: every client A2 is refused busy (reason `upload decompressing`; "Command
+       queue and reply routing"), priority lines and `$X`/`M999` included: the check comes
+       before the unlock handling and before a priority line cancels a transfer, so a
+       refused `$X` never ends the halt loop and a refused priority line cancels nothing.
+       At the start every queued client line, a held priority line and a waiting grant are
+       refused the same way. B0 grants are refused (a config download falls back to the
+       stored copy). The link writes no `?` and no diagnose read of its own ("Status"); the
+       halt loop's give-up waits ("Realtime and priority").
+     - **Routing**: while the state is on and owned by a connected client, decompress texts
+       (progress, errors, the terminal text) go to that client only, however long the
+       follow-up route's quiet. If that client has left, or the state started from text,
+       they are broadcast, so every app sees why its lines are refused. A transfer
+       session's own text still goes to it first (the 200 ms session tail).
+     Community Controller sends its post-upload `ls`, or a batch's next B0, on the final
+     `#Info: decompart` (or after 8 s without progress); the final progress text and the
+     success text are printed back to back, so a refusal there is unlikely (inferred, not
+     measured).
 6. Machine B5 or client B5 or client disconnect → B5 to the other side; release.
 7. Machine retries: machine B6 → resend the last frame sent to the machine; machine B1
    (a re-request for the MD5) → resend the client's B1; a repeated machine B2 `ok\r\n` →
@@ -667,7 +730,9 @@ job's G-code or follow its progress, and the machine cannot be asked for it whil
 - Keep: while an upload is relayed, its bytes are written by offset (clients seek) into a
   temp file under `<state dir>/files/`. When the machine confirms with
   `Info: upload success` (decompression of `.lz` runs after B4 and can fail,
-  `Player.cpp:1446-1455`), the temp file is renamed into place with an index record:
+  `Player.cpp:1446-1455`; the temp file waits for it up to `DecompressQuiet` after the
+  last packet or `#Info: decompart`, as long as the decompress state can last, and is
+  deleted after that), the temp file is renamed into place with an index record:
   normalised remote path, the client's B1 MD5 (the MD5 of the uncompressed file, which the
   firmware also stores and serves, `Player.cpp:1186-1190,1531-1541`), and a SHA-256 of the
   stored bytes for integrity. The stored bytes are what was uploaded (the `.lz` form when
@@ -793,7 +858,7 @@ What differs, and the rule for each:
 | 2 | Receive path: an interrupt fills a 1024-byte ring (`:119-136`); frames are decoded in the idle loop only while no A2/B0 is waiting (`:196-204`); an A2 or B0 sets the wait (`:386-392`), which only the main loop clears when it runs the line (`:259-270`). Blocking steps pump only the idle loop (`22/modules/robot/Conveyor.cpp:130-166`, `22/libs/utils.cpp:410-421`); the job player feeds one file line per main-loop pass and blocks while the queue is full, and runs `buffer`ed lines at `play` in the same way (`22/modules/utils/player/Player.cpp:881-898,1051`) | the gateway writes no A2 or B0 of its own (no marker, no `diagnose` A2, priority re-sends only on proof, rule 5); it holds client lines, B0 grants and priority lines where it knows a step is running (below); the 16-byte-FIFO write discipline ("Serial writes") is kept and helps here: a `?` that expires because A1 is frozen sets the status-loss hold, so the gateway does not stack lines behind a freeze |
 | 3 | Status 81: `P:played,pct,secs,is_playing,parsed` (`22/libs/Kernel.cpp:458-466`); `is_playing` is `1` while a file plays or is suspended and `0` otherwise. After a job ends or is aborted the field stays, with `is_playing` `0`, until the next `play` or a reboot (`22/.../Player.cpp:658,749,1073,1142-1185`); an abort sets `is_playing` `0` before it drains (`:744-771`). Stock 1.0.8 prints `P:lines,pct,secs` only while a file plays (`FW/modules/utils/player/Player.cpp:803-805`), the same condition as `is_playing` | "a job is playing": with 4 or more `P:` values, the 4th is `1`; with 3, `P:` present. One rule, used by "job may be active", the playing announcement, the diagnose triggers and the job reply limit. During a CFW abort drain the state `Wait` still keeps "job may be active" true |
 | 4 | The A1 byte `*` asks for diagnose out of band (`22/libs/MakeraControl.h:13-14`, `22/.../SerialConsole.cpp:234-240,376-383`); the 82 reply is built by `Kernel::get_diagnose_string` with the same fields in the same order as the console `diagnose` (`22/libs/Kernel.cpp:526-666` vs `22/modules/utils/simpleshell/SimpleShell.cpp:1170-1319`; equality inferred from the format strings, checked in the hardware gate). Stock 1.0.8 ignores `*` (`FW/modules/communication/SerialConsole.cpp:159-170`) | the gateway's reads (its own and for client requests) are A1 `*` on CFW, A2 `diagnose` on stock, none while the kind is unknown; all other diagnose rules are unchanged |
-| 5 | After a transfer ends without success (upload refused while not idle, upload error or cancel, download busy, download error including a host B5), the firmware drops every received byte for 1 s (`22/.../SerialConsole.cpp:124-126`; `22/.../Player.cpp:1654-1656,2024-2026,2152-2154,2441-2443`). On the upload and download error paths the closing text (`error_msg`, e.g. `Info: Download canceled by Controller!`) is printed right after the blackout ends (`:2024-2027,2441-2444`), and a cancelled upload first closes and deletes files on the SD card (`:2003-2023`); a download refused busy prints `error: Machine is busy.` before its blackout (`:2140-2154`); a refused upload prints nothing (`:1644-1656`). A B5 outside a transfer is ignored (`22/.../SerialConsole.cpp:376-393`). Stock declares the wait but never uses it. Frames can also be lost to a CRC mismatch (`22/libs/MakeraFrame.cpp:122-124`) or ring overflow (`22/.../SerialConsole.cpp:130-131`) | **input-blackout hold**: after a transfer session ends other than by a completed B4 exchange (either side's B5, the machine's refusal, a timeout, a cancel for halt or a priority line, a client leaving), A2 lines and B frames wait until a closing text arrives or until `InputBlackout` (a `Config` field, default 1200 ms) after the session ended or after the busy text, whichever comes first. A closing text is one of the texts the firmware prints after its blackout (`Info: Upload canceled by Controller!`, `Info: Upload canceled by remote!`, `Info: Download canceled by Controller!`, `Info: Machine receive file too many retry error!`, an `Error:` line that does not end in `retry...`; `22/.../Player.cpp:1733,1811,1823,1996,2024-2027,2441-2444`), or any 90 text arriving at least 900 ms after the session ended; mid-transfer retry texts (`Error: Wrong data len:…,retry...`, `:1901-1910`) and text printed from the idle loop during the blackout do not end it. The same hold follows the B5 written at each port open while the kind is unknown, and starts at the error text of an `.lz` upload whose decompression fails after the machine's B4 (`decompress!`, `Error: failed to create file [`, `Error: decompress file sum check error.`; `22/.../Player.cpp:1505-1521,1564-1569,1585-1595,2048-2055`), which then enters the upload error path's blackout; a bad block or bad decompress size after the first progress text reprints the last `#Info: decompart = N` instead (`:1527-1539,1556-1559`) and starts no hold (Known limitations). A1 bytes are never held, nor is the halt loop's B5: 0x18 is written at once and the halt loop keeps re-sending it (and its B5 each second) until a halt is confirmed, so a 0x18 dropped in the blackout acts on the first re-send after it. `!`, `~` and 0x19 (no re-send loop) are written at once and written again when the hold ends, in the order first written; a `!` or `~` superseded by a later `!`/`~` is not re-written, and 0x19 is re-written only under the forwarding rule of "Realtime and priority". A `?` or `*` dropped in the blackout expires as usual (the status loss resets the kind, conservative; Known limitations). Priority lines: written once; re-sent (at most 3 writes) only on **status proof**: an 81 that answers a `?` written after the line's last write (matched by the link's write sequence), when neither the confirmation text nor, for `abort`, a `Wait` came and the state is not `Wait`; after a status loss (an expired `?`) no reply counts until a `?` written after the first reply that follows the loss is answered, because the firmware may be answering the expired `?`. On CFW that `?` is decoded only after the line was taken up or lost, and every priority handler prints, or sets `Wait`, before it waits (`22/.../Player.cpp:734-775,1311-1323,1369-1376`). No re-send on a timer. While the kind is unknown a re-send needs the status proof **and** 2.5 s since the last write (on stock a status proves nothing about a line) |
+| 5 | After a transfer ends without success (upload refused while not idle, upload error or cancel, download busy, download error including a host B5), the firmware drops every received byte for 1 s (`22/.../SerialConsole.cpp:124-126`; `22/.../Player.cpp:1654-1656,2024-2026,2152-2154,2441-2443`). On the upload and download error paths the closing text (`error_msg`, e.g. `Info: Download canceled by Controller!`) is printed right after the blackout ends (`:2024-2027,2441-2444`), and a cancelled upload first closes and deletes files on the SD card (`:2003-2023`); a download refused busy prints `error: Machine is busy.` before its blackout (`:2140-2154`); a refused upload prints nothing (`:1644-1656`). A B5 outside a transfer is ignored (`22/.../SerialConsole.cpp:376-393`). Stock declares the wait but never uses it. Frames can also be lost to a CRC mismatch (`22/libs/MakeraFrame.cpp:122-124`) or ring overflow (`22/.../SerialConsole.cpp:130-131`) | **input-blackout hold**: after a transfer session ends other than by a completed B4 exchange (either side's B5, the machine's refusal, a timeout, a cancel for halt or a priority line, a client leaving), A2 lines and B frames wait until a closing text arrives or until `InputBlackout` (a `Config` field, default 1200 ms) after the session ended or after the busy text, whichever comes first. A closing text is one of the texts the firmware prints after its blackout (`Info: Upload canceled by Controller!`, `Info: Upload canceled by remote!`, `Info: Download canceled by Controller!`, `Info: Machine receive file too many retry error!`, an `Error:` line that does not end in `retry...`; `22/.../Player.cpp:1733,1811,1823,1996,2024-2027,2441-2444`), or any 90 text arriving at least 900 ms after the session ended; mid-transfer retry texts (`Error: Wrong data len:…,retry...`, `:1901-1910`) and text printed from the idle loop during the blackout do not end it. The same hold follows the B5 written at each port open while the kind is unknown, and starts at the error text of an `.lz` upload whose decompression fails after the machine's B4 (`decompress!`, `Error: failed to create file [`, `Error: decompress file error,`, `Error: decompress file sum check error.`; `22/.../Player.cpp:1505-1521,1564-1569,1585-1595,2048-2055`), which then enters the upload error path's blackout, and still applies after the failure text that ends it; a bad block or bad decompress size after the first progress text reprints the last `#Info: decompart = N` instead (`:1527-1539,1556-1559`), and the decompress state ("Files", upload step 5) refuses lines through that blackout until the failure text. A1 bytes are never held, nor is the halt loop's B5: 0x18 is written at once and the halt loop keeps re-sending it (and its B5 each second) until a halt is confirmed, so a 0x18 dropped in the blackout acts on the first re-send after it. `!`, `~` and 0x19 (no re-send loop) are written at once and written again when the hold ends, in the order first written; a `!` or `~` superseded by a later `!`/`~` is not re-written, and 0x19 is re-written only under the forwarding rule of "Realtime and priority". A `?` or `*` dropped in the blackout expires as usual (the status loss resets the kind, conservative; Known limitations). Priority lines: written once; re-sent (at most 3 writes) only on **status proof**: an 81 that answers a `?` written after the line's last write (matched by the link's write sequence), when neither the confirmation text nor, for `abort`, a `Wait` came and the state is not `Wait`; after a status loss (an expired `?`) no reply counts until a `?` written after the first reply that follows the loss is answered, because the firmware may be answering the expired `?`. On CFW that `?` is decoded only after the line was taken up or lost, and every priority handler prints, or sets `Wait`, before it waits (`22/.../Player.cpp:734-775,1311-1323,1369-1376`). No re-send on a timer. While the kind is unknown a re-send needs the status proof **and** 2.5 s since the last write (on stock a status proves nothing about a line) |
 | 6 | Halt prints `ERROR: Abort during cycle` (`22/.../SerialConsole.cpp:243-249`); `ALARM: Abort during cycle` is gone | both texts confirm a halt |
 | 7 | Continuous jog `$J -c` (Community Controller only offers it on CFW, `CC/Controller.py:1791-1794`), stopped by 0x19 or by 400 ms without keepalive 0x1A, ends with `^Y`; a line that comes more than 500 ms after a 0x19 jogs anyway (`22/.../SimpleShell.cpp:2797-2806,2998-3016`) | end rule and the 400 ms queue limit in "Command queue and reply routing"; 0x19 urgent, 0x1A only from the jog's owner ("Realtime and priority") |
 | 8 | `baud…` (any command word starting with `baud`, the shell matches by prefix, `22/.../SimpleShell.cpp:366-371`) with an argument switches the serial rate until 15 s without received bytes (`:1666-1685`, `22/.../SerialConsole.cpp:206-211`); the gateway's polls would keep the link on the wrong rate until a power cycle. `M485.1` switches every stream to unframed output (`22/.../SimpleShell.cpp:340-347`). `config-set` of `protocol` or a `uart…` key changes the protocol or rate at the next boot (`22/config2.default:82,327`). Community Controller sends `baud` only over USB (`CC/main.py:6729-6755`) | a line whose command word starts with `baud` and has an argument, a G-code line (also as a `buffer` argument) with an `M485` word (any subcode: bare `M485` only reports the protocol and `M485.2` does nothing in framed mode), or a `config-set` whose key is `protocol` or starts with `uart` is never sent: its sender gets 90 `error: not allowed through the gateway: it would change the serial link\n`. Stock 1.0.8 knows none of these, so the rule is the same on both. Every `\n` line of a client A2 is checked |
@@ -970,11 +1035,17 @@ Flags: `-serial` (default `/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A50285BI-i
   realtime replay written at the hold's end may be lost; a priority line is then re-sent on
   status proof, about 1.6-2.8 s after the cancel (up to about 3.7 s after the cancel while
   the kind is unknown). Nothing moves during an upload.
-- On Community Firmware an `.lz` upload whose decompression fails on a bad block or bad
-  decompress size after its first progress text reprints the last `#Info: decompart = N`
-  rather than an error (`22/.../Player.cpp:1527-1539,1556-1559`), so the gateway starts no
-  hold: lines and priority lines sent in the following 1 s blackout may be lost (a priority
-  line is re-sent on status proof).
+- On Community Firmware a halt during an `.lz` upload's decompression is taken only when
+  the decompression ends: the firmware decodes nothing until then, and its first `0x18`
+  waits in the UART FIFO ("Files", upload step 5). Nothing moves meanwhile.
+- After a gateway restart or a port reopen during a decompression the decompress state
+  starts only at the next decompress text, so on stock a line written before it can still
+  run late (by one progress gap at most). A `?` the link wrote before such a state started
+  can still expire unanswered; the status loss then resets the firmware kind, which is
+  re-detected after the decompression.
+- `DecompressQuiet` (15 s) is set before the hardware gate has measured the largest gap
+  between progress texts and is revised from that measurement; a longer gap ends the state
+  early, and a line written then runs late (stock) or is lost (Community Firmware).
 - On Community Firmware a line lost on the wire (CRC mismatch, ring overflow) ends at its
   status without a warning, where the stock end marker would time out with one.
 - On Community Firmware each transfer that ends without success usually costs a status

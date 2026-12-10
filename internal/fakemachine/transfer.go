@@ -181,30 +181,29 @@ func (m *Machine) requestOrFinish() {
 	}
 	m.send(frame.Frame{Type: frame.TypeFileEnd, Payload: fwOK})
 	// The fake stores .lz uploads as received instead of decompressing;
-	// the name and messages match Player.cpp:1444-1464,1094-1116.
-	path, isLZ := strings.CutSuffix(x.path, lzSuffix)
-	if i := strings.Index(x.path, lzSuffix); m.isCFW() && i >= 0 {
-		// CFW keeps the B0's `\n` in the path and cuts at the first ".lz"
-		// (22/.../Player.cpp:2044-2050).
+	// the name and messages match Player.cpp:1444-1464,1094-1116. Both
+	// firmwares cut the path at the first ".lz" (stock 1.0.9
+	// Player.cpp:1443-1446); CFW keeps the B0's `\n` in the path
+	// (22/.../Player.cpp:2044-2050).
+	path, isLZ := x.path, false
+	if i := strings.Index(x.path, lzSuffix); i >= 0 {
 		path, isLZ = x.path[:i], true
 	}
-	if isLZ && m.isCFW() && m.opts.DecompressFail {
-		// decompress prints its error, then the upload error path closes
-		// with the blackout and its own text (22/.../Player.cpp:1564-1569,
-		// 1585-1595,2048-2055,2024-2027).
-		m.send(frame.Text("Error: decompress file sum check error."))
-		m.xfer = nil
-		m.retry.Stop()
-		m.closeAfterBlackout("error: error in decompressing file!\r\n", m.opts.Blackout)
+	if isLZ && m.opts.DecompressFail {
+		m.failDecompress()
+		return
+	}
+	if isLZ && m.opts.DecompressTime > 0 {
+		m.startDecompress(path, x.data)
 		return
 	}
 	m.mu.Lock()
 	m.files[storedPath(path)] = x.data
 	m.mu.Unlock()
 	if isLZ {
-		m.send(frame.Text("#Info: decompart = 1\r\n"))
+		m.send(frame.Text(progressText(1)))
 	}
-	m.send(frame.Text("Info: upload success: " + path + ".\r\n"))
+	m.send(frame.Text(uploadSuccessText(path)))
 	m.endTransfer()
 }
 

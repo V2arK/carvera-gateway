@@ -53,6 +53,11 @@ type haltLoop struct {
 	isSent bool
 	start  time.Time
 	lastB5 time.Time
+	// paused is how long the decompress state was on since start, and
+	// pausedAt when it last came on while the loop runs (zero while off):
+	// that time does not count towards haltLimit.
+	paused   time.Duration
+	pausedAt time.Time
 }
 
 // priorityLine is an abort, suspend or resume awaiting its confirmation.
@@ -227,6 +232,9 @@ func (l *Link) startHalt(o Origin, isCancelled bool) {
 	if isCancelled {
 		h.lastB5 = h.start
 	}
+	if l.isDecompressing() {
+		h.pausedAt = h.start
+	}
 	l.halt = h
 	if l.conn == nil {
 		l.log.Warn("machine link down; halt will be sent when it is back")
@@ -274,6 +282,8 @@ func (l *Link) armHalt(h *haltLoop) {
 
 // haltTick re-sends the halt. It keeps ticking while the port is down: an
 // unconfirmed halt is still owed after a reopen, within the original budget.
+// The budget does not run while the machine decompresses: Community Firmware
+// reads the first 0x18 only after the decompression.
 //
 // Every haltB5Resend it writes B5 first, whether or not the link lent the
 // port for a transfer: after a gateway restart or a port drop the firmware
@@ -283,7 +293,7 @@ func (l *Link) armHalt(h *haltLoop) {
 // transfer when it arrives. Both wait for the gate like any out-of-band frame.
 func (l *Link) haltTick(h *haltLoop) {
 	now := time.Now()
-	if now.Sub(h.start) >= haltLimit {
+	if !l.isDecompressing() && now.Sub(h.start)-h.paused >= haltLimit {
 		l.log.Warn("halt not confirmed; giving up", "after", haltLimit)
 		l.halt = nil
 		return
@@ -381,6 +391,11 @@ func (l *Link) priority(o Origin, text string) {
 		return
 	}
 	np := &priorityLine{text: text, word: priorityWord(text), origin: o}
+	if l.isDecompressing() {
+		// Before the session cancel below: a refused line cancels nothing.
+		l.refusePriority(np, BusyRefusal(decompressReason), "machine decompressing an upload")
+		return
+	}
 	if l.isHaltedStatus(time.Now()) {
 		// A halted firmware ignores player commands until $X
 		// (FW/modules/utils/player/Player.cpp:278, 22/modules/utils/player/Player.cpp:521).

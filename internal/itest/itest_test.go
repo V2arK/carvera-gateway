@@ -616,6 +616,37 @@ func TestLimitRecoveryEndToEnd(t *testing.T) {
 	})
 }
 
+// TestLinesRefusedWhileUploadDecompresses: after an .lz upload's B4 the
+// firmware decompresses and runs (stock) or reads (Community Firmware) no
+// line until it ends, so a second app's line is refused with the reason and
+// never reaches the machine; after the success text it runs.
+func TestLinesRefusedWhileUploadDecompresses(t *testing.T) {
+	forBothFirmwares(t, func(t *testing.T, fw fakemachine.Firmware, isRealistic bool) {
+		h := newHarness(t, fakemachine.Options{Firmware: fw, RealisticRx: isRealistic, DecompressTime: 2 * time.Second})
+		uploader, other := h.dial(t), h.dial(t)
+		askVersion(t, uploader)
+		askVersion(t, other)
+		if err := uploader.Upload("/sd/gcodes/a.nc.lz", []byte("not really QuickLZ")); err != nil {
+			t.Fatalf("Upload: %v", err)
+		}
+		other.Send(a2("M851"))
+		other.Expect(t, textPrefix("error: Machine is busy. (upload decompressing)\r\n"), eventually)
+		uploader.Expect(t, textPrefix("Info: upload success: /sd/gcodes/a.nc."), eventually)
+		isM851 := func(f frame.Frame) bool {
+			return f.Type == frame.TypeCtrlMulti && strings.HasPrefix(string(f.Payload), "M851")
+		}
+		if n := h.received(isM851); n != 0 {
+			t.Fatalf("machine received M851 %d times during the decompression", n)
+		}
+		// The success text ends the state before the uploader can see it.
+		other.Send(a2("M851"))
+		other.Expect(t, textPrefix("ok"), eventually)
+		if n := h.received(isM851); n != 1 {
+			t.Fatalf("machine received M851 %d times, want the one after the decompression", n)
+		}
+	})
+}
+
 // TestQuickTapThenJog: Community Controller sends no new `$J -c` until it
 // gets ^Y for the last one, so every tap the gateway refuses or removes
 // must still end with ^Y, or the jog button stays dead.

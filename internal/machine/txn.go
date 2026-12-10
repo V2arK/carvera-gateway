@@ -114,6 +114,12 @@ func (l *Link) enqueue(t *txn) {
 		close(t.done)
 		return
 	}
+	if l.isDecompressing() {
+		// Before the unlock handling below: a refused $X must not end the
+		// halt loop.
+		l.refuseBusy(t, decompressReason, "machine decompressing an upload")
+		return
+	}
 	if t.isJog && l.isStopRemembered(t.client, time.Now()) {
 		// The release came before its own press; written now, the jog would
 		// start after the operator let go.
@@ -321,6 +327,7 @@ func (l *Link) Forget(clientID uint64) {
 		if l.follow.client == clientID {
 			l.follow = followUp{}
 		}
+		l.forgetDecompressOwner(clientID)
 		for prefix, r := range l.late.records {
 			if r.client == clientID {
 				r.isGone = true

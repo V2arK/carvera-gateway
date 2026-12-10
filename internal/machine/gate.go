@@ -67,7 +67,7 @@ func (l *Link) queueOOB(o *oobFrame) {
 // pollTick takes one tick of the status ticker. A tick never stacks a second
 // `?`: while one is unanswered it is dropped, and the next tick retries.
 func (l *Link) pollTick() {
-	if l.conn == nil || l.session != nil || l.poll.isPending {
+	if l.conn == nil || l.session != nil || l.poll.isPending || l.isDecompressing() {
 		return
 	}
 	now := time.Now()
@@ -147,7 +147,7 @@ func (l *Link) writeNext(now time.Time) bool {
 	if l.conn == nil || now.Before(l.quietUntil) {
 		return false
 	}
-	isPollDue := l.poll.isPending && l.session == nil && l.unanswered == nil && !now.Before(l.poll.deadline)
+	isPollDue := l.poll.isPending && l.session == nil && !l.isDecompressing() && l.unanswered == nil && !now.Before(l.poll.deadline)
 	if isPollDue && l.poll.isDeferred {
 		if i := slices.IndexFunc(l.oob, func(o *oobFrame) bool { return o.isUrgent }); i >= 0 {
 			return l.writeOOB(i)
@@ -426,6 +426,7 @@ func (l *Link) writeSession() bool {
 		w.result <- ErrCancelled
 		return true
 	}
+	l.noteSessionB0(w.s, w.f)
 	w.result <- nil
 	return true
 }

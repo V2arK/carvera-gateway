@@ -13,6 +13,7 @@ import (
 
 	"github.com/V2arK/carvera-gateway/internal/fakemachine"
 	"github.com/V2arK/carvera-gateway/internal/frame"
+	"github.com/V2arK/carvera-gateway/internal/machine"
 )
 
 // keepWait bounds the asynchronous keep after the success text.
@@ -20,7 +21,7 @@ const keepWait = 5 * time.Second
 
 func newTestUploads(t *testing.T, dir string) *UploadCopies {
 	t.Helper()
-	c := NewUploadCopies(dir, slog.New(slog.DiscardHandler))
+	c := NewUploadCopies(dir, machine.DefaultConfig().DecompressQuiet, slog.New(slog.DiscardHandler))
 	c.quiet = 200 * time.Millisecond
 	return c
 }
@@ -135,6 +136,23 @@ func TestUploadCopyNotKeptWithoutSuccess(t *testing.T) {
 	if names := dataFiles(t, c); len(names) != 0 {
 		t.Fatalf("files dir holds %v, want nothing", names)
 	}
+}
+
+func TestUploadCopyKeptAfterLongProgressGap(t *testing.T) {
+	// Longer than the old fixed 5 s wait, shorter than DecompressQuiet: the
+	// link still counts the upload as decompressing.
+	const gap = 6 * time.Second
+	if quiet := machine.DefaultConfig().DecompressQuiet; gap >= quiet {
+		t.Fatalf("gap %v not below DecompressQuiet %v", gap, quiet)
+	}
+	c := NewUploadCopies(t.TempDir(), machine.DefaultConfig().DecompressQuiet, slog.New(slog.DiscardHandler))
+	data := testData(1000)
+	const path = "/sd/gcodes/a.nc"
+	stage(t, c, path, data, md5Hex(data), 8192)
+	c.NoteText([]byte("#Info: decompart = 11\r\n"))
+	time.Sleep(gap)
+	c.NoteText([]byte("Info: upload success: " + path + ".\r\n"))
+	waitKept(t, c, path)
 }
 
 func TestUploadCopyIncompleteNotKept(t *testing.T) {

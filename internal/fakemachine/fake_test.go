@@ -714,3 +714,90 @@ func TestFakeStockRejectsCFWOnlyLines(t *testing.T) {
 	h.cmd("$F S100")
 	h.expect(frame.TypeText, "error:Invalid statement\n")
 }
+
+// decompressPoll and decompressTime give a decompression of a few progress
+// texts.
+const (
+	decompressPoll = 100 * time.Millisecond
+	decompressTime = 450 * time.Millisecond
+)
+
+func TestFakeDecompressServesIdleOnlyAtProgress(t *testing.T) {
+	m, h := newMachine(t, Options{RetryIdle: time.Minute, DecompressTime: decompressTime, DecompressPoll: decompressPoll})
+	data := testData(200)
+	h.send(frame.Frame{Type: frame.TypeFileStart, Payload: []byte("upload /sd/gcodes/x.nc.lz\n")})
+	h.send(frame.Frame{Type: frame.TypeFileMD5, Payload: []byte(md5Hex(data))})
+	h.expect(frame.TypeFileView, "ok\r\n")
+	h.uploadAfterView(data, 128)
+	sent := time.Now()
+	h.rt('?')
+	h.cmd("version")
+	h.rt(0x18)
+	// The idle loop runs, answering `?` and taking the halt, only where
+	// decompress prints its progress.
+	h.expect(frame.TypeStatus, idleStatus)
+	if d := time.Since(sent); d < decompressPoll/2 {
+		t.Fatalf("status answered %v after the `?`, want at the next progress text", d)
+	}
+	h.expect(frame.TypeText, "ALARM: Abort during cycle\r\n")
+	progress := 0
+	for {
+		f := h.next()
+		if f.Type == frame.TypeText && strings.HasPrefix(string(f.Payload), "#Info: decompart = ") {
+			progress++
+			continue
+		}
+		if string(f.Payload) != "Info: upload success: /sd/gcodes/x.nc.\r\n" {
+			t.Fatalf("got %02X %q, want progress or the success text", f.Type, f.Payload)
+		}
+		break
+	}
+	if progress < 3 {
+		t.Fatalf("%d progress texts, want one per poll and one at the end", progress)
+	}
+	if d := time.Since(sent); d < decompressTime-decompressPoll {
+		t.Fatalf("success text %v after the B4, want after the decompression", d)
+	}
+	// The line waited in the console ring and runs after decompression.
+	h.expect(frame.TypeText, "version = 1.0.8\n")
+	if got, ok := m.File("/sd/gcodes/x.nc"); !ok || !bytes.Equal(got, data) {
+		t.Fatalf("stored file = %d bytes (ok=%v), want the 200 uploaded bytes", len(got), ok)
+	}
+}
+
+func TestFakeDecompressLzInsidePath(t *testing.T) {
+	m, h := newMachine(t, Options{RetryIdle: time.Minute})
+	data := testData(10)
+	h.send(frame.Frame{Type: frame.TypeFileStart, Payload: []byte("upload /sd/gcodes/a.lz.nc\n")})
+	h.send(frame.Frame{Type: frame.TypeFileMD5, Payload: []byte(md5Hex(data))})
+	h.expect(frame.TypeFileView, "ok\r\n")
+	h.uploadAfterView(data, 128)
+	h.expect(frame.TypeText, "#Info: decompart = 1\r\n")
+	h.expect(frame.TypeText, "Info: upload success: /sd/gcodes/a.\r\n")
+	if _, ok := m.File("/sd/gcodes/a"); !ok {
+		t.Fatal("file not stored under the path cut at .lz")
+	}
+}
+
+func TestFakeStockDecompressFailure(t *testing.T) {
+	m, h := newMachine(t, Options{RetryIdle: time.Minute, DecompressFail: true})
+	data := testData(10)
+	h.send(frame.Frame{Type: frame.TypeFileStart, Payload: []byte("upload /sd/gcodes/a.nc.lz\n")})
+	h.send(frame.Frame{Type: frame.TypeFileMD5, Payload: []byte(md5Hex(data))})
+	h.expect(frame.TypeFileView, "ok\r\n")
+	h.uploadAfterView(data, 128)
+	h.expect(frame.TypeText, "Error: decompress file sum check error.")
+	start := time.Now()
+	h.cmd("version")
+	// The upload error path's delay pumps the idle loop.
+	h.rt('?')
+	h.expect(frame.TypeStatus, idleStatus)
+	h.expect(frame.TypeText, "error: error in decompressing file!\r\n")
+	if el := time.Since(start); el < decompressFailDelay-50*time.Millisecond {
+		t.Fatalf("failure text after %v, want after the firmware's %v delay", el, decompressFailDelay)
+	}
+	h.expect(frame.TypeText, "version = 1.0.8\n")
+	if _, ok := m.File("/sd/gcodes/a.nc"); ok {
+		t.Fatal("file stored after a failed decompression")
+	}
+}
