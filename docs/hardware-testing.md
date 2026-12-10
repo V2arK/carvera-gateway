@@ -143,11 +143,24 @@ and prepare the machine as in "Safe test job" above; "a job" below is that test 
    `switch extendout set to: off`, no app shows that text, and the extractor stops. Press
    halt again before `$X`: no second `switch extendout off`. Then `$X`. If the extractor
    kept running with the flag on, or the line is missing, report it with the trace.
-6. Before flashing, download `config.txt` and check it has `protocol makera` or no
+6. Switch state during a job is covered by the fake firmware only
+   (`TestStockDiagRefreshPausedWhileJobPlays`, `TestStockDiagRequestReadsWhileJobPlays`,
+   `TestStockDiagExpiryWhileJobPlaysNotReissued`,
+   `TestDiagJoinDuringJobGetsCachedFrameWithoutRead`). With `-sync-clients`, the gateway
+   writes no `diagnose` of its own while a stock job plays, only those that a client's
+   request causes; this applies to stock only. If you run a job with the flag on, record
+   in the trace whether any `gateway` `diagnose` was written between the job's first and
+   last `P:` status.
+7. Before flashing, download `config.txt` and check it has `protocol makera` or no
    `protocol` line: with `protocol smoothie` the machine would send no framed status at
    all after the flash.
 
-## Community Firmware 2.2.0c gate
+## Community Firmware 2.3.0c gate
+
+Community Firmware 2.2.0c is handled the same way and covered by the fake firmware; on a
+machine that runs it, run this gate with version `2.2.0c` in step 2 and skip steps 19
+and 20, which check changes made in 2.3.0c (the hash before a download's first frame and
+the abort that flushes its queued moves).
 
 Run with the serial trace on (as above) and prepare the machine as in "Safe test job";
 "a job" below is that test job, started from a controller. Record the results (pass or
@@ -155,8 +168,8 @@ fail, and every measured time).
 
 1. The journal shows `machine firmware kind=community` within 1 s of start; status
    frames in the trace carry `|G:`.
-2. The Pi's and the laptop's Community Controllers connect: version `2.2.0c`, the config
-   download completes, and both show live status.
+2. The Pi's and the laptop's Community Controllers (2.3.0 or later) connect: version
+   `2.3.0c`, the config download completes, and both show live status.
 3. Step jog each axis: it moves; the trace shows `$J ...` followed by `?`, never an
    `echo gw` frame; no `transaction timed out`. Each line's reply in the trace comes
    before the next client line is written.
@@ -185,14 +198,17 @@ fail, and every measured time).
    until that move ends, up to about 19 s, as stated under "Firmware" in the README; a latency
    near zero means the job was no longer playing and the step measured nothing).
 9. During the square of a job, once the status shows it playing, press abort three
-   times within 2 s, then halt 3 s after the first abort: one `abort` frame in the trace;
-   state `Wait` (the abort waits up to about 1.2 s for the current square side to end
-   first); journal `abort accepted`; the halt text arrives within 0.5 s of the halt
-   write. Without the halt the `Wait` would last about 30 s (see "Safe test job").
+   times within 1 s, then halt 1.5 s after the first abort, during the abort's
+   spindle-off dwell: one `abort` frame in the trace; motion stops at once, with no
+   `Wait`; journal `abort accepted`; the halt text arrives within 0.5 s of the halt
+   write, because no second `abort` reached the firmware during the dwell. (On 2.2.0c
+   the abort shows `Wait` instead, for about 30 s while it runs out its queued moves;
+   see "Safe test job".)
 10. After the job: status shows `P:...,0,...`; a new controller connects and its config
     download is relayed from the machine (a machine B0 in the trace).
 11. Upload from the laptop while a job plays (during the square or the slow move, with
-    the status showing it playing): refused at once (no B0 in the trace).
+    the status showing it playing): refused at once with
+    `error: Machine is busy. (job running)` (no B0 in the trace).
 12. MDI `baud 921600`: the reply is `error: not allowed through the gateway...` and
     nothing is written.
 13. During the square of a job, once the status shows it playing, send `suspend` from
@@ -215,11 +231,39 @@ fail, and every measured time).
     wait ends before the machine listens again (its SD card took more than 0.2 s to close
     and delete the file); report D, since the wait should then end only on that text (at
     most 3.2 s).
-17. Switch state during a job is covered by the fake firmware only
-    (`TestStockDiagRefreshPausedWhileJobPlays`, `TestStockDiagRequestReadsWhileJobPlays`,
-    `TestStockDiagExpiryWhileJobPlaysNotReissued`,
-    `TestDiagJoinDuringJobGetsCachedFrameWithoutRead`). With `-sync-clients`, the gateway
-    writes no `diagnose` of its own while a stock job plays, only those that a client's
-    request causes; this applies to stock only. If you run a job with the flag on, record
-    in the trace whether any `gateway` `diagnose` was written between the job's first and
-    last `P:` status.
+17. Decompression. Upload a large G-code file (at least 1 MB) from the Pi; Community
+    Controller compresses it when the machine supports it, so the B0 in the trace ends in
+    `.lz`. Between the machine's B4 and `Info: upload success`, switch EXT on and off from
+    the laptop: each switch gets `error: Machine is busy. (upload decompressing)` (the
+    patched app shows it in its notice banner) and the trace shows no line written to the
+    machine until the success text; the journal shows no `transaction timed out`. Record
+    the decompression time (B4 to the success text) and the largest gap between two
+    `#Info: decompart` texts: the gateway assumes the decompression ended after 15 s
+    without one (`DecompressQuiet`), so report any gap above 10 s.
+18. Halt during a short decompression: upload a small file (about 100 kB) from the Pi and
+    press halt on the laptop right after the machine's B4. The firmware reads nothing
+    until the decompression ends, so record the halt latency (halt write to the halt
+    text); expected: the halt text arrives within 0.5 s of the success text, and the
+    journal shows `halt confirmed` and no `halt not confirmed; giving up`. `$X` then.
+19. First MD5 of a download: copy a file of at least 20 MB onto the SD card directly (not
+    through a controller, so it has no `.md5` sidecar), then download it from the laptop.
+    The firmware hashes it in full before its first frame. Record the time from the
+    machine B0 to the machine's B1 in the trace; the gateway waits 120 s for it
+    (`FirstMD5Wait`), so report any time above 60 s. The download completes. Do not
+    press halt during the hash: the firmware reads nothing until it ends.
+20. Abort take and drain. During the square of a job, once the status shows it playing,
+    press abort on the Pi, then abort and `version` on the laptop within 1 s: the trace
+    shows one `abort` frame and motion stops at once (2.3.0c flushes its queued moves,
+    with no `Wait`); the journal shows `abort accepted` with `by=job stopped playing`;
+    the laptop gets `abort already in progress; halt stops at once`; the trace shows no
+    line written between the `abort` frame and `Aborted playing or paused file.`, which
+    reaches both apps; then the laptop's `version` is written and answered. Record the
+    time from the `abort` write to `abort accepted` (the take) and to the `Aborted` text
+    (the drain, expected about 3 s: the spindle-off dwell). The journal shows no
+    `abort drain ended` warning (the gateway ends a drain after 8 s, `AbortDrainMax`).
+21. `version` during a job: during the slow 20 s move of a job, send `version` from the
+    laptop's MDI. Record the time from its write to `version = 2.3.0c` in the trace; it
+    may wait until that move ends (rule 2 of "Community Firmware support" in
+    docs/design.md), and the gateway waits 30 s while a job plays before it reports
+    `gateway: no reply within 30 s`. Only the laptop shows the reply; the journal shows no
+    `transaction timed out`. Do not press halt in this step.

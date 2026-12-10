@@ -190,7 +190,8 @@ const (
 	FirmwareUnknown Firmware = iota
 	// FirmwareStock is Makera's stock firmware 1.0.8.
 	FirmwareStock
-	// FirmwareCommunity is Carvera Community Firmware 2.2.0c.
+	// FirmwareCommunity is Carvera Community Firmware 2.2.0c or 2.3.0c,
+	// which no rule tells apart.
 	FirmwareCommunity
 )
 

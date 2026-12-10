@@ -20,8 +20,9 @@ on a Raspberry Pi 5 (any Linux machine with the USB cable plugged in should do).
 
 | Firmware | Status |
 | --- | --- |
-| Stock 1.0.8 | Run on a Carvera Air with three apps connected at once: jog, MDI, jobs, halt during motion and during an upload, uploads and downloads, switch state and a job started on one device followed on the others. |
-| Carvera Community Firmware 2.2.0c | Supported, but tested only against the fake firmware in `internal/fakemachine`. Not yet run on hardware; see "Firmware" below for what differs. |
+| Stock 1.0.8 | Run on a Carvera Air with three apps connected at once: jog, MDI, jobs, halt during motion and during an upload, uploads and downloads, switch state and a job started on one device followed on the others. The extractor-off flag (`-stock-halt-ext-off`) and the paused switch-state refresh during a job are tested only against the fake firmware in `internal/fakemachine`. |
+| Carvera Community Firmware 2.3.0c | Supported, and the firmware the author's Carvera Air runs. Tested against the fake firmware; the hardware gate in [docs/hardware-testing.md](docs/hardware-testing.md) has not been run yet. See "Firmware" below for what differs. |
+| Carvera Community Firmware 2.2.0c | Supported, but tested only against the fake firmware. |
 
 Only the Carvera Air has been tested. The Carvera (C1) uses the same firmware protocol and
 may work, but it is untested.
@@ -36,7 +37,9 @@ may work, but it is untested.
 - Halt, feed hold and jog stop are realtime bytes and are never queued behind lines.
   `abort`, `suspend` and `resume` jump the queue.
 - File transfers (upload, download) hold the link for the duration; other apps get
-  `error: Machine is busy.` until it ends, and a halt cancels the transfer first.
+  `error: Machine is busy. (transfer running)` until it ends, and a halt cancels the
+  transfer first. The gateway's busy refusals say why in brackets, and a line that gets
+  no reply in time is answered `gateway: no reply within <N> s; the line may still run`.
 - `config.txt` is cached so an app connecting during a job (when the firmware refuses
   downloads) still finishes its connect sequence.
 
@@ -48,14 +51,19 @@ from traces).
 
 Unpatched apps work: Carvera Community Controller and the official Makera controllers
 connect to the gateway as if it were the machine. Two optional features need a small
-patch to Community Controller, published as the `gateway-sync` branch of
-[V2arK/Carvera_Controller](https://github.com/V2arK/Carvera_Controller/tree/gateway-sync):
+patch to Community Controller, published as the `gateway-sync-2.3` branch of
+[V2arK/Carvera_Controller](https://github.com/V2arK/Carvera_Controller/tree/gateway-sync-2.3)
+(based on Community Controller 2.3.0; the older `gateway-sync` branch is based on 2.2.0):
 
 - switch state (for example the light) changed on one device shows on the others (setting "Accept Shared Switch State");
 - a job started on one device is followed on the others, including a device that connects
   mid-job (setting "Follow Jobs Started Elsewhere").
 
-Both need the gateway's `-sync-clients` flag.
+Both need the gateway's `-sync-clients` flag. The branch also shows the gateway's
+refusals and notices in a banner for a few seconds instead of an alarm, offers unlock
+(with a warning that the position may be lost) after a motor-driver alarm, and says when
+a USB port is held by another program. On Community Firmware 2.3.0c use Community
+Controller 2.3.0 or later (patched or not): older versions show Auto Ext. Out as off.
 
 ## Build
 
@@ -117,12 +125,13 @@ Logs: `journalctl -u carvera-gateway -f`
 
 ## Firmware
 
-Both stock firmware 1.0.8 and Carvera Community Firmware 2.2.0c are supported. Nothing is
-configured: the gateway tells them apart from the machine's status replies (Community
-Firmware adds a `G:` field) and logs the result, for example
-`machine firmware kind=community`, within about a second of opening the port. It checks
-again after every gap in status replies, so reflashing the machine while the gateway runs
-is noticed once the machine answers again. Until it knows the firmware, it takes the
+Stock firmware 1.0.8 and Carvera Community Firmware 2.2.0c and 2.3.0c are supported.
+Nothing is configured: the gateway tells stock from Community Firmware by the machine's
+status replies (Community Firmware adds a `G:` field) and logs the result, for example
+`machine firmware kind=community`, within about a second of opening the port; the two
+Community Firmware releases need no different handling. It checks again after every gap
+in status replies, so reflashing the machine while the gateway runs is noticed once the
+machine answers again. Until it knows the firmware, it takes the
 careful path: lines wait up to about 1.2 s after the port opens, and realtime bytes (halt,
 feed hold, jog stop) are never delayed.
 
@@ -169,8 +178,14 @@ On both firmwares the gateway never sends a line that would change the serial li
 `error: not allowed through the gateway: it would change the serial link`. The list is
 not complete: `dfu`, `break`, an `M485.1` inside a job file, or a hand-edited
 `config.txt` (`protocol smoothie`, a `uart.baud_rate`) still cut the link until the SD
-card is fixed. Uploads are refused with `error: Machine is busy.` while a job may be
-active.
+card is fixed. Uploads are refused with `error: Machine is busy. (job running)` while a
+job may be active.
+
+After an upload of a compressed (`.lz`) file the machine decompresses it and reads no line
+meanwhile (Community Firmware reads nothing at all, halt included, until it ends). Lines
+sent then are refused with `error: Machine is busy. (upload decompressing)`; send them
+again once the upload's success text appears. Nothing moves meanwhile; on Community
+Firmware a halt pressed then acts when the decompression ends.
 
 ## Known limitations
 
@@ -178,8 +193,8 @@ active.
   both connect while their clocks differ by more than 10 s they may each reset the machine
   clock on connect. Harmless for machining.
 - During a transfer the machine is deaf; a halt first cancels the transfer. Other lines
-  sent while a transfer runs are refused with `error: Machine is busy.`; send them again
-  when it ends.
+  sent while a transfer runs are refused with `error: Machine is busy. (transfer
+  running)`; send them again when it ends.
 - Every controller downloads `/sd/config.txt` when it connects, and the firmware refuses
   downloads while the machine moves. The gateway remembers the file from the last download
   it relayed and serves that copy only when a config download would otherwise be refused
@@ -190,8 +205,8 @@ active.
 - After a gateway restart in the middle of a job the playing file is unknown, so it is not
   announced to apps that connect later.
 - Status polls stop during a transfer, so a download sent straight after a long transfer
-  is refused with `error: Machine is busy.` until the next status reply (about 200 ms);
-  retrying then works.
+  is refused with `error: Machine is busy. (job running)` until the next status reply
+  (about 200 ms); retrying then works.
 
 ## License
 

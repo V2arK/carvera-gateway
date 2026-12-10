@@ -1,6 +1,7 @@
 // Package fakemachine is a test-only model of the serial side of a Carvera
 // Air running stock firmware 1.0.8, as described in docs/protocol.md, or
-// Community Firmware 2.2.0c (cfw.go, design.md "Community Firmware support").
+// Community Firmware 2.2.0c or 2.3.0c (cfw.go, design.md "Community Firmware
+// support").
 package fakemachine
 
 import (

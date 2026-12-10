@@ -2,8 +2,8 @@
 
 ## Problem
 
-The Makera Carvera Air (stock firmware v1.0.8 or Carvera Community Firmware 2.2.0c, both
-speaking the `makera` framed protocol) talks to one controller at a time. The use case is one person with several devices: a Raspberry Pi 5 with a
+The Makera Carvera Air (stock firmware v1.0.8 or Carvera Community Firmware 2.3.0c or
+2.2.0c, all speaking the `makera` framed protocol) talks to one controller at a time. The use case is one person with several devices: a Raspberry Pi 5 with a
 7" touchscreen next to the machine, a laptop, and an Android phone, with every device's
 controller app connected at the same time, seeing live state, and able to operate the
 machine, switching devices without disconnecting anything.
@@ -27,7 +27,10 @@ machine, switching devices without disconnecting anything.
 ## Non-goals
 
 - Multiple people operating at once; conflict resolution beyond first-come-first-served.
-- Changing the firmware or the controller apps.
+- Changing the firmware, or needing a patched controller app: unpatched apps work. The
+  optional Community Controller fork ("Controller patch") adds settings to follow other
+  devices and fixes for using the machine through the gateway; no gateway rule depends on
+  it.
 - A web UI. (Phone access is through the Android controller apps.)
 - Wi-Fi link to the machine. The machine's own Wi-Fi is turned off
   (`config-set sd wifi.enable false`).
@@ -85,7 +88,7 @@ support" says so and wins:
 | `server` | TCP accept, per-client read/write loops, probe silence, routing, broadcast. |
 | `discovery` | Machine-style UDP 3333 advertisement. |
 | `gateway` | `Run(ctx, Config, Opener, net.Listener, *slog.Logger)`: wires everything; used by `cmd/carvera-gateway` and end-to-end tests. |
-| `fakemachine` (tests) | Firmware model built from protocol.md: stock 1.0.8 (default) or Community Firmware 2.2.0c. |
+| `fakemachine` (tests) | Firmware model built from protocol.md: stock 1.0.8 (default), Community Firmware 2.2.0c or 2.3.0c. |
 
 ## Behaviour
 
@@ -855,8 +858,9 @@ job's G-code or follow its progress, and the machine cannot be asked for it whil
 ### Controller patch
 Stock Community Controller cannot follow another device (it parses a diagnose line only
 right after its own request; it never learns which file another device is playing). A
-small patch set, kept on branch `gateway-sync` of a fork of Carvera_Controller, adds two
-settings, both off by default:
+small patch set, kept on branch `gateway-sync-2.3` of a fork of Carvera_Controller (based
+on Community Controller 2.3.0, version `2.3.0+gw`; branch `gateway-sync`, based on 2.2.0,
+is kept for rollback), adds two settings, both off by default:
 - accept unsolicited diagnose frames (`{X:` lines) and apply them through the existing
   `updateDiagnose` path, which already ignores a switch for 2–3 s after the user's own
   toggle;
@@ -864,6 +868,19 @@ settings, both off by default:
   file, select that remote file and download it in the background (served by the
   gateway's copy during the job); a failed background download writes an MDI line instead
   of a popup.
+
+The branch also carries fixes that are not settings:
+- the gateway's notices (texts starting `error: Machine is busy`, `gateway:` or
+  `error: not allowed through the gateway`) show for 4 s in a banner that takes no
+  touches, drawn above any open popup, instead of setting the alarm message; the MDI line
+  stays;
+- a motor-driver alarm (halt reasons 22-24) offers "Unlock and Stay in Position" with a
+  warning that the position may be lost, and Reset, instead of Reset only; the safe-Z
+  unlock is hidden there, because it moves on possibly wrong coordinates;
+- a USB port another program holds (a serial gateway, another controller) gives a message
+  that says so, instead of a generic failure;
+- the halt and unlock popups open again after one was dismissed while it faded in.
+
 The patched app runs from source in a Python venv (the AppImage and macOS bundle are
 PyInstaller builds whose code cannot be patched in place).
 
@@ -915,14 +932,21 @@ PyInstaller builds whose code cannot be patched in place).
   button looks accepted.
 
 ### Community Firmware support
-The machine runs stock 1.0.8 today; the owner will flash Carvera Community Firmware (CFW)
-2.2.0c (`firmware-2.2.0c.bin`, the build for the C1 and the Air). The gateway works with
-both and tells them apart at run time; nothing is configured. Sources: an audit of the
-CFW source against the gateway and two independent reviews of this section (not
-published; their findings are folded in below), the CFW
-source (tag `v2.2.0c`, commit `2c97111c`, cited `22/` = its `src/`) and the stock 1.0.8
-source (`FW/`, as in protocol.md). Framing, CRC, status and diagnose frame layout, file
-transfer packets and the busy refusal are the same on both.
+The machine runs Carvera Community Firmware (CFW) 2.3.0c, the stable release of
+2026-12-08 (before 2026-12-09 it ran stock 1.0.8). The gateway supports stock 1.0.8, CFW
+2.2.0c and CFW 2.3.0c, and tells stock from CFW at run time; nothing is configured.
+Sources: an audit of the CFW source against the gateway and two independent reviews of
+this section (not published; their findings are folded in below), the CFW 2.2.0c source
+(tag `v2.2.0c`, commit `2c97111c`, cited `22/` = its `src/`), an audit of the 2.3.0c
+changes against it (cited `cfw23/`, as in protocol.md) and the stock 1.0.8 source (`FW/`,
+as in protocol.md). Framing, CRC, the diagnose frame layout, file transfer packets and
+the machine's busy refusal are the same on all three. 2.3.0c differs from 2.2.0c in the
+status frame (`S:` gains a value, `PWM:` is gone; the diagnose triggers, "Telling the
+firmware apart" below), the abort ("Realtime and priority") and the download's first MD5
+("Files", download step 2). Both CFW releases detach the serial receive interrupt for a
+whole upload, its decompression included (`cfw23/Player.cpp:2059-2062`, re-attached at
+`:2470-2485`): nothing is decoded then, `?` and `0x18` included ("Files", upload step 5,
+the decompress state).
 
 The central CFW hazard (rule 2): once the firmware has decoded an A2 or B0, it decodes
 nothing more, A1 included, until its main loop has run that line. Any step that waits while
@@ -935,7 +959,7 @@ knows a step is running.
 
 What differs, and the rule for each:
 
-| # | CFW 2.2.0c behaviour | Gateway rule |
+| # | CFW behaviour (2.2.0c source; 2.3.0c the same unless noted) | Gateway rule |
 |---|---|---|
 | 1 | An A2 payload is one console line: no split at `\n` (`22/modules/communication/SerialConsole.cpp:259-270`). `cmd\necho gw<N>` runs `cmd` with junk arguments (`$J ... gw3` fails with `error:bad axis G`; `config-set sd k v\necho gw1` would write a value holding a newline) and never echoes | no end marker on CFW: lines without a recognisable end use the status end ("Command queue and reply routing"); `$J -c` has its own rule |
 | 2 | Receive path: an interrupt fills a 1024-byte ring (`:119-136`); frames are decoded in the idle loop only while no A2/B0 is waiting (`:196-204`); an A2 or B0 sets the wait (`:386-392`), which only the main loop clears when it runs the line (`:259-270`). Blocking steps pump only the idle loop (`22/modules/robot/Conveyor.cpp:130-166`, `22/libs/utils.cpp:410-421`); the job player feeds one file line per main-loop pass and blocks while the queue is full, and runs `buffer`ed lines at `play` in the same way (`22/modules/utils/player/Player.cpp:881-898,1051`) | the gateway writes no A2 or B0 of its own (no marker, no `diagnose` A2, priority re-sends only on proof, rule 5); it holds client lines, B0 grants and priority lines where it knows a step is running (below); the 16-byte-FIFO write discipline ("Serial writes") is kept and helps here: a `?` that expires because A1 is frozen sets the status-loss hold, so the gateway does not stack lines behind a freeze |
@@ -1071,12 +1095,17 @@ Parked (no change now, with reason):
   move, and stock 1.0.8 behaves the same (no `P:` then).
 
 Community Controller through the gateway on CFW (fork `V2arK/Carvera_Controller`, branch
-`gateway-sync`, based on Community Controller 2.2.0): it detects CFW from `version`
-(passed through unchanged), then uses `is_playing` from status for its own job checks
-(`CC/main.py:6411-6418`), continuous jog (rule 7), `$F`/`$O` overrides and M46x probing
-(end rules above). USB baud negotiation runs only on a direct USB connection (rule 8). The
-fork's two patches parse the diagnose frame and the `Playing /<path>` text, both unchanged
-on CFW. No controller change is needed.
+`gateway-sync-2.3`, based on Community Controller 2.3.0; "Controller patch"): it detects
+CFW from `version` (passed through unchanged), then uses `is_playing` from status for its
+own job checks (`CC/main.py:6411-6418`), continuous jog (rule 7), `$F`/`$O` overrides and
+M46x probing (end rules above). USB baud negotiation runs only on a direct USB connection
+(rule 8). The fork's two settings parse the diagnose frame and the `Playing /<path>`
+text, both unchanged on CFW. Community Controller 2.3.0 reads the ext-out flag from the
+10-value `S:` of 2.3.0c; an older one reads the trailing `0` and shows Auto Ext. Out as
+off, through the gateway or not, so on 2.3.0c use 2.3.0 or later. The fork's other fixes
+are on the app side: the notice banner shows the gateway's busy reasons and timeout
+notices without blocking the screen, motor-driver alarms can be unlocked, and a USB port
+held by the gateway gets a message naming the cause. No gateway rule depends on them.
 
 ## Configuration
 
@@ -1098,9 +1127,9 @@ Flags: `-serial` (default `/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A50285BI-i
   during the `M5` dwell waits behind it and holds status and halt for up to 3 s.
 - After a gateway restart in the middle of a job the playing file is unknown, so it is not
   announced to clients that connect later.
-- On Community Firmware 2.2.0c any A2 or B0 a client sends while the firmware is in a
-  blocking step holds status, halt (0x18) and feed hold until that step ends
-  ("Community Firmware support", rule 2). The gateway writes none of its own and holds
+- On Community Firmware (2.2.0c and 2.3.0c) any A2 or B0 a client sends while the
+  firmware is in a blocking step holds status, halt (0x18) and feed hold until that step
+  ends ("Community Firmware support", rule 2). The gateway writes none of its own and holds
   client and priority lines during a drain (`Wait`, or a taken abort until its text) and
   behind a blocking line it sent,
   but it cannot see every step:
@@ -1167,22 +1196,20 @@ Flags: `-serial` (default `/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A50285BI-i
 - Unit tests per package against byte-level fixtures from protocol.md.
 - `fakemachine` speaks the serial side over an in-memory pipe; integration tests run the
   gateway against it with several simulated clients. It models stock 1.0.8 by default and
-  Community Firmware 2.2.0c on request; the integration tests run against both, so 1.0.8
-  stays covered once the machine runs Community Firmware and can no longer be tested on
+  Community Firmware 2.2.0c or 2.3.0c on request; the integration tests run against all
+  three (the Community Firmware-only cases against both releases), so 1.0.8 and 2.2.0c
+  stay covered while the machine runs 2.3.0c and they can no longer be tested on
   hardware. A golden record of the frames the gateway writes in a canonical stock session
   (taken before the Community Firmware work) guards the stock wire behaviour; it changes
   only for the deltas listed in the Community Firmware plan. In CFW mode the fake records
   every A1 byte that waited behind a held A2 or B0 and which line held it; an end-to-end
   test fails if a frame the gateway wrote on its own held one.
-- Hardware gate after flashing Community Firmware 2.2.0c (gateway `-trace` on), see
-  README.md "Hardware gate: after flashing Community Firmware 2.2.0c".
-- Hardware gate before enabling the service, in order: (1) start and stop the gateway
-  three times with the machine idle and confirm it does not reset; (2) two real Community
-  Controllers (Pi + laptop) plus the Android app see live status; (3) jog, MDI, upload,
-  download, halt during an upload; spindle off, no tool, Z raised; (4) run `config-set`,
-  `play` and `cat` and watch the journal for `transaction timed out` and `machine stopped
-  answering` (a lost frame); (5) a config download during a job is served from the copy;
-  (6) two controllers connecting at once lose no line.
+- Hardware gates: `docs/hardware-testing.md` holds the basic gate before enabling the
+  service, the stock 1.0.8 gate and the Community Firmware 2.3.0c gate (gateway `-trace`
+  on), including the measurements that revise the judgment-call timings
+  (`DecompressQuiet`, `FirstMD5Wait`, `AbortDrainMax`). Rules for stock only
+  (`-stock-halt-ext-off`, the paused diagnose refresh during a job) are tested against
+  the fake firmware only.
 
 ## Deployment
 
