@@ -90,11 +90,16 @@ func statusFields(payload []byte) (state string, fields []string) {
 	return parts[0], parts[1:]
 }
 
-// Indexes into the 81 S: field "rpm,target,ovr,vac[,spindleTemp],powerTemp,0,0,extout"
-// (protocol.md "81 status grammar").
+// Indexes into the 81 S: field, "rpm,target,ovr,vac[,spindleTemp],powerTemp,0,0,extout"
+// on stock and CFW 2.2.0c (protocol.md "81 status grammar") and
+// "rpm,target,ovr,chipclear,spindleTemp,powerTemp,0,0,extout,0" on CFW 2.3.0c
+// (cfw23/Kernel.cpp:469-499).
 const (
 	spindleTargetIndex = 1
 	vacuumModeIndex    = 3
+	// modeTailLen is how many trailing S: values hold the ext-out flag on
+	// every layout: "0,extout" or "extout,0", the other value constant.
+	modeTailLen = 2
 )
 
 // StatusDiagKey reduces an 81 payload to what hints at a switch change:
@@ -122,13 +127,15 @@ func StatusDiagKey(payload []byte) string {
 }
 
 // spindleKey keeps whether the spindle target is zero and the vacuum and
-// ext-out mode flags; speed and temperatures change all the time.
+// ext-out mode flags; speed and temperatures change all the time. The last
+// two values carry the ext-out flag whichever firmware printed them, so the
+// key needs no firmware detection.
 func spindleKey(v []string) string {
 	if len(v) <= vacuumModeIndex {
 		return strings.Join(v, ",")
 	}
 	isTargetZero := strings.Trim(v[spindleTargetIndex], "0.") == ""
-	return boolKey(isTargetZero) + "," + v[vacuumModeIndex] + "," + v[len(v)-1]
+	return boolKey(isTargetZero) + "," + v[vacuumModeIndex] + "," + strings.Join(v[len(v)-modeTailLen:], ",")
 }
 
 func boolKey(b bool) string {

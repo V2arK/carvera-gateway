@@ -1,6 +1,9 @@
 package proto
 
-import "testing"
+import (
+	"fmt"
+	"testing"
+)
 
 func TestIsDiagnose(t *testing.T) {
 	for line, want := range map[string]bool{
@@ -110,6 +113,29 @@ func TestStatusDiagKey(t *testing.T) {
 	for name, s := range different {
 		if got := StatusDiagKey([]byte(s)); got == key {
 			t.Errorf("%s: key unchanged (%q)", name, got)
+		}
+	}
+}
+
+func TestStatusDiagKeyExtOutOnEveryLayout(t *testing.T) {
+	// %s is the ext-out flag; the temperatures differ between off and on so
+	// a key that kept them would change for the wrong reason.
+	layouts := []struct {
+		name, format string
+	}{
+		{"stock without spindle temperature", "<Idle|MPos:0,0,0,0,0|S:0.0,0.0,100.0,0,%s,0,0,%s|T:1,0.000,-1|C:2,0,0,1>\n"},
+		{"stock and CFW 2.2.0c", "<Idle|MPos:0,0,0,0,0|S:0.0,0.0,100.0,0,%s,31.0,0,0,%s|T:1,0.000,-1|C:2,0,0,1|PWM:0.000>\n"},
+		{"CFW 2.3.0c", "<Idle|MPos:0,0,0,0,0|S:0.0,0.0,100.0,0,%s,31.0,0,0,%s,0|T:1,0.000,-1,0|C:2,0,0,1>\n"},
+	}
+	for _, l := range layouts {
+		off := StatusDiagKey([]byte(fmt.Sprintf(l.format, "24.5", "0")))
+		on := StatusDiagKey([]byte(fmt.Sprintf(l.format, "26.0", "1")))
+		warmer := StatusDiagKey([]byte(fmt.Sprintf(l.format, "26.0", "0")))
+		if off == on {
+			t.Errorf("%s: ext-out flag does not change the key (%q)", l.name, off)
+		}
+		if off != warmer {
+			t.Errorf("%s: a temperature changes the key:\n got %q\nwant %q", l.name, warmer, off)
 		}
 	}
 }

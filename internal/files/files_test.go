@@ -132,7 +132,7 @@ type harness struct {
 	toMachine, fromMachine *frameLog
 }
 
-func newHarness(t *testing.T, opts fakemachine.Options) *harness {
+func newHarness(t *testing.T, opts fakemachine.Options, mods ...func(*machine.Config)) *harness {
 	t.Helper()
 	h := &harness{
 		t:           t,
@@ -143,6 +143,9 @@ func newHarness(t *testing.T, opts fakemachine.Options) *harness {
 	}
 	cfg := machine.DefaultConfig()
 	cfg.Reopen = 100 * time.Millisecond
+	for _, mod := range mods {
+		mod(&cfg)
+	}
 	open := func() (io.ReadWriteCloser, error) {
 		return &loggedPort{ReadWriteCloser: h.m.Port(), out: h.toMachine, in: h.fromMachine}, nil
 	}
@@ -153,7 +156,7 @@ func newHarness(t *testing.T, opts fakemachine.Options) *harness {
 	h.config = NewConfigCopy(t.TempDir(), log)
 	h.uploads = NewUploadCopies(t.TempDir(), machine.DefaultConfig().DecompressQuiet, log)
 	h.link.SetTextObserver(h.uploads.NoteText)
-	h.relay = NewRelay(h.link, h.config, h.uploads, log)
+	h.relay = NewRelay(h.link, h.config, h.uploads, cfg.FirstMD5Wait, log)
 	ctx, cancel := context.WithCancel(context.Background())
 	runDone := make(chan error, 1)
 	go func() { runDone <- h.link.Run(ctx) }()
@@ -709,6 +712,48 @@ func TestDownloadClientRetry(t *testing.T) {
 	}
 	if len(seq2) != 2 || !bytes.Equal(seq2[0].Payload, seq2[1].Payload) {
 		t.Fatalf("client got B3 seq 2 %d times (want the same frame twice)", len(seq2))
+	}
+}
+
+func TestDownloadWaitsForFirstMD5Hash(t *testing.T) {
+	data := testData(30000)
+	h := newHarness(t, fakemachine.Options{
+		Firmware:    fakemachine.Community230,
+		MD5HashTime: machineTimeout + time.Second,
+		Files:       map[string][]byte{downloadPath: data},
+	})
+	c := newDownloadClient()
+	if err := h.download(c, 1); err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	if !bytes.Equal(c.file, data) {
+		t.Fatalf("client reassembled %d bytes, want %d identical", len(c.file), len(data))
+	}
+}
+
+func TestDownloadFirstMD5WaitBounded(t *testing.T) {
+	const firstMD5Wait = 300 * time.Millisecond
+	h := newHarness(t, fakemachine.Options{
+		Firmware:    fakemachine.Community230,
+		MD5HashTime: 3 * firstMD5Wait,
+		Files:       map[string][]byte{downloadPath: testData(300)},
+	}, func(c *machine.Config) { c.FirstMD5Wait = firstMD5Wait })
+	c := newDownloadClient()
+	done := start(func() error {
+		_, err := h.relay.Download(context.Background(), 1, c, downloadB0(downloadPath))
+		return err
+	})
+	h.waitFor(eventually, "machine B0", func() bool { return h.received(isType(frame.TypeFileStart)) == 1 })
+	sent := time.Now()
+	if err := wait(t, done, transferLimit, "Download"); !errors.Is(err, errMachineTimeout) {
+		t.Fatalf("Download: %v, want %v", err, errMachineTimeout)
+	}
+	got := c.frames()
+	if len(got) != 1 || got[0].f.Type != frame.TypeFileCancel {
+		t.Fatalf("client got %d frames, want B5 alone", len(got))
+	}
+	if took := got[0].at.Sub(sent); took >= 3*firstMD5Wait {
+		t.Fatalf("client B5 %v after the machine B0, want about %v", took, firstMD5Wait)
 	}
 }
 

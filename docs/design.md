@@ -577,7 +577,13 @@ Upload (client → machine):
 
 Download (machine → client):
 1. Client B0 `download <path>`. Gateway opens a session, sends machine B0.
-2. Machine B1 md5 → relayed to the client immediately.
+2. Machine B1 md5 → relayed to the client immediately. The gateway waits up to
+   `FirstMD5Wait` (a `Config` field, default 120 s) for it, and 30 s for every later
+   machine frame: Community Firmware 2.3.0c hashes a file that has no usable `.md5`
+   sidecar in full before its B1, reading no input meanwhile
+   (`cfw23/Player.cpp:2581,2609-2629,2651`). Files the controllers upload get a sidecar,
+   so the hash hits files put on the card another way. Nothing moves: downloads are never
+   relayed while a job may be active ("Downloads while a job runs").
 3. Client B5 (its cached MD5 matched) → machine B5; release. Client B2 → machine B2 empty.
 4. Machine B2 `total,128` → client B2 `ceil(total/64),8192`.
 5. Client B3 seq n → gateway requests machine packets `(n-1)*64+1 … min(n*64,total)`,
@@ -598,8 +604,12 @@ owner sees repeated "config download failed" errors when connecting during a job
 exact moment the app attempts the download is not established. So the gateway keeps a
 fallback copy and uses it only when a config download would otherwise be refused.
 
-- For `config.txt` the firmware computes the real MD5 of the file for B1 (it is not the
-  `.md5` side file, which covers only `gcodes/`), so B1 identifies the content exactly.
+- For `config.txt` B1 identifies the content only while no `.md5` sidecar exists for it.
+  Without one the firmware computes the real MD5 of the file. An upload of `config.txt`
+  writes a sidecar (stock 1.0.8 and CFW 2.2.0c `.md5/nfig.txt`, 2.3.0c
+  `.md5/config.txt`), which the firmware then advertises instead, and `config-set` never
+  updates it, so after such an upload a changed file can keep its old B1 (protocol.md §3
+  download step 2). On 2.3.0c a sidecar that is not 32 hex digits is ignored.
 - Remember: on every relayed download of `/sd/config.txt`:
   - if the machine's B1 differs from the stored MD5, the stored copy is forgotten;
   - if the client completes the download, the bytes and B1 are remembered;
@@ -1038,6 +1048,9 @@ Flags: `-serial` (default `/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A50285BI-i
 - On Community Firmware a halt during an `.lz` upload's decompression is taken only when
   the decompression ends: the firmware decodes nothing until then, and its first `0x18`
   waits in the UART FIFO ("Files", upload step 5). Nothing moves meanwhile.
+- On Community Firmware 2.3.0c a halt during a download's first-MD5 hash ("Files",
+  download step 2; the machine is idle) is taken only after the hash, and is lost if the
+  hash outlasts the 30 s halt loop (inferred from source, not measured).
 - After a gateway restart or a port reopen during a decompression the decompress state
   starts only at the next decompress text, so on stock a line written before it can still
   run late (by one progress gap at most). A `?` the link wrote before such a state started

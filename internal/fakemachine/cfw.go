@@ -19,10 +19,17 @@ const (
 	// Community220 is Carvera Community Firmware 2.2.0c (design.md
 	// "Community Firmware support"; cited `22/` = its src/).
 	Community220
+	// Community230 is Community Firmware 2.3.0c, modelled as 2.2.0c except
+	// where noted (cited `cfw23/`).
+	Community230
 )
 
+// isCommunity reports whether fw is a Community Firmware release.
+func (fw Firmware) isCommunity() bool { return fw != Stock108 }
+
 const (
-	cfwVersion = "2.2.0c"
+	cfwVersion   = "2.2.0c"
+	cfw23Version = "2.3.0c"
 	// defaultJogKeepAlive ends a continuous jog without 0x1A
 	// (22/modules/utils/simpleshell/SimpleShell.cpp:2999-3004).
 	defaultJogKeepAlive = 400 * time.Millisecond
@@ -46,6 +53,11 @@ const (
 // not modelled, as on stock.
 const cfwStatusFormat = "<%s|MPos:0.0000,0.0000,0.0000,0.0000,0.0000|WPos:0.0000,0.0000,0.0000,0.0000,0.0000|R:0.0000|G:0|F:0.0,3000.0,100.0|S:0.0,0.0,100.0,0,24.5,31.0,0,0,0|T:1,0.000,-1,0|W:0.00%s|C:2,0,0,1|PWM:0.000>\n"
 
+// cfw23StatusFormat is cfwStatusFormat as 2.3.0c prints it on the Air: S:
+// gains a trailing 0 after the ext-out flag and PWM: is gone
+// (cfw23/Kernel.cpp:469-499,582-590).
+const cfw23StatusFormat = "<%s|MPos:0.0000,0.0000,0.0000,0.0000,0.0000|WPos:0.0000,0.0000,0.0000,0.0000,0.0000|R:0.0000|G:0|F:0.0,3000.0,100.0|S:0.0,0.0,100.0,0,24.5,31.0,0,0,0,0|T:1,0.000,-1,0|W:0.00%s|C:2,0,0,1>\n"
+
 // P: is played,pct,secs,is_playing,parsed; after a job ends or is aborted it
 // stays with is_playing 0 until the next play (22/.../Player.cpp:744-749,1068-1073,1142-1185).
 const (
@@ -68,7 +80,7 @@ type stepKind int
 
 const (
 	// stepBlock waits without checking for a halt: cat's delay and its
-	// chunks (22/.../SimpleShell.cpp:778-819).
+	// chunks (22/.../SimpleShell.cpp:778-819), and 2.3.0c's download hash.
 	stepBlock stepKind = iota
 	// stepScript is a scripted line and stepHold a HoldConsole: dwells,
 	// M400, homing and probing, whose waits end on a halt
@@ -114,8 +126,11 @@ func versionOf(opts Options, fw Firmware) string {
 	if opts.Version != "" {
 		return opts.Version
 	}
-	if fw == Community220 {
+	switch fw {
+	case Community220:
 		return cfwVersion
+	case Community230:
+		return cfw23Version
 	}
 	return defaultVersion
 }
@@ -129,7 +144,7 @@ func (m *Machine) versionReply() string {
 func (m *Machine) isCFW() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.fw == Community220
+	return m.fw.isCommunity()
 }
 
 // haltText is what the idle loop prints for 0x18
@@ -148,6 +163,9 @@ func (m *Machine) cfwStatusLocked() string {
 		p = cfwPlayingField
 	case m.hasLastProgress:
 		p = cfwLastProgressField
+	}
+	if m.fw == Community230 {
+		return fmt.Sprintf(cfw23StatusFormat, m.state, p)
 	}
 	return fmt.Sprintf(cfwStatusFormat, m.state, p)
 }
@@ -640,7 +658,7 @@ func (m *Machine) StopJob() {
 		}
 		m.mu.Lock()
 		m.isPlaying = false
-		m.hasLastProgress = m.fw == Community220
+		m.hasLastProgress = m.fw.isCommunity()
 		if m.state == "Run" || m.state == "Pause" {
 			m.state = "Idle"
 		}
@@ -652,7 +670,7 @@ func (m *Machine) StopJob() {
 // Reflash models flashing fw with the USB port open: the machine answers
 // nothing for silence, then comes up Idle as fw.
 func (m *Machine) Reflash(fw Firmware, silence time.Duration) {
-	if fw == Community220 && m.opts.RealisticRx {
+	if fw.isCommunity() && m.opts.RealisticRx {
 		panic("fakemachine: RealisticRx models the stock receive path only")
 	}
 	m.do(func() {

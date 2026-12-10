@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/V2arK/carvera-gateway/internal/frame"
 	"github.com/V2arK/carvera-gateway/internal/machine"
@@ -34,6 +35,8 @@ type download struct {
 	md5 string
 	// pieces holds a config download's client packets, to remember them.
 	pieces [][]byte
+	// firstMD5Wait bounds the wait for the machine's B1 (Relay.firstMD5Wait).
+	firstMD5Wait time.Duration
 }
 
 // Download relays a machine file to the client that sent b0 (design.md
@@ -50,7 +53,7 @@ func (r *Relay) Download(ctx context.Context, clientID uint64, c ClientIO, b0 fr
 	if t == nil {
 		return false, err
 	}
-	d := &download{transfer: t, uploads: r.uploads, path: NormalizePath(path, false)}
+	d := &download{transfer: t, uploads: r.uploads, path: NormalizePath(path, false), firstMD5Wait: r.firstMD5Wait}
 	if isConfig {
 		d.config = r.config
 		d.gen = r.config.Generation()
@@ -75,7 +78,7 @@ func (d *download) run(b0 frame.Frame) error {
 	if err := t.sendMachine(b0); err != nil {
 		return err
 	}
-	md5, err := t.recvMachineType(frame.TypeFileMD5)
+	md5, err := t.recvMachineTypeWithin(frame.TypeFileMD5, d.firstMD5Wait)
 	if errors.Is(err, errMachineCancelled) {
 		return t.checkBusyRefusal()
 	}

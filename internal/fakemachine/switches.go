@@ -173,7 +173,7 @@ func (m *Machine) ringUsed() int {
 func (m *Machine) countDiagnoses(payload []byte) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.fw == Community220 {
+	if m.fw.isCommunity() {
 		if string(payload) == "diagnose" {
 			m.diagnoses++
 		}
@@ -345,7 +345,7 @@ func (m *Machine) TripLimit(axis byte) {
 		m.mu.Lock()
 		m.limitAxis = axis
 		prefix := "ALARM"
-		if m.fw == Community220 {
+		if m.fw.isCommunity() {
 			prefix = "ERROR"
 		}
 		m.mu.Unlock()

@@ -56,7 +56,7 @@ func Run(ctx context.Context, cfg Config, open machine.Opener, ln net.Listener, 
 	config := files.NewConfigCopy(cfg.StateDir, log.With("component", "config"))
 	uploads := files.NewUploadCopies(cfg.StateDir, cfg.Link.DecompressQuiet, log.With("component", "uploads"))
 	link.SetTextObserver(uploads.NoteText)
-	relay := files.NewRelay(link, config, uploads, log.With("component", "files"))
+	relay := files.NewRelay(link, config, uploads, cfg.Link.FirstMD5Wait, log.With("component", "files"))
 	srv := server.New(link, relay, config, uploads, cache, cfg.Link, log.With("component", "server"))
 	link.SetSink(srv)
 

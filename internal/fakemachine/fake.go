@@ -95,6 +95,10 @@ type Options struct {
 	// DecompressPoll is the gap between progress texts while it
 	// decompresses; zero means 100 ms.
 	DecompressPoll time.Duration
+	// MD5HashTime (CFW 2.3.0c) is how long a download hashes its file
+	// before the B1, reading no input meanwhile; the fake keeps no .md5
+	// sidecars, so every download is hashed. Zero sends B1 at once.
+	MD5HashTime time.Duration
 	// MotionQueueBusy refuses every transfer busy whatever the reported
 	// state: the firmware checks its motion queue, not the state it last
 	// reported (Player.cpp:1515).
@@ -180,7 +184,7 @@ type consoleEntry struct {
 
 // New starts a fake machine in state Idle with a plugged-in port.
 func New(opts Options) *Machine {
-	if opts.RealisticRx && opts.Firmware == Community220 {
+	if opts.RealisticRx && opts.Firmware.isCommunity() {
 		panic("fakemachine: RealisticRx models the stock receive path only")
 	}
 	if opts.RetryIdle == 0 {
@@ -555,7 +559,7 @@ func (m *Machine) realtime(b byte) {
 
 // statusLocked renders the 81 reply.
 func (m *Machine) statusLocked() string {
-	if m.fw == Community220 {
+	if m.fw.isCommunity() {
 		return m.cfwStatusLocked()
 	}
 	status := fmt.Sprintf(statusFormat, m.state)
@@ -572,7 +576,7 @@ func (m *Machine) statusLocked() string {
 // on both (FW/.../Endstops.cpp:594-605, 22/.../Endstops.cpp:600-608).
 func (m *Machine) halt(text string, isLimit bool) {
 	m.mu.Lock()
-	isTextFirst := isLimit || m.fw == Community220
+	isTextFirst := isLimit || m.fw.isCommunity()
 	before := m.state
 	m.isHalted = true
 	// Halt prints in every state, but Tool/Pause/Sleep/Wait outrank
@@ -728,7 +732,7 @@ func (m *Machine) abort(state string) {
 	}
 	m.buffered = nil
 	m.mu.Lock()
-	if m.fw == Community220 {
+	if m.fw.isCommunity() {
 		m.isPlaying = false
 		m.hasLastProgress = true
 	}
@@ -756,7 +760,7 @@ func (m *Machine) jobActive(state string) bool {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.fw == Community220 && m.isPlaying
+	return m.fw.isCommunity() && m.isPlaying
 }
 
 func (m *Machine) configSet(arg string) {

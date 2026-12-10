@@ -436,6 +436,45 @@ func TestFakeCFWUploadSuccessKeepsNewline(t *testing.T) {
 	}
 }
 
+func TestFakeCFW23StatusFields(t *testing.T) {
+	const idle = "<Idle|MPos:0.0000,0.0000,0.0000,0.0000,0.0000|WPos:0.0000,0.0000,0.0000,0.0000,0.0000|R:0.0000|G:0|F:0.0,3000.0,100.0|S:0.0,0.0,100.0,0,24.5,31.0,0,0,0,0|T:1,0.000,-1,0|W:0.00|C:2,0,0,1>\n"
+	m, h := newMachine(t, Options{Firmware: Community230})
+	if s := h.status(); s != idle {
+		t.Fatalf("idle status = %q, want %q", s, idle)
+	}
+	m.StartJob("/sd/gcodes/a.nc")
+	s := h.status()
+	if p := progress(s); len(p) != 5 || p[3] != "1" || strings.Contains(s, "PWM:") {
+		t.Fatalf("status while playing = %q, want P: with is_playing 1 and no PWM:", s)
+	}
+	h.cmd("version")
+	h.expect(frame.TypeText, "version = 2.3.0c\n")
+}
+
+func TestFakeCFW23DownloadIgnoresInputWhileHashing(t *testing.T) {
+	const hashTime = 300 * time.Millisecond
+	data := testData(300)
+	_, h := newMachine(t, Options{Firmware: Community230, MD5HashTime: hashTime, Files: map[string][]byte{"/sd/a.nc": data}})
+	start := time.Now()
+	h.send(frame.Frame{Type: frame.TypeFileStart, Payload: []byte("download /sd/a.nc\n")})
+	// A B5 during the hash would cancel the download if the firmware read it.
+	h.send(frame.Frame{Type: frame.TypeFileCancel})
+	h.expect(frame.TypeFileMD5, md5Hex(data))
+	if waited := time.Since(start); waited < hashTime {
+		t.Fatalf("B1 after %v, want no earlier than the %v hash", waited, hashTime)
+	}
+	h.send(frame.Frame{Type: frame.TypeFileView})
+	h.expect(frame.TypeFileView, string(viewPayload(3, 128)))
+
+	_, h22 := newMachine(t, Options{Firmware: Community220, MD5HashTime: hashTime, Files: map[string][]byte{"/sd/a.nc": data}})
+	start = time.Now()
+	h22.send(frame.Frame{Type: frame.TypeFileStart, Payload: []byte("download /sd/a.nc\n")})
+	h22.expect(frame.TypeFileMD5, md5Hex(data))
+	if waited := time.Since(start); waited >= hashTime {
+		t.Fatalf("2.2.0c sent B1 after %v; it hashes nothing before B1", waited)
+	}
+}
+
 func TestFakeCFWStopJobKeepsLastProgress(t *testing.T) {
 	m, h := newMachine(t, cfwOptions())
 	m.StartJob("/sd/gcodes/a.nc")

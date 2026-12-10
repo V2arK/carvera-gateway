@@ -116,7 +116,19 @@ func (m *Machine) startDownload(path string) {
 	m.xfer = &transfer{path: path, phase: waitView, data: append([]byte(nil), data...)}
 	sum := md5.Sum(data)
 	// The firmware sends B1 unprompted (Player.cpp:1555).
-	m.sendTransfer(frame.Frame{Type: frame.TypeFileMD5, Payload: []byte(hex.EncodeToString(sum[:]))})
+	b1 := frame.Frame{Type: frame.TypeFileMD5, Payload: []byte(hex.EncodeToString(sum[:]))}
+	m.mu.Lock()
+	isHashing := m.fw == Community230 && m.opts.MD5HashTime > 0
+	m.mu.Unlock()
+	if isHashing {
+		// 2.3.0c hashes a file without a usable sidecar before its B1, with
+		// the serial receive interrupt already off (cfw23/Player.cpp:2581,
+		// 2609-2629,2651).
+		m.discardUntil = time.Now().Add(m.opts.MD5HashTime)
+		m.startStep(stepBlock, m.opts.MD5HashTime, func() { m.sendTransfer(b1) })
+		return
+	}
+	m.sendTransfer(b1)
 }
 
 // transferFrame handles input while transferring. The transfer parser

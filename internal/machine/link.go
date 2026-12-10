@@ -146,6 +146,11 @@ type Config struct {
 	// or after the last decompress text, when no terminal text came
 	// (decompress.go).
 	DecompressQuiet time.Duration
+	// FirstMD5Wait is how long a download waits for the machine's first
+	// frame, its MD5: Community Firmware 2.3.0c hashes a file that has no
+	// usable .md5 sidecar before sending it, and reads no input meanwhile
+	// (cfw23/Player.cpp:2581,2609-2629,2651).
+	FirstMD5Wait time.Duration
 }
 
 // DefaultConfig returns the timings from the design.
@@ -173,6 +178,7 @@ func DefaultConfig() Config {
 		JogStopMemory:      time.Second,
 		InputBlackout:      1200 * time.Millisecond,
 		DecompressQuiet:    15 * time.Second,
+		FirstMD5Wait:       2 * time.Minute,
 	}
 }
 

@@ -83,7 +83,7 @@ func newHarnessConfig(t *testing.T, opts fakemachine.Options, writeTimeout time.
 	h.config = files.NewConfigCopy(t.TempDir(), log)
 	h.uploads = files.NewUploadCopies(t.TempDir(), machine.DefaultConfig().DecompressQuiet, log)
 	h.link.SetTextObserver(h.uploads.NoteText)
-	srv := New(h.link, files.NewRelay(h.link, h.config, h.uploads, log), h.config, h.uploads, h.cache, cfg, log)
+	srv := New(h.link, files.NewRelay(h.link, h.config, h.uploads, cfg.FirstMD5Wait, log), h.config, h.uploads, h.cache, cfg, log)
 	srv.writeTimeout = writeTimeout
 	h.srv = srv
 	h.link.SetSink(srv)

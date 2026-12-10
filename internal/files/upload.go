@@ -71,13 +71,16 @@ type Relay struct {
 	link    *machine.Link
 	config  *ConfigCopy
 	uploads *UploadCopies
-	log     *slog.Logger
+	// firstMD5Wait replaces machineTimeout for a download's first machine
+	// frame (machine.Config.FirstMD5Wait).
+	firstMD5Wait time.Duration
+	log          *slog.Logger
 }
 
 // NewRelay builds a Relay on link; config downloads keep config up to date,
 // and uploads leave their copies in uploads.
-func NewRelay(link *machine.Link, config *ConfigCopy, uploads *UploadCopies, log *slog.Logger) *Relay {
-	return &Relay{link: link, config: config, uploads: uploads, log: log}
+func NewRelay(link *machine.Link, config *ConfigCopy, uploads *UploadCopies, firstMD5Wait time.Duration, log *slog.Logger) *Relay {
+	return &Relay{link: link, config: config, uploads: uploads, firstMD5Wait: firstMD5Wait, log: log}
 }
 
 // transfer is one running relay between a client and a machine session.
@@ -271,11 +274,12 @@ func (t *transfer) forward(f frame.Frame) error {
 	return nil
 }
 
-// recvMachine returns the next machine transfer frame. Text belongs to this
-// transfer and goes to the client, B6 is answered here, B5 ends the transfer.
-func (t *transfer) recvMachine() (frame.Frame, error) {
+// recvMachine returns the next machine transfer frame, waiting up to wait
+// for it. Text belongs to this transfer and goes to the client, B6 is
+// answered here, B5 ends the transfer.
+func (t *transfer) recvMachine(wait time.Duration) (frame.Frame, error) {
 	for {
-		f, err := t.s.Recv(machineTimeout)
+		f, err := t.s.Recv(wait)
 		switch {
 		case errors.Is(err, machine.ErrTimeout):
 			return f, errMachineTimeout
@@ -300,8 +304,13 @@ func (t *transfer) recvMachine() (frame.Frame, error) {
 }
 
 func (t *transfer) recvMachineType(want byte) (frame.Frame, error) {
+	return t.recvMachineTypeWithin(want, machineTimeout)
+}
+
+// recvMachineTypeWithin is recvMachineType with its own wait per frame.
+func (t *transfer) recvMachineTypeWithin(want byte, wait time.Duration) (frame.Frame, error) {
 	for {
-		f, err := t.recvMachine()
+		f, err := t.recvMachine(wait)
 		if err != nil || f.Type == want {
 			return f, err
 		}
@@ -419,7 +428,7 @@ func (u *upload) run(b0 frame.Frame) error {
 	machineTotal := uint32((u.size + machinePacket - 1) / machinePacket)
 	u.view = viewFrame(machineTotal, machinePacket)
 	for {
-		f, err := u.recvMachine()
+		f, err := u.recvMachine(machineTimeout)
 		if err != nil {
 			return err
 		}

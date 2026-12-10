@@ -9,6 +9,7 @@ Source prefixes used in citations:
 | `FW/` | firmware `fw/src/` (Makera fork of Smoothieware, `VERSION "1.0.8"` at `FW/modules/utils/simpleshell/SimpleShell.cpp:82`) |
 | `CC/` | Community Controller 2.2.0 `carveracontroller/` |
 | `MK/` | official Makera Controller `mkctl/src/src/` |
+| `cfw23/` | Community Firmware 2.3.0c, single files from tag `2.3.0c` (`Player.cpp`, `Kernel.cpp`) |
 
 Tags: **V** = read in source (behaviour derived from code, not run against hardware). **I** = inferred (reason given). **R** = my own computation (Python reimplementation; CRC check value `crc("123456789") = 0x31C3` confirms the variant).
 
@@ -159,7 +160,7 @@ Client timing: Community and official wait up to 40 s per frame (`recv_packet(ti
 | # | Who | Frame |
 |---|---|---|
 | 1 | client | pauses its RX loop, sends B0 (`CC/main.py:4985-4992`) |
-| 2 | fw | busy: B5 + 90 `error: Machine is busy.\r\n` (`Player.cpp:1515-1528`). MD5 comes from `/sd/gcodes/.md5/<name>`; for a path containing `config.txt` it is computed fresh (`:312-314,1468-1482,1530-1539`). Opens `/sd/gcodes/.lz/<name>` first, else `<path>` (`:1541-1549`). Sends B1 md5 unprompted (`:1555`) |
+| 2 | fw | busy: B5 + 90 `error: Machine is busy.\r\n` (`Player.cpp:1515-1528`). MD5 comes from the sidecar `/sd/gcodes/.md5/<name>`; when the sidecar is missing and the path contains `config.txt` it is computed fresh (`:312-314,1468-1482,1530-1539`). Opens `/sd/gcodes/.lz/<name>` first, else `<path>` (`:1541-1549`). Sends B1 md5 unprompted (`:1555`). For `/sd/config.txt` the sidecar is `.md5/nfig.txt` (`change_to_md5_path` takes `substr(npos + 7)`, `FW/libs/utils.cpp:231-234`); an upload of `config.txt` writes it (`Player.cpp:1149-1190`) and `config-set` never updates it, so B1 can then be stale. CFW 2.3.0c: the sidecar is used only if it holds 32 hex digits, otherwise every file is hashed in full before B1, with the serial receive interrupt off, so input is lost meanwhile (`cfw23/Player.cpp:2490-2528,2581,2609-2629,2651`); the `config.txt` sidecar is `.md5/config.txt` (I: from the 2.3.0c `change_to_md5_path`, not in the local source copy) |
 | 3 | client | if its cached file MD5 equals the advertised 32-hex MD5: B5 (empty), done ("result 0"). Otherwise B2 empty (`CC/XMODEM.py:712-723`) |
 | 4 | fw | B2 `total,bufsz`, where **bufsz = 8192 on TCP, 128 on serial** (`Player.cpp:1492,1509-1510,1574-1598`) |
 | 5 | client | B3 `seq` (1, 2, ...) and after each B3 data the next seq (`CC/XMODEM.py:650-703`) |
